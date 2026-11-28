@@ -24,17 +24,28 @@ Only enabled for SteamGameId 311210. WINE_COARSE_MONOTONIC_CLOCK=1 enables
 it for any game, WINE_COARSE_MONOTONIC_CLOCK=0 disables it.
 
 https://github.com/ValveSoftware/Proton/issues/864
----
-  dlls/ntdll/unix/loader.c       |  3 +++
-  dlls/ntdll/unix/sync.c         | 42 ++++++++++++++++++++++++++++++++++++++++++
-  dlls/ntdll/unix/unix_private.h |  1 +
-  3 files changed, 46 insertions(+)
 
-diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
-index 2cc53c36bf5..2ab124fdab8 100644
+GE changes (GloriousEggroll):
+- Only enable it automatically when the kernel's clocksource isn't the
+  TSC. GE-Proton reads QueryPerformanceCounter from the TSC there and
+  calibrates it against this counter, so a coarse counter would make QPC
+  and wait deadlines disagree and degrade the calibration, on systems
+  that don't have the slow clock in the first place.
+  WINE_COARSE_MONOTONIC_CLOCK=1 still forces it on.
+- Re-align the offset against CLOCK_MONOTONIC_RAW about once a second.
+  The coarse clock follows CLOCK_MONOTONIC, which NTP adjusts, while
+  wineserver uses CLOCK_MONOTONIC_RAW, so deadlines computed on the client
+  side drifted against wineserver by the NTP correction (tens of ms per
+  hour). Moving forward is immediate; moving back is limited to half a
+  coarse tick per second and holds the counter so it never goes backwards.
+
+https://github.com/GloriousEggroll/proton-ge-custom/pull/1010
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
 --- a/dlls/ntdll/unix/loader.c
 +++ b/dlls/ntdll/unix/loader.c
-@@ -2248,6 +2248,9 @@ static void hacks_init(void)
+@@ -2360,6 +2360,9 @@
  {
      const char *sgi = getenv( "SteamGameId" );
      const char *env_str;
@@ -44,35 +55,108 @@ index 2cc53c36bf5..2ab124fdab8 100644
      if ((env_str = getenv("WINE_RAM_REPORTING_BIAS")))
      {
          ram_reporting_bias = atoll(env_str) * 1024 * 1024;
-diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
-index 5b1ed88dc20..38f8ce7b7b3 100644
 --- a/dlls/ntdll/unix/sync.c
 +++ b/dlls/ntdll/unix/sync.c
-@@ -87,6 +87,9 @@ static const char *debugstr_timeout( const LARGE_INTEGER *timeout )
+@@ -87,6 +87,16 @@
  }
  
  
 +static BOOL coarse_monotonic_enabled;
-+static LONGLONG coarse_monotonic_offset;
++static LONGLONG coarse_monotonic_offset;    /* added to CLOCK_MONOTONIC_COARSE, in ticks */
++static ULONGLONG coarse_monotonic_hold;     /* lower bound for the counter after the offset shrank */
++static ULONGLONG coarse_monotonic_next;     /* coarse time of the next re-alignment */
++static LONGLONG coarse_monotonic_res;       /* resolution of CLOCK_MONOTONIC_COARSE, in ticks */
++
++#if defined(HAVE_CLOCK_GETTIME) && defined(CLOCK_MONOTONIC_COARSE)
++static ULONGLONG coarse_monotonic_counter( ULONGLONG coarse );
++#endif
 +
  /* return a monotonic time counter, in Win32 ticks */
  static inline ULONGLONG monotonic_counter(void)
  {
-@@ -98,6 +101,10 @@ static inline ULONGLONG monotonic_counter(void)
+@@ -98,6 +108,10 @@
      return mach_continuous_time() * timebase.numer / timebase.denom / 100;
  #elif defined(HAVE_CLOCK_GETTIME)
      struct timespec ts;
 +#ifdef CLOCK_MONOTONIC_COARSE
 +    if (coarse_monotonic_enabled && !clock_gettime( CLOCK_MONOTONIC_COARSE, &ts ))
-+        return ts.tv_sec * (ULONGLONG)TICKSPERSEC + ts.tv_nsec / 100 + coarse_monotonic_offset;
++        return coarse_monotonic_counter( ts.tv_sec * (ULONGLONG)TICKSPERSEC + ts.tv_nsec / 100 );
 +#endif
  #ifdef CLOCK_MONOTONIC_RAW
      if (!clock_gettime( CLOCK_MONOTONIC_RAW, &ts ))
          return ts.tv_sec * (ULONGLONG)TICKSPERSEC + ts.tv_nsec / 100;
-@@ -109,6 +116,41 @@ static inline ULONGLONG monotonic_counter(void)
+@@ -109,6 +123,112 @@
      return ticks_from_time_t( now.tv_sec ) + now.tv_usec * 10 - server_start_time;
  }
  
++#if defined(HAVE_CLOCK_GETTIME) && defined(CLOCK_MONOTONIC_COARSE)
++
++#ifdef CLOCK_MONOTONIC_RAW
++#define PRECISE_MONOTONIC_CLOCK CLOCK_MONOTONIC_RAW
++#else
++#define PRECISE_MONOTONIC_CLOCK CLOCK_MONOTONIC
++#endif
++
++/* CLOCK_MONOTONIC_COARSE follows CLOCK_MONOTONIC, which NTP adjusts, while wineserver and the
++ * precise counter use CLOCK_MONOTONIC_RAW. Wait deadlines computed with the coarse counter
++ * would drift against wineserver by the NTP frequency correction, so about once a second,
++ * move the offset back to the precise clock. Moving forward is always safe. Moving back is
++ * limited to half a coarse tick and keeps the previous value as a lower bound, so the counter
++ * holds still until the coarse clock catches up and never goes backwards. */
++static void coarse_monotonic_realign( ULONGLONG coarse )
++{
++    LONGLONG offset = __atomic_load_n( &coarse_monotonic_offset, __ATOMIC_RELAXED ), delta, step;
++    struct timespec ts;
++
++    if (clock_gettime( PRECISE_MONOTONIC_CLOCK, &ts )) return;
++    /* the coarse clock lags the precise one by up to a tick, and the offset includes one */
++    delta = (LONGLONG)(ts.tv_sec * (ULONGLONG)TICKSPERSEC + ts.tv_nsec / 100 - coarse) - offset;
++
++    if (delta > 0)
++        __atomic_store_n( &coarse_monotonic_offset, offset + delta, __ATOMIC_RELEASE );
++    else if (delta < -2 * coarse_monotonic_res)
++    {
++        step = min( -delta - coarse_monotonic_res, coarse_monotonic_res / 2 );
++        if (coarse + offset > __atomic_load_n( &coarse_monotonic_hold, __ATOMIC_RELAXED ))
++            __atomic_store_n( &coarse_monotonic_hold, coarse + offset, __ATOMIC_RELAXED );
++        __atomic_store_n( &coarse_monotonic_offset, offset - step, __ATOMIC_RELEASE );
++    }
++}
++
++static ULONGLONG coarse_monotonic_counter( ULONGLONG coarse )
++{
++    ULONGLONG next = __atomic_load_n( &coarse_monotonic_next, __ATOMIC_RELAXED ), ret, hold;
++    LONGLONG offset;
++
++    if (coarse >= next && __atomic_compare_exchange_n( &coarse_monotonic_next, &next, coarse + TICKSPERSEC,
++                                                       FALSE, __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
++        coarse_monotonic_realign( coarse );
++
++    /* the hold is stored before the offset that needs it */
++    offset = __atomic_load_n( &coarse_monotonic_offset, __ATOMIC_ACQUIRE );
++    hold = __atomic_load_n( &coarse_monotonic_hold, __ATOMIC_RELAXED );
++    ret = coarse + offset;
++    return ret < hold ? hold : ret;
++}
++
++#endif /* HAVE_CLOCK_GETTIME && CLOCK_MONOTONIC_COARSE */
++
++/* GE-Proton reads QueryPerformanceCounter from the TSC when the kernel uses the TSC as its
++ * clocksource (patches/proton/0001), and calibrates it against this counter. There the coarse
++ * counter would make QPC and wait deadlines disagree and degrade the calibration, and the
++ * precise clock is a cheap vDSO read anyway, so only use it on other clocksources. */
++static BOOL kernel_clocksource_is_tsc(void)
++{
++    char buf[16] = {0};
++    int fd = open( "/sys/devices/system/clocksource/clocksource0/current_clocksource", O_RDONLY );
++    ssize_t len;
++
++    if (fd == -1) return FALSE;
++    len = read( fd, buf, sizeof(buf) - 1 );
++    close( fd );
++    return len >= 3 && !strncmp( buf, "tsc", 3 ) && (len == 3 || buf[3] == '\n');
++}
++
 +/* Reading the precise monotonic clock can cost microseconds on slow clocksources such as
 + * HPET, and Black Ops III calls timeGetTime() for every asset it loads with a 30 ms budget.
 + * Use a coarse clock for all time queries so that QueryPerformanceCounter, timeGetTime and
@@ -88,9 +172,10 @@ index 5b1ed88dc20..38f8ce7b7b3 100644
 +    }
 +    else
 +    {
-+        /* Call of Duty: Black Ops III */
++        /* Call of Duty: Black Ops III, only where the kernel can't use the TSC */
 +        sgi = getenv( "SteamGameId" );
 +        if (!sgi || strcmp( sgi, "311210" )) return;
++        if (kernel_clocksource_is_tsc()) return;
 +    }
 +
 +#if defined(HAVE_CLOCK_GETTIME) && defined(CLOCK_MONOTONIC_COARSE)
@@ -101,8 +186,10 @@ index 5b1ed88dc20..38f8ce7b7b3 100644
 +
 +    /* keep the same time base as before, and add one coarse tick of resolution so that the
 +     * counter never goes backwards when switching clocks */
++    coarse_monotonic_res = max( res.tv_nsec / 100, 1 );
 +    coarse_monotonic_offset = monotonic_counter() - (ts.tv_sec * (LONGLONG)TICKSPERSEC + ts.tv_nsec / 100)
-+                              + res.tv_nsec / 100;
++                              + coarse_monotonic_res;
++    coarse_monotonic_next = ts.tv_sec * (ULONGLONG)TICKSPERSEC + ts.tv_nsec / 100 + TICKSPERSEC;
 +    coarse_monotonic_enabled = TRUE;
 +    ERR( "HACK: Using CLOCK_MONOTONIC_COARSE for the monotonic clock.\n" );
 +#endif
@@ -111,11 +198,9 @@ index 5b1ed88dc20..38f8ce7b7b3 100644
  #ifdef __linux__
  
  #define USE_FUTEX
-diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
-index fe0c0cb5940..35616b036a7 100644
 --- a/dlls/ntdll/unix/unix_private.h
 +++ b/dlls/ntdll/unix/unix_private.h
-@@ -295,6 +295,7 @@ extern NTSTATUS get_thread_context( HANDLE handle, void *context, BOOL *self, US
+@@ -298,6 +298,7 @@
  extern unsigned int alloc_object_attributes( const OBJECT_ATTRIBUTES *attr, struct object_attributes **ret,
                                               data_size_t *ret_len );
  extern NTSTATUS system_time_precise( void *args );
