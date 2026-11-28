@@ -1,0 +1,104 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] ntdll: Don't report Wine's installed files as read-only.
+
+Proton links the builtin DLLs in the prefix's system32 to its read-only
+installation, so ntdll reported them as FILE_ATTRIBUTE_READONLY. They
+aren't read-only on Windows, where writes to system32 are denied by its
+ACL instead. CopyFile() copies the attribute, so a program that copies a
+system DLL and then opens the copy for writing fails with access denied:
+MapleStory's protection copies ws2_32.dll to a temporary file that way,
+and crashes ("Exception frame is not in stack limits") when the open
+fails. This also happens on Proton Experimental.
+
+Leave FILE_ATTRIBUTE_READONLY out for regular files in Wine's installation,
+both through handles (is_wine_file(), which uses the server's
+symlink-resolved name) and through paths that are symlinks into it. Writes
+to these files are still denied: they stay read-only on disk, and
+fd_set_file_info() still refuses to make Wine's files writable.
+
+Tested with a program that copies system32's kernel32.dll with CopyFileW()
+and opens the copy for writing: the source and the copy were 0x21 and the
+open failed with ERROR_ACCESS_DENIED; with this patch both are 0x20, the
+open succeeds, and opening kernel32.dll itself for writing is still denied.
+
+https://github.com/Open-Wine-Components/umu-protonfixes/pull/692
+https://github.com/ValveSoftware/Proton/issues/1491
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -1672,6 +1672,25 @@
+ 
+ 
+ /* get the stat info and file attributes for a file (by file descriptor) */
++static BOOL is_wine_file( HANDLE handle );
++
++/* return TRUE if this real (symlink-resolved) unix path belongs to Wine's own installation. */
++static BOOL is_wine_path( const char *unix_name )
++{
++    return strstr( unix_name, "/lib/wine/" ) || strstr( unix_name, "/lib64/wine/" ) || strstr( unix_name, "/share/wine/" );
++}
++
++/* HACK: Proton links the builtin DLLs in the prefix's system32 to its read-only installation, so
++ * they would be reported as FILE_ATTRIBUTE_READONLY, which they aren't on Windows (writes are
++ * denied by their ACL there, as they are by the file permissions here). CopyFile() copies the
++ * attribute, and programs that copy a system DLL and then open the copy for writing fail with
++ * access denied (MapleStory's protection crashes on that). */
++static void hide_wine_file_readonly( const struct stat *st, ULONG *attr )
++{
++    if (!(*attr & FILE_ATTRIBUTE_READONLY) || !S_ISREG( st->st_mode )) return;
++    *attr &= ~FILE_ATTRIBUTE_READONLY;
++}
++
+ static int fd_get_file_info( HANDLE handle, int fd, unsigned int options,
+                              struct stat *st, ULONG *attr, ULONG *reparse_tag )
+ {
+@@ -1683,6 +1702,8 @@
+     ret = fstat( fd, st );
+     if (ret == -1) return ret;
+     *attr |= get_file_attributes( st );
++    if ((*attr & FILE_ATTRIBUTE_READONLY) && S_ISREG( st->st_mode ) && is_wine_file( handle ))
++        hide_wine_file_readonly( st, attr );
+     if (reparse_tag) *reparse_tag = 0;
+     /* consider mount points to be reparse points (IO_REPARSE_TAG_MOUNT_POINT) */
+     if (options & FILE_OPEN_REPARSE_POINT)
+@@ -1746,7 +1767,7 @@
+ 
+     if (server_get_unix_name( handle, &unix_name ))
+         return FALSE;
+-    ret = strstr(unix_name, "/lib/wine/" ) || strstr( unix_name, "/lib64/wine/" ) ||strstr( unix_name, "/share/wine/" );
++    ret = is_wine_path( unix_name );
+     free(unix_name);
+     return ret;
+ }
+@@ -1800,6 +1821,7 @@
+     char *parent_path;
+     char attr_data[65];
+     int attr_len, ret;
++    BOOL is_link = FALSE;
+ 
+     *attr = 0;
+     ret = lstat( path, st );
+@@ -1807,6 +1829,7 @@
+     if (reparse_tag) *reparse_tag = 0;
+     if (S_ISLNK( st->st_mode ))
+     {
++        is_link = TRUE;
+         ret = stat( path, st );
+         if (ret == -1) return ret;
+         /* is a symbolic link and a directory, consider these "reparse points" */
+@@ -1842,6 +1865,13 @@
+         free( parent_path );
+     }
+     *attr |= get_file_attributes( st );
++    if (is_link && (*attr & FILE_ATTRIBUTE_READONLY) && S_ISREG( st->st_mode ))
++    {
++        char *real_path = realpath( path, NULL );
++
++        if (real_path && is_wine_path( real_path )) hide_wine_file_readonly( st, attr );
++        free( real_path );
++    }
+ 
+     attr_len = xattr_get( path, XATTR_REPARSE, buffer, sizeof(buffer) );
+     if (attr_len >= 0 && attr_len >= sizeof(ULONG))

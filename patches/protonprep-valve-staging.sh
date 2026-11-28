@@ -909,6 +909,9 @@ apply_all_in_dir() {
     echo "WINE: -WAYLAND- don't name character keys in the layout's key names (lowercase hotkey labels in StarCraft II / CoH2, #1027)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-dont-name-character-keys-in-the-layout-key-names.patch"
 
+    echo "WINE: -NTDLL- don't report Wine's installed files as read-only (MapleStory crash with symlinked system32 DLLs)"
+    apply_patch "../patches/wine-hotfixes/pending/ntdll-dont-report-wine-install-files-as-read-only.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
