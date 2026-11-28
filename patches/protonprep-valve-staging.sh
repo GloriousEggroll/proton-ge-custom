@@ -912,6 +912,9 @@ apply_all_in_dir() {
     echo "WINE: -NTDLL- don't report Wine's installed files as read-only (MapleStory crash with symlinked system32 DLLs)"
     apply_patch "../patches/wine-hotfixes/pending/ntdll-dont-report-wine-install-files-as-read-only.patch"
 
+    echo "WINE: -KERNEL32- keep GlobalMemoryStatus()'s 2 GB RAM limit with forced large address awareness (VtM Bloodlines memory check)"
+    apply_patch "../patches/wine-hotfixes/pending/kernel32-keep-the-2gb-ram-limit-of-globalmemorystatus-with-forced-large-address-awareness.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
