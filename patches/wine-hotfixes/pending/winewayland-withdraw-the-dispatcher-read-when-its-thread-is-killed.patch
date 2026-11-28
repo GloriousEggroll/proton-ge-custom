@@ -1,0 +1,117 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] winewayland: Withdraw the dispatcher's read when its thread is killed.
+
+The dispatcher thread waits for events in wl_display_dispatch_queue(),
+which registers it as a reader with wl_display_prepare_read_queue()
+before it blocks in poll(). ExitProcess terminates the other threads
+before DLLs get their detach notification, so the dispatcher is killed
+with its read still registered. libwayland then makes every later
+wl_display_read_events() call wait for that reader forever.
+
+Skyrim SE never exits on Wine-Wayland because of this: while its
+renderer destroys its Vulkan swapchain during the detach notifications,
+Mesa (26.2) does a wl_display_roundtrip_queue() in vkDestroySwapchainKHR,
+and the main thread waits in wl_display_read_events().
+
+Do the steps of wl_display_dispatch_queue() in the dispatcher itself, so
+that the read is only registered while waiting in poll(), after the
+flush, and keep a thread-specific value set during that wait. Wine
+terminates threads through pthread_exit(), so the key's destructor runs
+for a killed dispatcher and calls wl_display_cancel_read().
+
+Tested with a program that destroys its Vulkan swapchain from
+DLL_PROCESS_DETACH during ExitProcess: it hangs without this patch, and
+exits normally with it.
+
+https://github.com/GloriousEggroll/proton-ge-custom/issues/1023
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/dlls/winewayland.drv/waylanddrv_main.c
++++ b/dlls/winewayland.drv/waylanddrv_main.c
+@@ -28,6 +28,8 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <errno.h>
++#include <poll.h>
++#include <pthread.h>
+ 
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+@@ -191,15 +193,73 @@
+     return STATUS_UNSUCCESSFUL;
+ }
+ 
++/* Set while the dispatcher thread has called wl_display_prepare_read_queue()
++ * and not yet wl_display_read_events(). */
++static pthread_key_t dispatcher_read_key;
++
++/* ExitProcess terminates the other threads before DLLs get their detach
++ * notification, and a terminated thread exits through pthread_exit(). If the
++ * dispatcher is killed while it waits for events, its read intent would stay
++ * registered, and every later wl_display_read_events() call would wait for it
++ * forever, for example Mesa's roundtrip when a DLL destroys its Vulkan
++ * swapchain in its detach notification. Withdraw the intent instead. */
++static void dispatcher_cancel_read(void *arg)
++{
++    wl_display_cancel_read(process_wayland.wl_display);
++}
++
++/* Like wl_display_dispatch_queue(), except that the read intent is only held
++ * while waiting in poll(), not while flushing, so that the destructor above
++ * never runs with the display lock held. */
++static int dispatcher_dispatch(struct wl_display *display, struct wl_event_queue *queue)
++{
++    struct pollfd pfd = {.fd = wl_display_get_fd(display)};
++    int ret;
++
++    if (wl_display_dispatch_queue_pending(display, queue) == -1) return -1;
++
++    for (;;)
++    {
++        if (wl_display_flush(display) != -1 || errno != EAGAIN) break;
++        pfd.events = POLLOUT;
++        if (poll(&pfd, 1, -1) == -1 && errno != EINTR) return -1;
++    }
++
++    if (wl_display_prepare_read_queue(display, queue) == -1)
++        return wl_display_dispatch_queue_pending(display, queue);
++
++    pthread_setspecific(dispatcher_read_key, display);
++    pfd.events = POLLIN;
++    while ((ret = poll(&pfd, 1, -1)) == -1 && errno == EINTR) continue;
++    pthread_setspecific(dispatcher_read_key, NULL);
++
++    if (ret == -1)
++    {
++        wl_display_cancel_read(display);
++        return -1;
++    }
++    if (wl_display_read_events(display) == -1) return -1;
++    return wl_display_dispatch_queue_pending(display, queue);
++}
++
+ static NTSTATUS waylanddrv_unix_read_events(void *arg)
+ {
+     int error;
+     uint32_t id, proto_err;
+     const struct wl_interface *interface;
+ 
+-    while (wl_display_dispatch_queue(process_wayland.wl_display,
+-                                     process_wayland.wl_event_queue) != -1)
+-        continue;
++    if (!pthread_key_create(&dispatcher_read_key, dispatcher_cancel_read))
++    {
++        while (dispatcher_dispatch(process_wayland.wl_display,
++                                   process_wayland.wl_event_queue) != -1)
++            continue;
++    }
++    else
++    {
++        while (wl_display_dispatch_queue(process_wayland.wl_display,
++                                         process_wayland.wl_event_queue) != -1)
++            continue;
++    }
+     /* This function only returns on a fatal error, e.g., if our connection
+      * to the Wayland server is lost. */
+ 
