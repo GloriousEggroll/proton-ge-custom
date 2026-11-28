@@ -902,6 +902,9 @@ apply_all_in_dir() {
     echo "WINE: -WINEBUS- keep DualSense haptics over Bluetooth when games request compatible vibration (Death Stranding DC classic rumble, #1025)"
     apply_patch "../patches/wine-hotfixes/pending/winebus-keep-dualsense-haptics-over-bluetooth-when-games-request-compatible-vibration.patch"
 
+    echo "WINE: -WAYLAND- don't name character keys in the layout's key names (lowercase hotkey labels in StarCraft II / CoH2, #1027)"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-dont-name-character-keys-in-the-layout-key-names.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
