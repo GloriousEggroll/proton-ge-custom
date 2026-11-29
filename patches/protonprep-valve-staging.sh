@@ -928,6 +928,10 @@ apply_all_in_dir() {
     echo "WINE: -WAYLAND- honour WAYLANDDRV_FOCUS_LOSS=0 in window state updates (Age of Wonders hid its window on Alt+Tab on Wine-Wayland)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-honour-disabled-focus-loss-in-window-state-updates.patch"
 
+    # https://gitlab.winehq.org/wine/wine/-/merge_requests/12499
+    echo "WINE: -PENDING- dinput: map user offsets for effect parameters (WRC 8 force feedback with Fanatec wheel bases, PR #928)"
+    apply_patch "../patches/wine-hotfixes/pending/dinput-map-user-offsets-for-effect-parameters.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
