@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jason Eggleston <eggnet@gmail.com>
+Date: Sun, 29 Nov 2026 11:30:50 -0800
+Subject: [PATCH] winewayland: Present the frame drawn before a stale EGL
+ surface is renewed.
+
+A drawable's EGL surface is made anew when the client surface has got a
+role since the EGL surface was made, because some EGL implementations
+invalidate the old one then ("winewayland: Recreate EGL surfaces across
+client role transitions"). That was done at the start of the swap. The
+frame that the application had drawn was in the old EGL surface and went
+with it, and the swap presented the empty buffer of the new one.
+
+A drawable is made before its client surface is attached, and a window
+that is hidden and shown again attaches it anew. So the first frame of
+every OpenGL drawable was lost, and the first one after its window was
+shown again. A program that goes on presenting shows black for a frame;
+one that draws once and waits for input stays black until it draws again.
+
+Swap the old surface first, and renew it afterwards for the frames that
+follow. Where the old surface is invalid, binding or swapping it fails,
+and it is renewed and swapped without the frame, as before. That now
+covers every error of a stale surface, not only EGL_BAD_SURFACE, and a
+surface renewed after a failed swap gets its swap interval set before it
+is swapped: an EGL surface starts with an interval of one, and the swap
+after such a one waits for a frame callback.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ dlls/winewayland.drv/opengl.c | 54 +++++++++++++++++++++++------------
+ 1 file changed, 36 insertions(+), 18 deletions(-)
+
+diff --git a/dlls/winewayland.drv/opengl.c b/dlls/winewayland.drv/opengl.c
+index 81c04fd0be3..e0b18d3f30f 100644
+--- a/dlls/winewayland.drv/opengl.c
++++ b/dlls/winewayland.drv/opengl.c
+@@ -224,6 +224,17 @@ static BOOL wayland_gl_drawable_recreate_egl_surface(struct wayland_gl_drawable
+     return TRUE;
+ }
+ 
++/* The driver throttles to frame callbacks itself: an EGL surface starts with a
++ * swap interval of one, with which the swap would wait for them. */
++static void wayland_gl_drawable_init_swap_interval(struct wayland_gl_drawable *gl)
++{
++    gl->manual_frame_throttle = funcs->p_eglSwapInterval(egl->display, 0);
++    gl->swap_interval_initialized = TRUE;
++    if (!gl->manual_frame_throttle)
++        WARN("Failed to disable the EGL swap interval; retaining native throttling (error %#x).\n",
++             funcs->p_eglGetError());
++}
++
+ static BOOL wayland_opengl_surface_create(HWND hwnd, BOOL raw, int format, struct opengl_drawable **drawable)
+ {
+     EGLConfig config = egl_config_for_format(format);
+@@ -372,7 +383,7 @@ static BOOL wayland_drawable_swap(struct opengl_drawable *base)
+     struct wayland_client_surface *surface = impl_from_client_surface(base->client);
+     struct wl_callback *callback;
+     LONG attachment_generation;
+-    BOOL fallback_bound = FALSE;
++    BOOL fallback_bound = FALSE, stale;
+     EGLint error;
+ 
+     if (gl->front_swap)
+@@ -386,12 +397,14 @@ static BOOL wayland_drawable_swap(struct opengl_drawable *base)
+     if (!surface->toplevel && !surface->hwnd_dmabuf_producer)
+         return TRUE;
+ 
++    /* The client surface got a new role since the EGL surface was made. Some
++     * EGL implementations invalidate the EGL surface then, so it is made anew,
++     * but the frame that the application has just drawn is in the old one:
++     * present that first, and renew the surface for the next frame. Where the
++     * old one is invalid, binding or swapping it fails, and the surface is
++     * renewed below without the frame. */
+     attachment_generation = ReadAcquire(&surface->attachment_generation);
+-    if (gl->attachment_generation != attachment_generation)
+-    {
+-        if (!wayland_gl_drawable_recreate_egl_surface(gl)) return TRUE;
+-        gl->attachment_generation = attachment_generation;
+-    }
++    stale = gl->attachment_generation != attachment_generation;
+ 
+     if (!funcs->p_eglGetCurrentContext())
+     {
+@@ -407,24 +420,25 @@ static BOOL wayland_drawable_swap(struct opengl_drawable *base)
+             }
+         }
+ 
+-        if (!funcs->p_eglMakeCurrent(egl->display, gl->base.surface,
+-                                     gl->base.surface, egl_fallback_context))
++        fallback_bound = funcs->p_eglMakeCurrent(egl->display, gl->base.surface,
++                                                 gl->base.surface, egl_fallback_context);
++        /* An invalid surface cannot be bound either. */
++        if (!fallback_bound && stale && wayland_gl_drawable_recreate_egl_surface(gl))
++        {
++            gl->attachment_generation = attachment_generation;
++            stale = FALSE;
++            fallback_bound = funcs->p_eglMakeCurrent(egl->display, gl->base.surface,
++                                                     gl->base.surface, egl_fallback_context);
++        }
++        if (!fallback_bound)
+         {
+             ERR("Failed to bind fallback EGL context with error %#x.\n",
+                 funcs->p_eglGetError());
+             return TRUE;
+         }
+-        fallback_bound = TRUE;
+     }
+ 
+-    if (!gl->swap_interval_initialized)
+-    {
+-        gl->manual_frame_throttle = funcs->p_eglSwapInterval(egl->display, 0);
+-        gl->swap_interval_initialized = TRUE;
+-        if (!gl->manual_frame_throttle)
+-            WARN("Failed to disable the EGL swap interval; retaining native throttling (error %#x).\n",
+-                 funcs->p_eglGetError());
+-    }
++    if (!gl->swap_interval_initialized) wayland_gl_drawable_init_swap_interval(gl);
+ 
+     if (gl->manual_frame_throttle && abs(base->interval))
+     {
+@@ -449,14 +463,18 @@ static BOOL wayland_drawable_swap(struct opengl_drawable *base)
+     if (!funcs->p_eglSwapBuffers(egl->display, gl->base.surface))
+     {
+         error = funcs->p_eglGetError();
+-        if (error == EGL_BAD_SURFACE && wayland_gl_drawable_recreate_egl_surface(gl))
++        if ((stale || error == EGL_BAD_SURFACE) && wayland_gl_drawable_recreate_egl_surface(gl))
+         {
+             gl->attachment_generation = ReadAcquire(&surface->attachment_generation);
++            /* The new surface is swapped right away: set its interval first. */
++            wayland_gl_drawable_init_swap_interval(gl);
+             if (funcs->p_eglSwapBuffers(egl->display, gl->base.surface)) goto done;
+             error = funcs->p_eglGetError();
+         }
+         ERR("eglSwapBuffers failed with error %#x.\n", error);
+     }
++    else if (stale && wayland_gl_drawable_recreate_egl_surface(gl))
++        gl->attachment_generation = attachment_generation;
+ 
+ done:
+     if (fallback_bound &&
