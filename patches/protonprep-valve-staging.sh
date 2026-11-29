@@ -931,6 +931,10 @@ apply_all_in_dir() {
     # https://gitlab.winehq.org/wine/wine/-/merge_requests/12499
     echo "WINE: -PENDING- dinput: map user offsets for effect parameters (WRC 8 force feedback with Fanatec wheel bases, PR #928)"
     apply_patch "../patches/wine-hotfixes/pending/dinput-map-user-offsets-for-effect-parameters.patch"
+    # File dialogs: typing in the File name box suggested nothing, and a partial name only gave "File does not exist"
+    echo "WINE: -PENDING- shell32, comdlg32: suggest file names while typing in the file dialogs"
+    apply_patch "../patches/wine-hotfixes/pending/shell32-autocomplete-take-return-and-escape-in-dialogs.patch"
+    apply_patch "../patches/wine-hotfixes/pending/comdlg32-suggest-file-names-from-the-current-folder.patch"
 
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
