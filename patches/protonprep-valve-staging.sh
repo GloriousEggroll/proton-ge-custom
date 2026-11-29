@@ -925,6 +925,9 @@ apply_all_in_dir() {
     echo "WINE: -WIN32U- keep window surface padding out of the scaled surface source (Return to Krondor light strip below its intro videos on Wine-Wayland, #1028)"
     apply_patch "../patches/wine-hotfixes/pending/win32u-keep-window-surface-padding-out-of-the-scaled-surface-source.patch"
 
+    echo "WINE: -WAYLAND- honour WAYLANDDRV_FOCUS_LOSS=0 in window state updates (Age of Wonders hid its window on Alt+Tab on Wine-Wayland)"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-honour-disabled-focus-loss-in-window-state-updates.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
