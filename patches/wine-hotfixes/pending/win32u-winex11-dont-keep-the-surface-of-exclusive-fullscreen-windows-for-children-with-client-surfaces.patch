@@ -1,0 +1,188 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] win32u, winex11: Don't keep the surface of an exclusive
+ fullscreen window for children with client surfaces.
+
+"win32u, winex11: Draw the child windows of exclusive fullscreen GL windows
+scaled" keeps the window surface of an exclusive fullscreen window while it
+shows children, and draws every child into it. That broke Return to Krondor
+in two ways.
+
+Children with client surfaces of their own were drawn into it too. The
+DirectShow VMR7 video window is one: DirectDraw's windowed primary gives it
+a pixel format and copies the frames to it with GDI through a clipper. Its
+client surface is punched out of the parent's surface, so its visible
+region became empty, the clipper returned an empty clip list, and no frame
+was drawn. The game shows that window next to a plain child covering the
+whole window, and played its intro videos as a black screen with audio,
+with D7VK and with Wine's DirectDraw.
+
+While a visible child has client surfaces, don't keep the surface for the
+children: such a child presents itself, and the client surfaces of its
+parent have to be clipped around it, as before that change. Update the
+toplevel when a child gets its pixel format, which happens after it is
+shown, and have winex11 ask win32u instead of repeating the check.
+
+On winewayland, the toplevel always has a window surface with its client
+surfaces punched out of it. Adding the children back to the surface region
+would cover the client surface with a child covering the window. Only
+winex11 shows the children through its client window, so only keep the
+surface there, and only update the toplevel for its children there.
+
+https://github.com/GloriousEggroll/proton-ge-custom/issues/1028
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+--- a/include/ntuser.h
++++ b/include/ntuser.h
+@@ -1335,8 +1335,16 @@
+     NtUserGetFullWindowHandle,
+     NtUserIsCurrentProcessWindow,
+     NtUserIsCurrentThreadWindow,
++    /* Wine-specific exports */
++    NtUserCallHwnd_KeepsSurfaceForChildren,
+ };
+ 
++/* Wine-specific: whether an exclusive fullscreen window draws children into its window surface */
++static inline BOOL NtUserKeepsSurfaceForChildren( HWND hwnd )
++{
++    return NtUserCallHwnd( hwnd, NtUserCallHwnd_KeepsSurfaceForChildren );
++}
++
+ static inline void NtUserActivateOtherWindow( HWND hwnd )
+ {
+     NtUserCallHwnd( hwnd, NtUserCallHwnd_ActivateOtherWindow );
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -1693,6 +1693,8 @@
+     return set_window_long( hwnd, offset, sizeof(LONG_PTR), newval, ansi );
+ }
+ 
++static void update_present_parent_state( HWND hwnd );
++
+ BOOL set_window_pixel_format( HWND hwnd, int format, BOOL internal )
+ {
+     WND *win = get_win_ptr( hwnd );
+@@ -1708,7 +1710,11 @@
+     if (format && !win->clip_clients) changed = win->clip_clients = TRUE;
+     release_win_ptr( win );
+ 
+-    if (changed) update_window_state( hwnd );
++    if (changed)
++    {
++        update_window_state( hwnd );
++        update_present_parent_state( hwnd );
++    }
+     return TRUE;
+ }
+ 
+@@ -2323,13 +2329,51 @@
+ BOOL window_keeps_surface_for_children( HWND hwnd )
+ {
+     RECT present_rect;
++    BOOL ret = FALSE;
+     HWND child;
++    WND *win;
+ 
++    /* Only winex11 shows the children through its client window. Other
++     * drivers always keep the window surface, with the client surfaces punched
++     * out of it: adding the children back would cover the client surface
++     * (black main menu in Return to Krondor on winewayland). */
++    if (!user_driver->dc_funcs.pPutImage) return FALSE;
+     if (!get_present_rect( hwnd, &present_rect, get_thread_dpi() )) return FALSE;
+     for (child = NtUserGetWindowRelative( hwnd, GW_CHILD ); child;
+          child = NtUserGetWindowRelative( child, GW_HWNDNEXT ))
+-        if (get_window_long( child, GWL_STYLE ) & WS_VISIBLE) return TRUE;
+-    return FALSE;
++    {
++        if (!(get_window_long( child, GWL_STYLE ) & WS_VISIBLE)) continue;
++        /* A child with client surfaces of its own (a pixel format) presents
++         * itself, and the client surfaces of its parent have to be clipped
++         * around it as for any other window. The DirectShow VMR7 video window
++         * is one: DirectDraw's windowed primary gives it a pixel format and
++         * copies the frames with GDI through a clipper. Return to Krondor
++         * shows it next to a plain child covering the whole window. */
++        if ((win = get_win_ptr( child )) && win != WND_DESKTOP && win != WND_OTHER_PROCESS)
++        {
++            BOOL clip_clients = win->clip_clients;
++            release_win_ptr( win );
++            if (clip_clients) return FALSE;
++        }
++        ret = TRUE;
++    }
++    return ret;
++}
++
++/* a child was shown, hidden or got a pixel format: its exclusive fullscreen
++ * toplevel may need its window surface back, see window_keeps_surface_for_children */
++static void update_present_parent_state( HWND hwnd )
++{
++    HWND parent;
++    RECT present_rect;
++
++    /* only winex11 keeps the surface, see window_keeps_surface_for_children */
++    if (!user_driver->dc_funcs.pPutImage) return;
++    if (!(get_window_long( hwnd, GWL_STYLE ) & WS_CHILD)) return;
++    parent = NtUserGetAncestor( hwnd, GA_PARENT );
++    if (parent && parent == NtUserGetAncestor( hwnd, GA_ROOT ) &&
++        get_present_rect( parent, &present_rect, get_thread_dpi() ))
++        update_window_state( parent );
+ }
+ 
+ static BOOL window_clip_client_surfaces( HWND hwnd )
+@@ -4424,17 +4468,7 @@
+     }
+     if (surface) window_surface_release( surface );
+ 
+-    /* the toplevel may need its window surface back, see window_keeps_surface_for_children */
+-    if ((winpos->flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) &&
+-        (get_window_long( winpos->hwnd, GWL_STYLE ) & WS_CHILD))
+-    {
+-        HWND parent = NtUserGetAncestor( winpos->hwnd, GA_PARENT );
+-        RECT present_rect;
+-
+-        if (parent && parent == NtUserGetAncestor( winpos->hwnd, GA_ROOT ) &&
+-            get_present_rect( parent, &present_rect, get_thread_dpi() ))
+-            update_window_state( parent );
+-    }
++    if (winpos->flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) update_present_parent_state( winpos->hwnd );
+ 
+     if (winpos->flags & SWP_HIDEWINDOW)
+     {
+@@ -6735,6 +6769,9 @@
+     case NtUserIsCurrentThreadWindow:
+         return HandleToUlong( is_current_thread_window( hwnd ));
+ 
++    case NtUserCallHwnd_KeepsSurfaceForChildren:
++        return window_keeps_surface_for_children( hwnd );
++
+     default:
+         FIXME( "invalid code %u\n", code );
+         return 0;
+--- a/dlls/winex11.drv/init.c
++++ b/dlls/winex11.drv/init.c
+@@ -968,14 +968,8 @@
+  * client surface, win32u then draws them scaled into its window surface */
+ BOOL present_window_has_visible_children( HWND hwnd )
+ {
+-    RECT rect;
+-    HWND child;
+-
+-    if (!NtUserGetPresentRect( hwnd, &rect, 0 )) return FALSE;
+-    for (child = NtUserGetWindowRelative( hwnd, GW_CHILD ); child;
+-         child = NtUserGetWindowRelative( child, GW_HWNDNEXT ))
+-        if (NtUserGetWindowLongW( child, GWL_STYLE ) & WS_VISIBLE) return TRUE;
+-    return FALSE;
++    /* ask win32u, which doesn't keep the surface while a child has client surfaces of its own */
++    return NtUserKeepsSurfaceForChildren( hwnd );
+ }
+ 
+ /* The GL drawable of an exclusive fullscreen window covers the child windows
+@@ -994,7 +988,7 @@
+     if (!surface->window || !surface->opengl) return;
+     dpi = NtUserGetDpiForWindow( hwnd );
+     if (NtUserGetAncestor( hwnd, GA_PARENT ) == NtUserGetDesktopWindow() &&
+-        NtUserGetPresentRect( hwnd, &src, 0 ) && !steam_overlay_is_open() &&
++        NtUserKeepsSurfaceForChildren( hwnd ) && !steam_overlay_is_open() &&
+         NtUserGetClientRect( hwnd, &client, dpi ) && !IsRectEmpty( &client ))
+     {
+         src = IsRectEmpty( &surface->client.content_rect ) ? surface->rect : surface->client.content_rect;
