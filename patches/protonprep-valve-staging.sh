@@ -958,6 +958,9 @@ apply_all_in_dir() {
     echo "WINE: -PLUGPLAY- tell the windows of the console session that devices changed (games did not notice a replugged controller since 11-15)"
     apply_patch "../patches/wine-hotfixes/pending/plugplay-tell-the-console-session-that-devices-changed.patch"
 
+    echo "WINE: -WBEMPROX- leave removed devices out of Win32_PNPEntity (FFXIV: DualSense listed but no input in a prefix that ran with PROTON_PREFER_SDL=1 before, #1055)"
+    apply_patch "../patches/wine-hotfixes/pending/wbemprox-leave-removed-devices-out-of-win32-pnpentity.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
