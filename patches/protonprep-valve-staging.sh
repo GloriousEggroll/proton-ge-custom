@@ -975,6 +975,9 @@ apply_all_in_dir() {
     # after every other winex11 patch that touches window_set_wm_state
     apply_patch "../patches/wine-hotfixes/pending/winex11-minimize-and-restore-windows-on-wlroots-the-way-its-window-manager-does.patch"
 
+    echo "WINE: -WIN32U- crop window surfaces to the screen in raw coordinates (Assassin's Creed Odyssey: 300 MB surface in an emulated mode, wlroots Vulkan compositors fail on it)"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-crop-window-surfaces-to-the-screen-in-raw-coordinates.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
