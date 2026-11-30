@@ -1,0 +1,111 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] plugplay: Tell the windows of the console session that
+ devices changed.
+
+When a device interface arrives or goes away, the plugplay service
+broadcasts WM_DEVICECHANGE with DBT_DEVNODES_CHANGED to all top-level
+windows. Applications that did not ask for device notifications rescan
+their game controllers on that message.
+
+BroadcastSystemMessageW() walks the window stations of the session of
+the caller. Services run in service accounts in session 0 now, so the
+broadcast no longer reaches the windows of the applications, which are
+in the console session: a controller that is unplugged and plugged back
+in is not noticed by a game that waits for the message.
+
+Windows registered with RegisterDeviceNotification() are not affected,
+they get their events through the RPC listener.
+
+Send the message to the top-level windows of the desktops of WinSta0 in
+the console session as well. The event itself (DBT_DEVICEARRIVAL and
+DBT_DEVICEREMOVECOMPLETE with its data) never reached other processes
+through the broadcast, as it has a pointer parameter.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+--- a/programs/plugplay/Makefile.in
++++ b/programs/plugplay/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = plugplay.exe
+-IMPORTS   = advapi32 rpcrt4 user32
++IMPORTS   = advapi32 rpcrt4 user32 win32u
+ 
+ EXTRADLLFLAGS = -mconsole -municode
+ 
+--- a/programs/plugplay/main.c
++++ b/programs/plugplay/main.c
+@@ -19,7 +19,9 @@
+ #define WIN32_LEAN_AND_MEAN
+ 
+ #include <windows.h>
++#include <winternl.h>
+ #include <dbt.h>
++#include <ntuser.h>
+ #include "winsvc.h"
+ #include "wine/debug.h"
+ #include "wine/list.h"
+@@ -139,6 +141,56 @@
+     destroy_listener( handle );
+ }
+ 
++static BOOL CALLBACK notify_devnodes_changed_window( HWND hwnd, LPARAM lparam )
++{
++    SendNotifyMessageW( hwnd, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0 );
++    return TRUE;
++}
++
++static BOOL CALLBACK notify_devnodes_changed_desktop( WCHAR *name, LPARAM lparam )
++{
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING str;
++    HDESK desktop;
++
++    RtlInitUnicodeString( &str, name );
++    InitializeObjectAttributes( &attr, &str, OBJ_CASE_INSENSITIVE, (HANDLE)lparam, NULL );
++    if (!(desktop = NtUserOpenDesktop( &attr, 0, DESKTOP_ENUMERATE | DESKTOP_WRITEOBJECTS | STANDARD_RIGHTS_WRITE )))
++    {
++        WARN( "Failed to open desktop %s, error %lu.\n", debugstr_w(name), GetLastError() );
++        return TRUE;
++    }
++    EnumDesktopWindows( desktop, notify_devnodes_changed_window, 0 );
++    NtUserCloseDesktop( desktop );
++    return TRUE;
++}
++
++/* Services run in session 0, and BroadcastSystemMessageW() only reaches the
++ * window stations of the session of the caller. Applications are in the
++ * console session: tell their top-level windows that devices have changed,
++ * which is what they rescan their game controllers on. */
++static void notify_console_session_devnodes_changed(void)
++{
++    DWORD session = WTSGetActiveConsoleSessionId();
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING str;
++    HWINSTA winstation;
++    WCHAR name[64];
++
++    if (session == NtCurrentTeb()->Peb->SessionId) return;
++
++    swprintf( name, ARRAY_SIZE(name), L"\\Sessions\\%lu\\Windows\\WindowStations\\WinSta0", session );
++    RtlInitUnicodeString( &str, name );
++    InitializeObjectAttributes( &attr, &str, OBJ_CASE_INSENSITIVE, NULL, NULL );
++    if (!(winstation = NtUserOpenWindowStation( &attr, WINSTA_ENUMDESKTOPS )))
++    {
++        WARN( "Failed to open %s, error %lu.\n", debugstr_w(name), GetLastError() );
++        return;
++    }
++    EnumDesktopsW( winstation, notify_devnodes_changed_desktop, (LPARAM)winstation );
++    NtUserCloseWindowStation( winstation );
++}
++
+ void __cdecl plugplay_send_event( const WCHAR *path, DWORD code, const BYTE *data, unsigned int size )
+ {
+     struct listener *listener;
+@@ -149,6 +201,7 @@
+     {
+         BroadcastSystemMessageW( 0, NULL, WM_DEVICECHANGE, code, (LPARAM)data );
+         BroadcastSystemMessageW( 0, NULL, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0 );
++        notify_console_session_devnodes_changed();
+     }
+ 
+     EnterCriticalSection( &plugplay_cs );

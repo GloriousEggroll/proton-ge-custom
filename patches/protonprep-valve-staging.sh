@@ -955,6 +955,9 @@ apply_all_in_dir() {
     echo "WINE: -SERVER- keep the session of a process that is granted an admin token (services that need a window were killed at start: EA app stuck on Connecting to the EA app, #1031)"
     apply_patch "../patches/wine-hotfixes/pending/server-keep-the-session-of-a-process-that-is-granted-an-admin-token.patch"
 
+    echo "WINE: -PLUGPLAY- tell the windows of the console session that devices changed (games did not notice a replugged controller since 11-15)"
+    apply_patch "../patches/wine-hotfixes/pending/plugplay-tell-the-console-session-that-devices-changed.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
