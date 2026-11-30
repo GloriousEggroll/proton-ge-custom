@@ -1,0 +1,130 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] winex11: Minimize and restore windows on wlroots the way its
+ window manager does.
+
+Assassin's Creed Odyssey in fullscreen mode comes up as an ordinary
+window on labwc with XWayland: under the panel, and with the rounded
+corners the compositor gives windows that are not fullscreen.
+
+The window manager of wlroots ("wlroots wm": labwc, Sway, Wayfire...)
+differs from Mutter in two ways that the WM_STATE tracking did not know.
+
+A window that is mapped with XWMHints.initial_state IconicState is
+mapped in NormalState: WM_STATE becomes NormalState and nothing follows.
+That NormalState is taken for the transient one of Mutter and ignored,
+so the IconicState request stays pending for good, and every later
+WM_STATE and _NET_WM_STATE request waits for it. The game minimizes its
+main window while it is still hidden (it loses the foreground to its
+launcher), and shows it nine seconds later: _NET_WM_STATE_FULLSCREEN was
+never requested (reporter's +x11drv log: "Ignoring ... transient
+WM_STATE 0x1/217, expected 0x3/216", and no request after it).
+Map such a window in NormalState first and iconify it then, as is done
+for Muffin.
+
+A minimized window that is withdrawn and mapped again, the workaround
+for Mutter, stays minimized: labwc answers the map request with
+IconicState, and the window is then minimized again on the Win32 side
+too. A program could not restore its own window. wlroots takes the
+WM_CHANGE_STATE message for NormalState as well, send that instead.
+
+Tested with stock labwc 0.20.2 (headless) and test programs:
+- the start-up sequence of the game (minimize hidden, show without
+  activation, borderless fullscreen, with and without a mode switch):
+  not fullscreen before, minimized and then fullscreen and focused now
+- a window that minimizes and restores itself: stayed minimized before
+- minimizing and focusing it from the compositor, and plain fullscreen
+  switches: unchanged
+Not tested: the game itself, and other wlroots compositors.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1827,6 +1827,29 @@
+            !is_net_supported( x11drv_atom(_NET_WM_STATE_HIDDEN) );
+ }
+ 
++/* Ask the window manager to restore an iconic window, the counterpart of XIconifyWindow().
++ * ICCCM only has the message for IconicState, the window manager of wlroots takes it for
++ * NormalState as well. */
++static void restore_iconic_window( struct x11drv_win_data *data )
++{
++    XEvent xev;
++
++    xev.xclient.type = ClientMessage;
++    xev.xclient.window = data->whole_window;
++    xev.xclient.message_type = XInternAtom( data->display, "WM_CHANGE_STATE", False );
++    xev.xclient.serial = 0;
++    xev.xclient.display = data->display;
++    xev.xclient.send_event = True;
++    xev.xclient.format = 32;
++    xev.xclient.data.l[0] = NormalState;
++    xev.xclient.data.l[1] = 0;
++    xev.xclient.data.l[2] = 0;
++    xev.xclient.data.l[3] = 0;
++    xev.xclient.data.l[4] = 0;
++    XSendEvent( data->display, DefaultRootWindow( data->display ), False,
++                SubstructureRedirectMask | SubstructureNotifyMask, &xev );
++}
++
+ static void window_set_wm_state( struct x11drv_win_data *data, UINT new_state, BOOL activate )
+ {
+     UINT old_state = data->pending_state.wm_state;
+@@ -1873,10 +1896,15 @@
+          * unexpected IconicState WM_STATE notify that will override the NormalState soon to be queued */
+         if (data->wm_state_serial) return;
+ 
+-        WARN( "window %p/%lx is iconic, remapping to workaround Mutter issues.\n", data->hwnd, data->whole_window );
+-        window_set_wm_state( data, WithdrawnState, FALSE );
+-        window_set_wm_state( data, NormalState, activate );
+-        return;
++        /* A window that is withdrawn and mapped again stays minimized on wlroots compositors
++         * (labwc answers the map request with IconicState). They are asked to restore it below. */
++        if (!X11DRV_HasWindowManager( "wlroots wm" ))
++        {
++            WARN( "window %p/%lx is iconic, remapping to workaround Mutter issues.\n", data->hwnd, data->whole_window );
++            window_set_wm_state( data, WithdrawnState, FALSE );
++            window_set_wm_state( data, NormalState, activate );
++            return;
++        }
+     }
+     /* Bug 27190 - XCOM® 2 (268500) Keyboard Controls Not Working
+      *
+@@ -1888,11 +1916,18 @@
+      * have a meaningful user base. The PR for Muffin is at https://github.com/linuxmint/muffin/pull/826.
+      * Remove this hack when the fix has been widely deployed.
+      */
+-    else if (X11DRV_HasWindowManager( "Mutter (Muffin)" ) && data->managed
++    /* The window manager of wlroots compositors (labwc, Sway, Wayfire...) maps a window in NormalState
++     * as well, whatever its XWMHints.initial_state is: its WM_STATE is set to NormalState and nothing
++     * follows. Waiting for the IconicState keeps the request pending for good, and every later
++     * WM_STATE and _NET_WM_STATE request with it: a game that minimizes its window before it is
++     * shown for the first time never gets _NET_WM_STATE_FULLSCREEN afterwards. Map the window, then
++     * ask for it to be iconified, which these compositors do handle.
++     */
++    else if ((X11DRV_HasWindowManager( "Mutter (Muffin)" ) || X11DRV_HasWindowManager( "wlroots wm" )) && data->managed
+              && MAKELONG(old_state, new_state) == MAKELONG(WithdrawnState, IconicState))
+     {
+         WARN( "window %p/%lx is in WithdrawnState requesting IconicState, change to NormalState "
+-              "first to workaround a bug on older Muffin on Cinnamon desktop.\n", data->hwnd, data->whole_window );
++              "first to workaround window managers that ignore the initial state.\n", data->hwnd, data->whole_window );
+         window_set_wm_state( data, NormalState, FALSE );
+         window_set_wm_state( data, IconicState, FALSE );
+         return;
+@@ -1946,9 +1981,15 @@
+ 
+     switch (MAKELONG(old_state, new_state))
+     {
++    case MAKELONG(IconicState, NormalState):
++        if (data->managed && !data->embedded && X11DRV_HasWindowManager( "wlroots wm" ))
++        {
++            restore_iconic_window( data );
++            break;
++        }
++        /* fallthrough */
+     case MAKELONG(WithdrawnState, IconicState):
+     case MAKELONG(WithdrawnState, NormalState):
+-    case MAKELONG(IconicState, NormalState):
+         if (data->embedded) set_xembed_flags( data, XEMBED_MAPPED );
+         else XMapWindow( data->display, data->whole_window );
+         break;

@@ -971,6 +971,10 @@ apply_all_in_dir() {
     echo "WINE: -WININET- keep cookies that only have Max-Age (the FFXIV launcher forgot the saved Square Enix ID at every start)"
     apply_patch "../patches/wine-hotfixes/pending/wininet-keep-cookies-that-only-have-max-age.patch"
 
+    echo "WINE: -WINEX11- minimize and restore windows on wlroots (labwc, Sway...) the way its window manager does (Assassin's Creed Odyssey not fullscreen)"
+    # after every other winex11 patch that touches window_set_wm_state
+    apply_patch "../patches/wine-hotfixes/pending/winex11-minimize-and-restore-windows-on-wlroots-the-way-its-window-manager-does.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
