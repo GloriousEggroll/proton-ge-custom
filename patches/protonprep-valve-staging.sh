@@ -46,6 +46,8 @@ apply_all_in_dir() {
     pushd d7vk
     git reset --hard HEAD
     git clean -xdf
+    # Peggle Deluxe on widescreen monitors: top left 800x600 of the screen shown enlarged (#1056).
+    apply_patch "../patches/d7vk/d3d7-use-the-flip-chain-for-the-back-buffer-with-an-off-screen-render-target.patch"
     popd
 
     pushd openvr

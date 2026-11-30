@@ -1,0 +1,176 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] d3d7: Use the flip chain for the back buffer when the render
+ target is an off-screen surface of another size.
+
+Peggle Deluxe on a 16:9 monitor shows the top left 800x600 of the screen
+stretched over all of it: the game is too large and at the right, with
+about a quarter of it visible (GE-Proton #1056, since D7VK is the
+default for 32-bit ddraw in GE-Proton11-14).
+
+In exclusive mode on a widescreen display the game sets the desktop
+mode, has a flip chain of that size (1920x1080) and an 800x600
+off-screen plain 3D surface as render target. Each frame it blits the
+render target into the middle of the back buffer, (0,0)-(800,600) to
+(240,0)-(1680,1080), and flips. It does the same with Wine's ddraw.
+
+The D3D9 back buffer gets the size of the render target, and both the
+render target and the back buffer of the flip chain are backed by it.
+On Flip the 1920x1080 DirectDraw back buffer is uploaded into the
+800x600 D3D9 back buffer, which takes its top left part, and that is
+presented stretched to the window.
+
+When a device is created in exclusive mode on an off-screen plain
+surface, and the primary surface has a flip chain of another size and
+the same format, create the D3D9 back buffer with the size and the back
+buffer count of the flip chain, and give off-screen render targets of
+that device a D3D9 render target of their own. Devices created in any
+other situation are not affected. Only IDirect3D7::CreateDevice is
+changed; the older interfaces create their devices elsewhere.
+
+Tested with Peggle Deluxe (Steam 3480) in a headless labwc and a
+ddraw.dll rebuilt from the GE-Proton11-15 build tree:
+- 1920x1080: picture from x=576 to 1920 before, 240 to 1680 after, with
+  the X11 and with the Wayland driver
+- 2560x1440: 1024 to 2560 before, 320 to 2240 after
+- 1600x1200 (4:3): the new path is not taken, full screen as before
+- title screen, name dialog and the first level look as with Wine's
+  ddraw, mouse clicks land on the buttons, about 62 frames per second
+  before and after
+Not tested: other PopCap games, a real monitor.
+
+Not for upstream as it is: D7VK does not take AI generated code (its
+README, "What is the project's stance on AI?").
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+diff --git a/src/ddraw/d3d7/d3d7_device.cpp b/src/ddraw/d3d7/d3d7_device.cpp
+index d667dc5ff..11e165b5e 100644
+--- a/src/ddraw/d3d7/d3d7_device.cpp
++++ b/src/ddraw/d3d7/d3d7_device.cpp
+@@ -1622,6 +1622,16 @@ namespace dxvk {
+     if (unlikely(FAILED(hr)))
+       return hr;
+ 
++    // An off-screen render target that does not share the D3D9 back buffer
++    if (unlikely(m_commonD3DDevice->HasFlipChainBackBuffer()
++              && m_rt->GetCommonSurface()->GetD3D9SurfaceType() == D3D9SurfaceType::RenderTarget)) {
++      hr = m_commonD3DDevice->GetD3D9Device()->SetRenderTarget(0, m_rt->GetCommonSurface()->GetD3D9Surface());
++      if (unlikely(FAILED(hr))) {
++        Logger::err("D3D7Device: Failed to set D3D9 render target");
++        return hr;
++      }
++    }
++
+     m_ds = m_rt->GetAttachedDepthStencil();
+ 
+     if (likely(m_ds != nullptr)) {
+diff --git a/src/ddraw/d3d7/d3d7_interface.cpp b/src/ddraw/d3d7/d3d7_interface.cpp
+index e4a97e382..40eec31a8 100644
+--- a/src/ddraw/d3d7/d3d7_interface.cpp
++++ b/src/ddraw/d3d7/d3d7_interface.cpp
+@@ -277,6 +277,41 @@ namespace dxvk {
+ 
+     const d3d9::D3DFORMAT backBufferFormat = ConvertFormat(desc.ddpfPixelFormat);
+ 
++    // An off-screen render target can have another size than the flip chain
++    // the application presents with. PopCap games on a widescreen display
++    // render to an 800x600 surface, blit that into the middle of a back buffer
++    // of the desktop size and flip. The flip chain is what gets presented,
++    // so the D3D9 back buffer has to be its back buffer, not the render target.
++    bool flipChainBackBuffer = false;
++    DWORD flipChainBackBufferCount = 0;
++
++    DDrawCommonSurface* commonRT = rt7->GetCommonSurface();
++    DDrawCommonSurface* primarySurface = m_commonIntf->GetPrimarySurface();
++
++    if ((cooperativeLevel & DDSCL_EXCLUSIVE) && primarySurface != nullptr
++      && primarySurface != commonRT && primarySurface->IsFlippable()
++      && commonRT->IsOffScreenPlainSurface() && !commonRT->IsPrimarySurface()
++      && !commonRT->IsFrontBuffer() && !commonRT->IsBackBufferOrFlippable()) {
++      const DDSURFACEDESC2* primaryDesc = primarySurface->GetDesc();
++
++      if ((primaryDesc->dwFlags & DDSD_BACKBUFFERCOUNT) && primaryDesc->dwBackBufferCount
++        && (primaryDesc->dwFlags & DDSD_WIDTH) && (primaryDesc->dwFlags & DDSD_HEIGHT)
++        && primaryDesc->dwWidth && primaryDesc->dwHeight
++        && (primaryDesc->dwWidth != backBufferWidth || primaryDesc->dwHeight != backBufferHeight)
++        && primarySurface->GetD3D9Format() == backBufferFormat) {
++        Logger::info(str::format("D3D7Interface::CreateDevice: Off-screen render target of ",
++                                 desc.dwWidth, "x", desc.dwHeight, ", using the flip chain for the back buffer: ",
++                                 primaryDesc->dwWidth, "x", primaryDesc->dwHeight));
++
++        flipChainBackBuffer      = true;
++        flipChainBackBufferCount = primaryDesc->dwBackBufferCount;
++        backBufferWidth          = primaryDesc->dwWidth;
++        backBufferHeight         = primaryDesc->dwHeight;
++        // Only used when the back buffer is made smaller than the render target
++        presentRect              = { };
++      }
++    }
++
+     if ((cooperativeLevel & DDSCL_MULTITHREADED) || d3dOptions->forceMultiThreaded) {
+       Logger::info("D3D7Interface::CreateDevice: Using thread safe runtime synchronization");
+       deviceCreationFlags9 |= D3DCREATE_MULTITHREADED;
+@@ -291,7 +326,8 @@ namespace dxvk {
+ 
+     Logger::info(str::format("D3D7Interface::CreateDevice: Back buffer size: ", desc.dwWidth, "x", desc.dwHeight));
+ 
+-    const DWORD backBufferCount = DetermineBackBufferCount<IDirectDrawSurface7>(rt7->GetProxied());
++    const DWORD backBufferCount = flipChainBackBuffer ? flipChainBackBufferCount :
++                                  DetermineBackBufferCount<IDirectDrawSurface7>(rt7->GetProxied());
+     Logger::info(str::format("D3D7Interface::CreateDevice: Back buffer count: ", backBufferCount));
+ 
+     // Determine the supported AA sample count by querying the D3D9 interface
+@@ -354,6 +390,8 @@ namespace dxvk {
+       m_commonIntf->SetCommonD3DDevice(device7->GetCommonD3DDevice());
+       // Now that we have a valid common D3D device on the DDraw interface,
+       // we can initialize the render target and depth stencil (if any)
++      // Has to be known before the render target is initialized
++      device7->GetCommonD3DDevice()->SetFlipChainBackBuffer(flipChainBackBuffer);
+       hr = device7->InitializeRTAndDS();
+       if (unlikely(FAILED(hr))) {
+         Logger::err("D3D7Interface::CreateDevice: Failed to initialize the render target");
+diff --git a/src/ddraw/d3d_common_device.h b/src/ddraw/d3d_common_device.h
+index 843ca3244..9a0516773 100644
+--- a/src/ddraw/d3d_common_device.h
++++ b/src/ddraw/d3d_common_device.h
+@@ -120,6 +120,16 @@ namespace dxvk {
+       return &m_presentRect;
+     }
+ 
++    // The D3D9 back buffer is the one of the flip chain, and off-screen
++    // render targets get a D3D9 render target of their own
++    void SetFlipChainBackBuffer(bool flipChainBackBuffer) {
++      m_flipChainBackBuffer = flipChainBackBuffer;
++    }
++
++    bool HasFlipChainBackBuffer() const {
++      return m_flipChainBackBuffer;
++    }
++
+     D3DMATERIALHANDLE GetCurrentMaterialHandle() const {
+       return m_materialHandle;
+     }
+@@ -247,6 +257,7 @@ namespace dxvk {
+     // Used only for D3D9 depth stencil surface dirtying.
+     bool                            m_isDepthWriteEnabled   = true;
+     bool                            m_aspectRatioCorrection = false;
++    bool                            m_flipChainBackBuffer   = false;
+ 
+     DDrawCommonInterface*           m_commonIntf            = nullptr;
+ 
+diff --git a/src/ddraw/ddraw_common_surface.h b/src/ddraw/ddraw_common_surface.h
+index 6756680ac..fb90ded5c 100644
+--- a/src/ddraw/ddraw_common_surface.h
++++ b/src/ddraw/ddraw_common_surface.h
+@@ -521,6 +521,11 @@ namespace dxvk {
+         return D3D9SurfaceType::OffscreenPlainSurface;
+       // Offscreen plain surface
+       if (IsOffScreenPlainSurface()) {
++        // The back buffer can belong to a flip chain of another size
++        if (unlikely(initRenderTarget && m_commonD3DDevice != nullptr
++                  && m_commonD3DDevice->HasFlipChainBackBuffer()))
++          return D3D9SurfaceType::RenderTarget;
++
+         if (unlikely(initRenderTarget))
+           return D3D9SurfaceType::BackBuffer;
+ 
