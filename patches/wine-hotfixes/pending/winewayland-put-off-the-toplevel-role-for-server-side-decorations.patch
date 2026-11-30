@@ -1,0 +1,122 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] winewayland: Put off the toplevel role for server side
+ decorations.
+
+A mapped toplevel that gains a caption gets a new toplevel role, so that
+its decoration can be created before the first buffer. The role was
+replaced right away, in WAYLAND_WindowPosChanged().
+
+A game that sets its display mode can leave fullscreen and enter it
+again in one go: the window has a caption for some milliseconds, and no
+message is processed in between. NieR:Automata does that in fullscreen
+mode, about 19 seconds after it starts. The new toplevel loses the
+keyboard focus. KWin does not give the focus back, the game is told
+that it was deactivated and minimizes itself, and its task bar entry
+does nothing (GE issue 1035, since GE-Proton11-13). wlroots gives the
+focus back about 10 ms later, and the application still gets
+WM_ACTIVATEAPP 0 and WM_KILLFOCUS in between.
+
+Post a message instead, and replace the role when it is processed, if
+the window still has its caption then. A window that keeps its caption
+is decorated a few milliseconds later than before. A window that is
+mapped with a caption is not affected.
+
+GE issue: https://github.com/GloriousEggroll/proton-ge-custom/issues/1035
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -1678,6 +1678,9 @@
+ 
+     if (surface->xdg_surface && surface->xdg_toplevel)
+     {
++        BOOL recreate = surface->decoration_recreate;
++
++        surface->decoration_recreate = FALSE;
+         if (!process_wayland.zxdg_decoration_manager_v1) return;
+ 
+         if (!server_decor && surface->zxdg_toplevel_decoration_v1)
+@@ -1698,7 +1701,27 @@
+          * attached or committed yet, otherwise the compositor raises
+          * unconfigured_buffer and drops our connection. The window gained a
+          * caption after it was mapped (e.g. when leaving fullscreen), so give
+-         * it a new toplevel role that is decorated from the start. */
++         * it a new toplevel role that is decorated from the start.
++         *
++         * Not right away: a game that sets its display mode can leave
++         * fullscreen and enter it again in one go, and the caption is gone
++         * before its thread gets back to its message loop. A new toplevel
++         * loses the keyboard focus, and a fullscreen game minimizes itself
++         * when the compositor does not give the focus back (KWin). Do it from
++         * a posted message, if the window still has the caption then. */
++        if (!recreate)
++        {
++            if (!surface->decoration_deferred)
++            {
++                TRACE("hwnd=%p putting off server side decorations\n", surface->hwnd);
++                surface->decoration_deferred = TRUE;
++                NtUserPostMessage(surface->hwnd, WM_WAYLAND_ADD_DECORATION, 0, 0);
++            }
++            wl_surface_commit(surface->wl_surface);
++            wl_display_flush(process_wayland.wl_display);
++            return;
++        }
++
+         TRACE("hwnd=%p recreating the toplevel role for server side decorations\n", surface->hwnd);
+     }
+ 
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -89,6 +89,7 @@
+     WM_WAYLAND_DMABUF_FRAME,
+     WM_WAYLAND_EXPOSE,
+     WM_WAYLAND_RECALC_CLIENT_RECT,
++    WM_WAYLAND_ADD_DECORATION,
+ };
+ 
+ enum wayland_surface_config_state
+@@ -514,6 +515,9 @@
+ 
+     struct xdg_surface *xdg_surface;
+     HWND owner_hwnd;
++    /* a mapped toplevel gained a caption, see wayland_surface_make_toplevel() */
++    BOOL decoration_deferred;
++    BOOL decoration_recreate;
+ 
+     union
+     {
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -1391,6 +1391,31 @@
+                               SWP_FRAMECHANGED | SWP_NOSENDCHANGING, FALSE);
+         return 0;
+     }
++    case WM_WAYLAND_ADD_DECORATION:
++    {
++        static const RECT empty_rect;
++        struct wayland_win_data *data;
++        BOOL update = FALSE;
++
++        if ((data = wayland_win_data_get(hwnd)))
++        {
++            if (data->wayland_surface && data->wayland_surface->decoration_deferred)
++            {
++                data->wayland_surface->decoration_deferred = FALSE;
++                data->wayland_surface->decoration_recreate = TRUE;
++                update = TRUE;
++            }
++            wayland_win_data_release(data);
++        }
++
++        /* runs WAYLAND_WindowPosChanged() again, which gives the window a
++         * decorated toplevel role if it still has its caption; nothing
++         * changes for the application */
++        if (update)
++            NtUserSetRawWindowPos(hwnd, empty_rect, SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER |
++                                  SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING, FALSE);
++        return 0;
++    }
+     case WM_WAYLAND_SET_FOREGROUND:
+     {
+         HWND focused, restore;

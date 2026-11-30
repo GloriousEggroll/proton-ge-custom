@@ -964,6 +964,10 @@ apply_all_in_dir() {
     echo "WINE: -WINEBUS- ignore the joystick of a keyboard (it took XInput slot 0 and games switched to it when the controller was unplugged); PROTON_ENABLE_KEYBOARD_GAMEPADS=1 keeps it"
     apply_patch "../patches/wine-hotfixes/pending/winebus-ignore-the-joystick-of-a-keyboard.patch"
 
+    # after every other winewayland patch
+    echo "WINE: -WAYLAND- put off the toplevel role for server side decorations (NieR:Automata minimized itself in fullscreen mode on KDE since 11-13, #1035)"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-put-off-the-toplevel-role-for-server-side-decorations.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
