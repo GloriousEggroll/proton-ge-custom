@@ -978,6 +978,10 @@ apply_all_in_dir() {
     echo "WINE: -WIN32U- crop window surfaces to the screen in raw coordinates (Assassin's Creed Odyssey: 300 MB surface in an emulated mode, wlroots Vulkan compositors fail on it)"
     apply_patch "../patches/wine-hotfixes/pending/win32u-crop-window-surfaces-to-the-screen-in-raw-coordinates.patch"
 
+    echo "WINE: -WINEWAYLAND- leave a fullscreen state the compositor chose alone (#1059: Battle.net drops out of fullscreen on the first Hyprland toggle)"
+    # after the winewayland toplevel role patch above
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-leave-a-fullscreen-state-the-compositor-chose-alone.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests

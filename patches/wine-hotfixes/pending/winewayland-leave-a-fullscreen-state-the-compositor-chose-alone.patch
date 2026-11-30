@@ -1,0 +1,172 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] winewayland: Leave a fullscreen state the compositor chose
+ alone.
+
+Battle.net drops out of fullscreen on the first fullscreen toggle of
+Hyprland, and stays fullscreen on the second (#1059).
+
+Fullscreen that the compositor chooses (a key binding, a window menu) is
+not a Win32 state: the window keeps its styles and is given the size of
+the output. Once the configure is acked, the window state is derived
+from the styles again at the next window update, and for an ordinary or
+a maximized window with a caption that is "not fullscreen": the
+compositor was asked to leave the state a few milliseconds after it had
+entered it. Whether that happened depended on when the update came; in
+the reporter's trace the second toggle was still being processed then.
+On labwc it happened on every toggle.
+
+Remember whether the fullscreen state was requested by us. A state that
+was not is left alone while the window has the size it was given for
+it: no unset_fullscreen, no unset_maximized (Hyprland reports maximized
+together with fullscreen), and no set_fullscreen on an output of our
+choice. An application that gives its window another size still leaves
+the state.
+
+Two things follow from it:
+- A window that keeps its fullscreen size on purpose is one that asked
+  for the state itself. A window that the compositor took into and out
+  of fullscreen is resized again.
+- When the compositor ends a state it chose, the size in that configure
+  is the size the window had before, also without the maximized or tiled
+  state: an ordinary window kept the size of the output after leaving
+  fullscreen.
+
+Tested with labwc 0.20.2 (headless, 3840x2160 at 150% and 125%), its
+ToggleFullscreen key binding and a test window, with a winewayland.so
+rebuilt from the build tree:
+- maximized window: never fullscreen before; fullscreen, back to the
+  maximized size, fullscreen again now
+- ordinary window: the toggles were undone and the window kept the size
+  of the output before; fullscreen, back to 1280x720, fullscreen again
+  now
+- a program that enters and leaves fullscreen itself, and one that does
+  so with a mode switch: unchanged
+Not tested: Hyprland, and Battle.net itself.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -527,6 +527,7 @@
+             struct xdg_toplevel_icon_v1 *xdg_toplevel_icon;
+             struct zxdg_toplevel_decoration_v1 *zxdg_toplevel_decoration_v1;
+             const struct wl_output *requested_output;
++            BOOL fullscreen_requested; /* we asked for the fullscreen state, the compositor did not choose it */
+         };
+         struct
+         {
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -2241,6 +2241,7 @@
+         }
+ 
+         surface->requested_output = NULL;
++        surface->fullscreen_requested = FALSE;
+         break;
+ 
+     case WAYLAND_SURFACE_ROLE_LAYER:
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -529,6 +529,23 @@
+     return FALSE;
+ }
+ 
++/* Whether the compositor has made the window fullscreen without being asked
++ * to (a key binding in Hyprland or labwc, a window menu) and the window goes
++ * along with it. That is not a Win32 state: the window keeps its styles, which
++ * do not say fullscreen, and has been given the size of the output. An
++ * application that gives its window another size leaves the state. */
++static BOOL wayland_surface_has_compositor_fullscreen(struct wayland_surface *surface)
++{
++    const RECT *rect = &surface->window.rect, *conf = &surface->current.rect;
++
++    if (surface->fullscreen_requested) return FALSE;
++    if (surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) return FALSE;
++    if (!(surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) return FALSE;
++
++    return rect->right - rect->left == conf->right - conf->left &&
++           rect->bottom - rect->top == conf->bottom - conf->top;
++}
++
+ static void wayland_surface_update_state_toplevel(struct wayland_surface *surface)
+ {
+     const RECT *rect = &surface->window.rect;
+@@ -557,15 +574,27 @@
+          * fullscreen, so keep the maximized bit while the window stays
+          * fullscreen: unsetting it makes those compositors leave fullscreen
+          * and send a tiled configure, which the application sees as a resize. */
++        /* The styles of a window that the compositor made fullscreen do not
++         * say so, and the window state derived from them made us ask the
++         * compositor to leave the state as soon as the window was updated
++         * again after the configure (Battle.net on Hyprland dropped out of
++         * fullscreen on the first toggle). Leave the compositor's choice alone. */
++        BOOL compositor_fullscreen = wayland_surface_has_compositor_fullscreen(surface);
++
++        if (compositor_fullscreen)
++            TRACE("hwnd=%p keeping the fullscreen state the compositor chose\n", surface->hwnd);
++
+         if (!(surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
+             (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
+             !(surface->window.state & surface->current.state &
+-              WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
++              WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
++            !compositor_fullscreen)
+         {
+             xdg_toplevel_unset_maximized(surface->xdg_toplevel);
+         }
+         if (!(surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+-            (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
++            (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
++            !compositor_fullscreen)
+         {
+             xdg_toplevel_unset_fullscreen(surface->xdg_toplevel);
+             wayland_surface_shortcut_control(surface, FALSE);
+@@ -589,6 +618,8 @@
+ 
+             if (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)
+             {
++                /* the compositor's own choice, there is nothing to ask for */
++                if (!surface->fullscreen_requested) goto skip_fullscreen;
+                 if (surface->requested_output != wl_output)
+                 {
+                     xdg_toplevel_unset_fullscreen(surface->xdg_toplevel);
+@@ -607,6 +638,7 @@
+             xdg_toplevel_set_fullscreen(surface->xdg_toplevel, wl_output);
+             wayland_surface_shortcut_control(surface, TRUE);
+             surface->requested_output = wl_output;
++            surface->fullscreen_requested = TRUE;
+ 
+         skip_fullscreen:
+             if (output) wayland_output_release(output);
+@@ -1182,7 +1214,13 @@
+      * transitioning from maximized/tiled to a stateless regular window. */
+     if ((state & ~WAYLAND_SURFACE_CONFIG_STATE_SUSPENDED) || surface->resizing ||
+         (surface->current.state & (WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED |
+-                                   WAYLAND_SURFACE_CONFIG_STATE_TILED)))
++                                   WAYLAND_SURFACE_CONFIG_STATE_TILED)) ||
++        /* A fullscreen state that the compositor chose gave the window the
++         * size of the output; the size it had before only comes back with
++         * this configure. An application that left the state itself has
++         * set the size it wants. */
++        ((surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
++         !surface->fullscreen_requested))
+     {
+         width = surface->processing.rect.right - surface->processing.rect.left;
+         height = surface->processing.rect.bottom - surface->processing.rect.top;
+@@ -1191,6 +1229,8 @@
+     {
+         width = height = 0;
+     }
++    /* a configure without the fullscreen state ends our own request for it */
++    if (!(state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) surface->fullscreen_requested = FALSE;
+ 
+     if ((state & WAYLAND_SURFACE_CONFIG_STATE_RESIZING) && !surface->resizing)
+     {
+@@ -1219,6 +1259,7 @@
+      * are very insistent on a particular fullscreen size (which may not match
+      * the monitor size). */
+     if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
++        surface->fullscreen_requested && /* not for a state the compositor chose and leaves again */
+         wayland_surface_config_is_compatible(&surface->processing, surface->window.rect,
+                                              surface->window.state))
+     {
