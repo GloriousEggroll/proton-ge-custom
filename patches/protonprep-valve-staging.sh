@@ -575,6 +575,12 @@ apply_all_in_dir() {
     echo "WINE: redirect NVIDIA Streamline dlls for PROTON_STREAMLINE_UPGRADE"
     apply_patch "../patches/proton/0003-HACK-ntdll-redirect-streamline-dlls-for-upgrade.patch"
 
+    # https://github.com/CachyOS/proton-cachyos/commit/e4c615b7393761b62914425933a25a6a600bb7ae
+    # by Noel Knubel, file unchanged. FSR4_MODEL (or PROTON_FSR4_MODEL) = fp8, int8, int8_lite or int8_rdna2;
+    # int8_lite needs an FSR 4.1.2+ amdxcffx64.dll. Requested in #874.
+    echo "WINE: -FSR4- select the FSR4 model with FSR4_MODEL"
+    apply_patch "../patches/proton/fsr4-model-select.patch"
+
     # https://github.com/GloriousEggroll/proton-ge-custom/pull/759
     echo "WINE: -PERF- read QueryPerformanceCounter from the TSC in user mode (DCS World: 39 -> 62 FPS)"
     apply_patch "../patches/proton/0001-ntdll-Read-QueryPerformanceCounter-from-the-TSC-in-us.patch"
