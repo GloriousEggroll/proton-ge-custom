@@ -911,6 +911,10 @@ apply_all_in_dir() {
     echo "WINE: -KERNEL32- keep GlobalMemoryStatus()'s 2 GB RAM limit with forced large address awareness (VtM Bloodlines memory check)"
     apply_patch "../patches/wine-hotfixes/pending/kernel32-keep-the-2gb-ram-limit-of-globalmemorystatus-with-forced-large-address-awareness.patch"
 
+    # after winewayland-dont-wait-for-the-compositor-on-every-front-buffer-flush.patch, which changes the same function
+    echo "WINE: -WAYLAND- winewayland: present the frame drawn before a stale EGL surface is renewed (first OpenGL frame of a window black)"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-present-the-frame-drawn-before-a-stale-egl-surface-is-renewed.patch"
+
     # after every other win32u/winex11 patch: follow-up to the child windows patch above
     echo "WINE: -X11- win32u, winex11: don't keep the surface of an exclusive fullscreen window for children with client surfaces (Return to Krondor black intro videos, #1028)"
     apply_patch "../patches/wine-hotfixes/pending/win32u-winex11-dont-keep-the-surface-of-exclusive-fullscreen-windows-for-children-with-client-surfaces.patch"
