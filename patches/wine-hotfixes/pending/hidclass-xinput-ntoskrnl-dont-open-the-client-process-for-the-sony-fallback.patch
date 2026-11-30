@@ -1,0 +1,152 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] hidclass.sys, xinput, ntoskrnl.exe: Don't open the client
+ process for the Sony fallback.
+
+hidclass keeps the process id of whoever opens a HID device, for the
+Sony native takeover, and took it from the requestor's process object:
+PsGetProcessId( IoGetRequestorProcess( irp ) ).
+
+Services run in service accounts since the Wine update in GE-Proton11-15,
+so winedevice.exe is LocalSystem. ntoskrnl opens the process of a client
+thread with PROCESS_QUERY_INFORMATION to make that object. A process can
+keep LocalSystem out of its DACL: FINAL FANTASY XIV starts its game
+process with a DACL that only has the user. The thread then has no
+process object, IoGetRequestorProcess() returns NULL, and the first open
+of any HID device from the game crashed winedevice.exe in
+PsGetProcessId(). Every controller was gone until the session ended.
+
+Take the process id from the thread, which has it without the process
+object: IoGetRequestorProcessId() now reads it from there.
+
+The XInput fallback registration had the same problem one step later.
+XInput passed an event handle, and hidclass opened the client process to
+duplicate it, which fails for such a process too. XInput now creates the
+event with a name made of its process id and an id, and hidclass opens it
+by that name. An event gets the default DACL of the token, which has
+LocalSystem.
+
+Reported with the analysis by Brady-Woods:
+https://github.com/GloriousEggroll/proton-ge-custom/issues/1053
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+--- a/dlls/hidclass.sys/device.c
++++ b/dlls/hidclass.sys/device.c
+@@ -180,18 +180,21 @@
+ {
+     struct hid_xinput_fallback_registration *registration = irp->AssociatedIrp.SystemBuffer;
+     struct hid_queue *queue = irp->Tail.Overlay.OriginalFileObject->FsContext;
+-    HANDLE event, process;
+-    BOOL ret;
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING str;
++    WCHAR name[80];
++    NTSTATUS status;
++    HANDLE event;
+     KIRQL irql;
+ 
+     if (!queue || !is_sony_controller( pdo )) return STATUS_NOT_SUPPORTED;
+-    if (!(process = OpenProcess( PROCESS_DUP_HANDLE, FALSE,
+-                                HandleToUlong( PsGetProcessId( IoGetRequestorProcess( irp ) ) ) )))
+-        return STATUS_ACCESS_DENIED;
+-    ret = DuplicateHandle( process, ULongToHandle( registration->takeover_event ), GetCurrentProcess(),
+-                           &event, EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, 0 );
+-    CloseHandle( process );
+-    if (!ret) return STATUS_INVALID_HANDLE;
++
++    /* Open the event by name, see HID_XINPUT_FALLBACK_EVENT_NAME. */
++    swprintf( name, ARRAY_SIZE(name), HID_XINPUT_FALLBACK_EVENT_NAME, HandleToUlong( queue->process_id ),
++              (UINT)(registration->takeover_event >> 32), (UINT)registration->takeover_event );
++    RtlInitUnicodeString( &str, name );
++    InitializeObjectAttributes( &attr, &str, 0, NULL, NULL );
++    if ((status = NtOpenEvent( &event, EVENT_MODIFY_STATE | SYNCHRONIZE, &attr ))) return status;
+     if (!ResetEvent( event ))
+     {
+         CloseHandle( event );
+@@ -936,7 +939,8 @@
+     if (!(queue = hid_queue_create())) irp->IoStatus.Status = STATUS_NO_MEMORY;
+     else
+     {
+-        queue->process_id = PsGetProcessId( IoGetRequestorProcess( irp ) );
++        /* not from the process object: the driver host cannot open every process */
++        queue->process_id = ULongToHandle( IoGetRequestorProcessId( irp ) );
+         KeAcquireSpinLock( &pdo->lock, &irql );
+         list_add_tail( &pdo->queues, &queue->entry );
+         KeReleaseSpinLock( &pdo->lock, irql );
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -4974,7 +4974,9 @@
+ ULONG WINAPI IoGetRequestorProcessId(IRP *irp)
+ {
+     TRACE("irp %p.\n", irp);
+-    return irp->Tail.Overlay.Thread->kthread.process->info.UniqueProcessId;
++    /* The thread has no process object when the process could not be opened,
++     * which a DACL without the driver host's account is enough for. */
++    return HandleToUlong( irp->Tail.Overlay.Thread->kthread.id.UniqueProcess );
+ }
+ 
+ #ifdef _WIN64
+--- a/dlls/xinput1_3/main.c
++++ b/dlls/xinput1_3/main.c
+@@ -660,6 +660,28 @@
+     return disable;
+ }
+ 
++/* Create the event that hidclass signals while the application reads the Sony
++ * controller itself. It is named, see HID_XINPUT_FALLBACK_EVENT_NAME. The id is
++ * unique in the process: the address of the slot tells the copies of this DLL
++ * apart, the counter the registrations of a slot. */
++static HANDLE create_native_input_event(int index, ULONGLONG *id)
++{
++    static LONG counter;
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING str;
++    WCHAR name[80];
++    HANDLE event;
++
++    *id = ((ULONGLONG)(WORD)InterlockedIncrement(&counter) << 48) |
++          ((ULONG_PTR)&controllers[index] & 0xffffffffffffull);
++    swprintf(name, ARRAY_SIZE(name), HID_XINPUT_FALLBACK_EVENT_NAME, (UINT)GetCurrentProcessId(),
++             (UINT)(*id >> 32), (UINT)*id);
++    RtlInitUnicodeString(&str, name);
++    InitializeObjectAttributes(&attr, &str, 0, NULL, NULL);
++    if (NtCreateEvent(&event, EVENT_ALL_ACCESS, &attr, NotificationEvent, FALSE)) return NULL;
++    return event;
++}
++
+ /* open a device with the given path at the given index, xinput_cs must be held */
+ static BOOL open_device_at_index(const WCHAR *device_path, int index, BOOL automatic)
+ {
+@@ -679,9 +701,9 @@
+     preparsed = NULL;
+     if (automatic)
+     {
+-        if (!(controllers[index].native_input_event = CreateEventW(NULL, TRUE, FALSE, NULL))) goto failed;
++        if (!(controllers[index].native_input_event = create_native_input_event(index, &registration.takeover_event)))
++            goto failed;
+         if (!(overlapped.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL))) goto failed;
+-        registration.takeover_event = (ULONG_PTR)controllers[index].native_input_event;
+         ret = DeviceIoControl(device, IOCTL_HID_WINE_REGISTER_XINPUT_FALLBACK, &registration,
+                 sizeof(registration), NULL, 0, &size, &overlapped);
+         if (!ret && GetLastError() == ERROR_IO_PENDING)
+--- a/include/wine/hid.h
++++ b/include/wine/hid.h
+@@ -248,10 +248,16 @@
+ /* internal: output report sent by the registered Sony XInput fallback */
+ #define IOCTL_HID_WINE_SET_XINPUT_OUTPUT_REPORT    HID_IN_CTL_CODE(304)
+ 
+-/* Fixed-width handle for WOW64 callers. The driver duplicates the event. */
++/* The caller creates the takeover event with a name made of its process id and
++ * an id of its choice, and the driver opens it by that name. The driver cannot
++ * be handed a handle: it runs in a service account, and a process may keep that
++ * account out of its DACL (FINAL FANTASY XIV does), so it cannot open the process
++ * to duplicate one. */
++#define HID_XINPUT_FALLBACK_EVENT_NAME L"\\BaseNamedObjects\\__wine_xinput_fallback_%08x_%08x%08x"
++
+ struct hid_xinput_fallback_registration
+ {
+-    ULONGLONG takeover_event;
++    ULONGLONG takeover_event; /* the id in the event name */
+ };
+ 
+ #endif /* __WINE_PARSE_H */
