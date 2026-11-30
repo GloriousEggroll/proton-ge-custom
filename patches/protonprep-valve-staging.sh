@@ -961,6 +961,9 @@ apply_all_in_dir() {
     echo "WINE: -WBEMPROX- leave removed devices out of Win32_PNPEntity (FFXIV: DualSense listed but no input in a prefix that ran with PROTON_PREFER_SDL=1 before, #1055)"
     apply_patch "../patches/wine-hotfixes/pending/wbemprox-leave-removed-devices-out-of-win32-pnpentity.patch"
 
+    echo "WINE: -WINEBUS- ignore the joystick of a keyboard (it took XInput slot 0 and games switched to it when the controller was unplugged); PROTON_ENABLE_KEYBOARD_GAMEPADS=1 keeps it"
+    apply_patch "../patches/wine-hotfixes/pending/winebus-ignore-the-joystick-of-a-keyboard.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
