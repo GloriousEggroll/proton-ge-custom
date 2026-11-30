@@ -928,6 +928,12 @@ apply_all_in_dir() {
     echo "WINE: -WAYLAND- honour WAYLANDDRV_FOCUS_LOSS=0 in window state updates (Age of Wonders hid its window on Alt+Tab on Wine-Wayland)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-honour-disabled-focus-loss-in-window-state-updates.patch"
 
+    # after the patch above and winewayland-restore-compositor-maximized-windows-that-cant-be-maximized.patch, which change the same file
+    echo "WINE: -WAYLAND- winewayland: give a window that the compositor maximizes the size of its configure (cut off on GNOME and Hyprland, not shown on cage)"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-limit-a-maximized-window-to-its-configure-when-it-is-tiled-as-well.patch"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-set-the-size-directly-where-maximizing-leaves-a-window-too-small.patch"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-give-a-window-the-non-client-area-of-the-configure-being-applied.patch"
+
     # https://gitlab.winehq.org/wine/wine/-/merge_requests/12499
     echo "WINE: -PENDING- dinput: map user offsets for effect parameters (WRC 8 force feedback with Fanatec wheel bases, PR #928)"
     apply_patch "../patches/wine-hotfixes/pending/dinput-map-user-offsets-for-effect-parameters.patch"
