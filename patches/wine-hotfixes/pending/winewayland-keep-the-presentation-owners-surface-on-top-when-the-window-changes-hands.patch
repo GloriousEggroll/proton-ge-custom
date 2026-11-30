@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jason Eggleston <eggnet@gmail.com>
+Date: Sun, 29 Nov 2026 12:17:37 -0800
+Subject: [PATCH] winewayland: Keep the presentation owner's surface on top
+ when the window changes hands.
+
+A surface that takes the window from another one attached to the same
+window was only restacked when its stacking relative to the parent
+changed. Where the owner cannot stack above the parent (a child window,
+alpha, shaped or decorated windows), both surfaces sit below it and the
+one placed last stays on top: the new owner's frames stayed hidden
+behind the previous owner's last frame.
+
+Attach the owner first and put it back on top when another surface was
+placed below the parent after it. Where the owner stacks above the
+parent, this also removes the state in which the previous owner was
+already below the opaque carrier and the new one not yet above it (a
+black window), and the full-size transparent carrier attached in
+between: the carrier follows the owner, which is now stacked before the
+others ask.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ dlls/winewayland.drv/wayland_surface.c | 57 +++++++++++++++++++++++---
+ dlls/winewayland.drv/waylanddrv.h      |  3 ++
+ 2 files changed, 55 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 5b89377572f..7af8b234e27 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -2682,6 +2682,10 @@ static BOOL wayland_client_surface_should_stack_above_parent(
+     return TRUE;
+ }
+ 
++/* Orders the client surfaces placed below their parent: the one placed last
++ * is on top of the others. */
++static LONG client_below_stamp;
++
+ static void wayland_client_surface_stack(struct wayland_surface *surface,
+                                          struct wayland_client_surface *client,
+                                          BOOL stack_above_parent)
+@@ -2695,8 +2699,11 @@ static void wayland_client_surface_stack(struct wayland_surface *surface,
+     if (effective_stack_above_parent)
+         wl_subsurface_place_above(client->wl_subsurface, surface->wl_surface);
+     else
++    {
+         wl_subsurface_place_below(client->wl_subsurface,
+                                   wayland_surface_client_stack_anchor(surface));
++        client->below_stamp = InterlockedIncrement(&client_below_stamp);
++    }
+     client->stack_above_parent = stack_above_parent;
+ }
+ 
+@@ -4861,6 +4868,40 @@ static void wayland_client_surface_restore_owner(
+     wayland_client_surface_set_owner(data, replacement);
+ }
+ 
++/* Below the parent, the client surface placed last is on top of the others.
++ * That has to be the owner's: its frames are the ones to show, and a surface
++ * that took the window from another one attached to it starts out under it. */
++static void wayland_client_surface_raise_owner(struct wayland_win_data *data,
++                                               struct wayland_client_surface *owner)
++{
++    struct wayland_client_surface *client;
++    struct wayland_win_data *toplevel_data;
++    struct wayland_surface *surface;
++    BOOL covered = FALSE;
++
++    if (!owner->wl_subsurface || owner->stack_above_parent) return;
++
++    LIST_FOR_EACH_ENTRY(client, &data->client_surfaces,
++                        struct wayland_client_surface, hwnd_entry)
++    {
++        if (client == owner || !client->wl_subsurface || client->stack_above_parent ||
++            client->toplevel_wl_surface != owner->toplevel_wl_surface)
++            continue;
++        if ((LONG)((ULONG)client->below_stamp - (ULONG)owner->below_stamp) > 0) covered = TRUE;
++    }
++    if (!covered || !(toplevel_data = wayland_win_data_get(owner->toplevel))) return;
++
++    if ((surface = toplevel_data->wayland_surface) &&
++        owner->toplevel_wl_surface == surface->wl_surface)
++    {
++        TRACE("hwnd=%p raising presentation owner %s\n", data->hwnd,
++              debugstr_client_surface(&owner->client));
++        wayland_client_surface_stack(surface, owner, FALSE);
++        wl_surface_commit(surface->wl_surface);
++    }
++    wayland_win_data_release(toplevel_data);
++}
++
+ static void client_surfaces_attach_info(struct wayland_win_data *data, HWND toplevel,
+                                         const struct client_attach_info *info)
+ {
+@@ -4868,6 +4909,16 @@ static void client_surfaces_attach_info(struct wayland_win_data *data, HWND topl
+     struct wayland_client_surface *owner = data->client_surface;
+     BOOL visible = toplevel && (info ? info->visible : is_client_visible(data->hwnd));
+ 
++    /* The owner first. Where a surface that takes the window over stacks above
++     * the parent, it does so under the previous owner, which keeps showing its
++     * last frame until it moves below: nothing else shows in between, and the
++     * carrier, which follows the owner, stays as it is. */
++    if (owner)
++    {
++        if (visible) wayland_client_surface_attach_info(owner, toplevel, info);
++        else wayland_client_surface_attach(owner, NULL);
++    }
++
+     /* Only native background presenters need compositor service. A pending
+      * native presenter must also be attached so host WSI can finish creating
+      * its swapchain; locally retired background swapchains remain detached. */
+@@ -4883,11 +4934,7 @@ static void client_surfaces_attach_info(struct wayland_win_data *data, HWND topl
+             wayland_client_surface_attach(surface, NULL);
+     }
+ 
+-    if (owner)
+-    {
+-        if (visible) wayland_client_surface_attach_info(owner, toplevel, info);
+-        else wayland_client_surface_attach(owner, NULL);
+-    }
++    if (owner && visible) wayland_client_surface_raise_owner(data, owner);
+ }
+ 
+ void wayland_client_surfaces_attach(struct wayland_win_data *data, HWND toplevel)
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 1fd3c281fb4..d2b5bd7f9d3 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -461,6 +461,9 @@ struct wayland_client_surface
+     const struct wl_surface *toplevel_wl_surface;
+     struct wl_subsurface *wl_subsurface;
+     BOOL stack_above_parent;
++    /* when the surface was last placed below its parent, see
++     * wayland_client_surface_raise_owner() */
++    LONG below_stamp;
+     struct wp_color_management_surface_v1 *wp_color_management_surface_v1;
+     struct wp_viewport *wp_viewport;
+     struct wp_content_type_v1 *wp_content_type_v1;

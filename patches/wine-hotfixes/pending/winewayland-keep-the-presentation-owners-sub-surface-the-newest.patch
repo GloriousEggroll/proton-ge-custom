@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jason Eggleston <eggnet@gmail.com>
+Date: Sun, 29 Nov 2026 12:17:37 -0800
+Subject: [PATCH] winewayland: Keep the presentation owner's sub-surface the
+ newest.
+
+KWin before 6.1 takes the sub-surface created last for the top surface
+of a fullscreen window, whatever the stacking order: it is the one KWin
+considers for direct scanout, and while there is one, KWin 5.27 ignores
+the repaints that any other surface asks for. The owner was always the
+newest client surface of its window or the only one attached. A host WSI
+presenter that takes the window by presenting is neither when a newer
+surface stays attached below it: on KWin 5.27 its frames were not shown
+until something else repainted the screen, and a FIFO present, which
+there waits in Mesa for the frame callback of the previous frame, never
+returned.
+
+Give the owner a new sub-surface when another surface of its window has
+a newer one. Only the sub-surface is replaced: the surface keeps its
+contents, its swapchains stay valid and an OpenGL drawable keeps its EGL
+surface, unlike those of a surface that is detached.
+
+Not where the compositor has wp_fifo_v1. The protocol is newer than
+KWin 6.1 (wayland-protocols 1.38), so no compositor that needs a new
+sub-surface has it. Where FIFO presents go through it, Mutter 51 has the
+toplevel suspended about three seconds after one of its sub-surfaces was
+replaced, while the window is on screen, and a client surface that is
+stacked while the toplevel is suspended goes below it: the next
+presenter that took the window was not shown until the window changed
+hands again.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ dlls/winewayland.drv/wayland.c         |  5 ++
+ dlls/winewayland.drv/wayland_surface.c | 83 +++++++++++++++++++++++++-
+ dlls/winewayland.drv/waylanddrv.h      |  5 ++
+ 3 files changed, 91 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/winewayland.drv/wayland.c b/dlls/winewayland.drv/wayland.c
+index f5f58a25234..ef950f17534 100644
+--- a/dlls/winewayland.drv/wayland.c
++++ b/dlls/winewayland.drv/wayland.c
+@@ -568,6 +568,10 @@ static void registry_handle_global(void *data, struct wl_registry *registry,
+         process_wayland.wl_fixes = wl_registry_bind(registry, id, &wl_fixes_interface, 2);
+     }
+ #endif
++    else if (strcmp(interface, "wp_fifo_manager_v1") == 0)
++    {
++        process_wayland.wp_fifo_manager_v1_id = id;
++    }
+     else if (strcmp(interface, "zwp_linux_dmabuf_v1") == 0)
+     {
+         process_wayland.zwp_linux_dmabuf_v1 =
+@@ -601,6 +605,7 @@ static void registry_handle_global_remove(void *data, struct wl_registry *regist
+ #endif
+ 
+     if (wayland_output_remove(id)) return;
++    if (process_wayland.wp_fifo_manager_v1_id == id) process_wayland.wp_fifo_manager_v1_id = 0;
+ 
+     seat = &process_wayland.seat;
+     if (seat->wl_seat && seat->global_id == id)
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 7af8b234e27..cee4e861371 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -4902,6 +4902,51 @@ static void wayland_client_surface_raise_owner(struct wayland_win_data *data,
+     wayland_win_data_release(toplevel_data);
+ }
+ 
++/* Orders the sub-surfaces of the client surfaces by age. */
++static LONG client_subsurface_stamp;
++
++/* KWin before 6.1 takes the sub-surface created last for the top one of a
++ * fullscreen window, whatever the stacking order, and KWin 5.27 then repaints
++ * the screen for that one only: an owner with an older sub-surface than another
++ * surface of its window would not be shown, and a FIFO present to it would wait
++ * for its frame callback forever. So far the owner was the newest surface or the
++ * only one attached. Give it a new sub-surface in that case, which, unlike
++ * detaching the surface, leaves its swapchains alone.
++ *
++ * Not where the compositor has wp_fifo_v1: that is newer than KWin 6.1, so no
++ * compositor that needs this has it. With FIFO presents through it, Mutter 51
++ * has the toplevel suspended about three seconds after a sub-surface of it was
++ * replaced, while the window is on screen, and what is stacked on a suspended
++ * toplevel goes below it. */
++static BOOL wayland_client_surface_has_newer_sibling(struct wayland_win_data *data,
++                                                     struct wayland_client_surface *owner)
++{
++    struct wayland_client_surface *client;
++
++    if (!owner->wl_subsurface || process_wayland.wp_fifo_manager_v1_id) return FALSE;
++
++    LIST_FOR_EACH_ENTRY(client, &data->client_surfaces,
++                        struct wayland_client_surface, hwnd_entry)
++    {
++        if (client == owner || !client->wl_subsurface ||
++            client->toplevel_wl_surface != owner->toplevel_wl_surface)
++            continue;
++        if ((LONG)((ULONG)client->subsurface_stamp - (ULONG)owner->subsurface_stamp) > 0)
++            return TRUE;
++    }
++    return FALSE;
++}
++
++static void wayland_client_surface_attach_owner(struct wayland_win_data *data,
++                                                struct wayland_client_surface *owner,
++                                                HWND toplevel,
++                                                const struct client_attach_info *info)
++{
++    owner->renew_subsurface = wayland_client_surface_has_newer_sibling(data, owner);
++    wayland_client_surface_attach_info(owner, toplevel, info);
++    owner->renew_subsurface = FALSE;
++}
++
+ static void client_surfaces_attach_info(struct wayland_win_data *data, HWND toplevel,
+                                         const struct client_attach_info *info)
+ {
+@@ -4915,7 +4960,7 @@ static void client_surfaces_attach_info(struct wayland_win_data *data, HWND topl
+      * carrier, which follows the owner, stays as it is. */
+     if (owner)
+     {
+-        if (visible) wayland_client_surface_attach_info(owner, toplevel, info);
++        if (visible) wayland_client_surface_attach_owner(data, owner, toplevel, info);
+         else wayland_client_surface_attach(owner, NULL);
+     }
+ 
+@@ -4934,7 +4979,13 @@ static void client_surfaces_attach_info(struct wayland_win_data *data, HWND topl
+             wayland_client_surface_attach(surface, NULL);
+     }
+ 
+-    if (owner && visible) wayland_client_surface_raise_owner(data, owner);
++    if (owner && visible)
++    {
++        /* A surface attached just now has a newer sub-surface than the owner. */
++        if (wayland_client_surface_has_newer_sibling(data, owner))
++            wayland_client_surface_attach_owner(data, owner, toplevel, info);
++        wayland_client_surface_raise_owner(data, owner);
++    }
+ }
+ 
+ void wayland_client_surfaces_attach(struct wayland_win_data *data, HWND toplevel)
+@@ -5630,6 +5681,7 @@ static void wayland_client_surface_attach_info(struct wayland_client_surface *cl
+         if (!client->wl_subsurface) goto done;
+ 
+         InterlockedIncrement(&client->attachment_generation);
++        client->subsurface_stamp = InterlockedIncrement(&client_subsurface_stamp);
+ 
+         /* Present contents independently of the parent surface. */
+         wl_subsurface_set_desync(client->wl_subsurface);
+@@ -5641,6 +5693,33 @@ static void wayland_client_surface_attach_info(struct wayland_client_surface *cl
+ 
+         TRACE("Created subsurface for toplevel=%p\n", toplevel);
+     }
++    else if (client->renew_subsurface && client->wl_subsurface)
++    {
++        /* see wayland_client_surface_has_newer_sibling() */
++        TRACE("hwnd=%p new sub-surface for presentation owner %s\n", hwnd,
++              debugstr_client_surface(&client->client));
++        wayland_client_surface_cancel_frame_callback(client);
++        wl_subsurface_destroy(client->wl_subsurface);
++        client->wl_subsurface =
++            wl_subcompositor_get_subsurface(process_wayland.wl_subcompositor,
++                                            client->wl_surface,
++                                            surface->wl_surface);
++        if (!client->wl_subsurface)
++        {
++            InterlockedIncrement(&client->attachment_generation);
++            client->toplevel = 0;
++            client->toplevel_wl_surface = NULL;
++            goto done;
++        }
++        /* The surface is the same one and has its role back at once: an
++         * OpenGL drawable keeps its EGL surface, and with it the frame it is
++         * about to present. */
++        client->subsurface_stamp = InterlockedIncrement(&client_subsurface_stamp);
++
++        wl_subsurface_set_desync(client->wl_subsurface);
++        wayland_client_surface_stack(surface, client, stack_above_parent);
++        SetRect(&client->rect, 0, 0, -1, -1);
++    }
+ 
+     if (hwnd == toplevel)
+     {
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index d2b5bd7f9d3..8ab323966d8 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -318,6 +318,7 @@ struct wayland
+     struct wp_color_manager_v1 *wp_color_manager_v1;
+     struct xdg_activation_v1 *xdg_activation_v1;
+     struct zwp_keyboard_shortcuts_inhibit_manager_v1* zwp_keyboard_shortcuts_inhibit_manager_v1;
++    uint32_t wp_fifo_manager_v1_id; /* not bound here, see wayland_client_surface_has_newer_sibling() */
+     struct wayland_seat seat;
+     struct wayland_keyboard keyboard;
+     struct wayland_pointer pointer;
+@@ -464,6 +465,10 @@ struct wayland_client_surface
+     /* when the surface was last placed below its parent, see
+      * wayland_client_surface_raise_owner() */
+     LONG below_stamp;
++    /* when the surface got its sub-surface, see
++     * wayland_client_surface_has_newer_sibling() */
++    LONG subsurface_stamp;
++    BOOL renew_subsurface;
+     struct wp_color_management_surface_v1 *wp_color_management_surface_v1;
+     struct wp_viewport *wp_viewport;
+     struct wp_content_type_v1 *wp_content_type_v1;

@@ -1,0 +1,661 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jason Eggleston <eggnet@gmail.com>
+Date: Sun, 29 Nov 2026 12:17:37 -0800
+Subject: [PATCH] win32u, winewayland: Take the window before the frame reaches
+ the host.
+
+A host WSI presenter took the window over after its present. A present
+to a surface hidden behind the owner's can wait for frame callbacks that
+the compositor does not send to a hidden surface: Mesa's FIFO present
+does, where the compositor has no wp_fifo_v1. It then never returned,
+the surface never became visible, and since host presents are
+serialized, the owner's presents waited behind it.
+
+Add a prepare_present callback that win32u calls before the host
+present, and take the window over there. Where the surface must stay
+hidden, the frame is discarded like the frames presented to a hidden
+window, by releasing the image: while the window is minimized, when
+nothing is shown and the owner keeps the window for when it comes back;
+when a later swapchain of the same present targets the same window; and
+when the presenters trade the window too often, where the presenter is
+retired as before. A present wait for a discarded frame returns at once,
+and so does one for a frame on a surface that lost the window before the
+frame was shown: its swapchain is no longer retired, which is what ended
+such a wait before.
+
+A frame of the previous owner may still be in the host when the window
+changes hands: where two presenters use two devices, or a swapchain is
+created while another one presents, another thread can be inside that
+present, waiting for the frame callback of its surface. Hidden at that
+moment it would never return, and no other present after it. A surface
+is marked from the callback until its present is over, and keeps its
+place on top for that long: the surfaces are restacked when the present
+has returned. win32u says when a present is over through a second
+callback, finish_present, however vkQueuePresentKHR is left: a present
+that failed, or whose surface was detached from its window in between,
+is not reported to the driver, and the mark would stay.
+
+Releasing an image takes swapchainMaintenance1 on the device, from
+VK_KHR_swapchain_maintenance1 or VK_EXT_swapchain_maintenance1, one of
+which DXVK enables. Host WSI swapchains whose frames cannot be discarded
+are retired to local images when they lose the window, as they were
+before they could take it by presenting.
+
+An OpenGL drawable presents through host WSI as well. It takes the
+window the same way: the driver calls the callback from its swap, and
+drops the frame by not swapping. Otherwise a swapchain could take the
+window from a drawable that had no way to take it back. A drawable
+cannot be recreated on local images, so one that is retired drops its
+frames until the presenter that kept the window goes quiet, which is
+when a retired swapchain is promoted. Wine gives every OpenGL context of
+a window a drawable of its own: of two contexts presenting to one
+window, only the newer one was shown.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ dlls/win32u/vulkan.c                   |  68 ++++++--
+ dlls/win32u/window.c                   |  26 +++
+ dlls/winewayland.drv/opengl.c          |   5 +
+ dlls/winewayland.drv/wayland_surface.c | 209 +++++++++++++++++++------
+ dlls/winewayland.drv/waylanddrv.h      |  13 +-
+ include/wine/gdi_driver.h              |   9 ++
+ 6 files changed, 275 insertions(+), 55 deletions(-)
+
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 8b22d71e1b1..a99a93c412b 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -461,6 +461,7 @@ struct swapchain
+     struct wine_managed_swapchain *managed; /* non-NULL => Wine owns the swapchain images */
+     BOOL client_active;             /* client-surface activation was committed */
+     BOOL native_presenter;          /* swapchain presents through host WSI */
++    LONG frame_discarded;           /* the driver had the last frame discarded instead of presented */
+ 
+     /* fs hack data below */
+     UINT fshack_dpi;
+@@ -5859,13 +5860,20 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
+     return res;
+ }
+ 
+-static BOOL should_skip_wait( HWND hwnd )
++static BOOL should_skip_wait( const struct swapchain *swapchain )
+ {
++    HWND hwnd = swapchain->surface->hwnd;
++
+     if (!NtUserIsWindowVisible( hwnd ))
+     {
+         WARN( "hwnd=%p not yet visible!\n", hwnd );
+         return TRUE;
+     }
++    /* a frame that was discarded is never presented */
++    if (ReadAcquire( &swapchain->frame_discarded )) return TRUE;
++    /* nor is a frame on a surface that another presenter of the window has
++     * hidden since: its swapchain stays valid, unlike one that was retired */
++    if (!ReadAcquire( &swapchain->surface->client->presentation_owner )) return TRUE;
+ 
+     return FALSE;
+ }
+@@ -5907,7 +5915,7 @@ static VkResult swapchain_wait_for_present( struct vulkan_device *device,
+         }
+ 
+         if (res != VK_TIMEOUT) return res;
+-        if (should_skip_wait( swapchain->surface->hwnd )) return VK_SUCCESS;
++        if (should_skip_wait( swapchain )) return VK_SUCCESS;
+ 
+         if (infinite && (stalled += slice) >= WINE_VK_PRESENT_WAIT_STALL_NS)
+         {
+@@ -5935,7 +5943,7 @@ static VkResult win32u_vkWaitForPresentKHR( VkDevice client_device, VkSwapchainK
+      * itself. Report presentation as proceeding. */
+     if (swapchain->managed) return VK_SUCCESS;
+ 
+-    if (swapchain->surface && should_skip_wait( swapchain->surface->hwnd ))
++    if (swapchain->surface && should_skip_wait( swapchain ))
+         return VK_SUCCESS;
+ 
+     return swapchain_wait_for_present( device, swapchain, presentId, timeout, NULL );
+@@ -5951,7 +5959,7 @@ static VkResult win32u_vkWaitForPresent2KHR( VkDevice client_device, VkSwapchain
+ 
+     if (swapchain->managed) return VK_SUCCESS;
+ 
+-    if (swapchain->surface && should_skip_wait( swapchain->surface->hwnd ))
++    if (swapchain->surface && should_skip_wait( swapchain ))
+         return VK_SUCCESS;
+ 
+     return swapchain_wait_for_present( device, swapchain, info->presentId,
+@@ -6652,6 +6660,20 @@ static PFN_vkReleaseSwapchainImagesKHR get_host_release_swapchain_images( const
+     return device->p_vkReleaseSwapchainImagesEXT;
+ }
+ 
++/* Whether a later host swapchain of the same present targets the same window:
++ * the last frame presented to a window is the one it shows. */
++static BOOL present_is_superseded( const VkPresentInfoKHR *present_info, uint32_t index )
++{
++    struct swapchain *swapchain = swapchain_from_handle( present_info->pSwapchains[index] );
++
++    for (uint32_t i = index + 1; i < present_info->swapchainCount; i++)
++    {
++        struct swapchain *other = swapchain_from_handle( present_info->pSwapchains[i] );
++        if (!other->managed && other->surface->hwnd == swapchain->surface->hwnd) return TRUE;
++    }
++    return FALSE;
++}
++
+ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentInfoKHR *client_present_info )
+ {
+     VkPresentInfoKHR present_info_data = *client_present_info;
+@@ -6670,6 +6692,9 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+     BOOL skip_managed = FALSE;
+     BOOL managed_present_waits_consumed = FALSE;
+     PFN_vkReleaseSwapchainImagesKHR release_images = get_host_release_swapchain_images( device );
++    BOOL can_release = !!release_images;
++    struct client_surface **prepared;
++    uint32_t prepared_count = 0;
+     VkCommandBuffer *blit_cmds;
+     struct mempool pool = {0};
+     uint32_t blit_count = 0;
+@@ -6683,6 +6708,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+         !(host_indices = mem_alloc( &pool, present_info->swapchainCount * sizeof(*host_indices) ))) goto failed;
+     if (present_info->swapchainCount > ARRAY_SIZE(hidden_indices_buffer) &&
+         !(hidden_indices = mem_alloc( &pool, present_info->swapchainCount * sizeof(*hidden_indices) ))) goto failed;
++    if (!(prepared = mem_alloc( &pool, present_info->swapchainCount * sizeof(*prepared) ))) goto failed;
+ 
+     for (uint32_t i = 0; i < present_info->swapchainCount; ++i)
+     {
+@@ -6733,14 +6759,35 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+             if (!first_managed) first_managed = swapchain->managed;
+             continue;
+         }
++        WriteRelease( &swapchain->frame_discarded, FALSE );
+         /* A hidden window is never shown, and on Wayland its client surface has no
+          * role, so the compositor never sends the frame callbacks a FIFO present
+          * waits for (NVIDIA blocks forever). Release the image instead, like the
+          * presentation engine discards it on Windows. */
+-        if (release_images && !is_window_visible( swapchain->surface->hwnd ))
++        if (!is_window_visible( swapchain->surface->hwnd ))
+         {
+-            hidden_indices[hidden_count++] = i;
+-            continue;
++            if (can_release)
++            {
++                hidden_indices[hidden_count++] = i;
++                continue;
++            }
++        }
++        /* The same goes for a surface hidden behind another presenter's of the
++         * window. The driver makes this one the surface that shows first, or has
++         * the frame discarded where it must stay hidden. It is told when the
++         * present is over, however this function is left. */
++        else
++        {
++            BOOL show = client_surface_prepare_present( swapchain->surface->client,
++                                                        present_is_superseded( present_info, i ), can_release );
++
++            prepared[prepared_count++] = swapchain->surface->client;
++            if (!show && can_release)
++            {
++                WriteRelease( &swapchain->frame_discarded, TRUE );
++                hidden_indices[hidden_count++] = i;
++                continue;
++            }
+         }
+         swapchains[host_count] = swapchain->obj.host.swapchain;
+         host_indices[host_count] = i;
+@@ -6941,8 +6988,10 @@ host_present_done:
+ 
+         /* A locally retired presenter discards its frames, but the driver still
+          * needs to know that it presents: it may be the presenter the application
+-         * uses now, after the presentation owner went quiet. */
+-        if (!swapchain->managed || !swapchain->managed->discard || swapchain_res >= VK_SUCCESS)
++         * uses now, after the presentation owner went quiet. A frame the driver
++         * had discarded is none of its business any more. */
++        if (!ReadAcquire( &swapchain->frame_discarded ) &&
++            (!swapchain->managed || !swapchain->managed->discard || swapchain_res >= VK_SUCCESS))
+             client_surface_present( surface->client );
+ 
+         if (swapchain->managed) continue; /* managed already set its own result */
+@@ -6987,6 +7036,7 @@ host_present_done:
+     }
+ 
+ failed:
++    for (uint32_t i = 0; i < prepared_count; i++) client_surface_finish_present( prepared[i] );
+     mem_free( &pool );
+     return res;
+ }
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 837763bc0f5..e537a07231c 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -398,6 +398,32 @@ void client_surface_present( struct client_surface *surface )
+     else if (child) window_surface_clear_child_self_paint( child );
+ }
+ 
++/* Tells the driver that a swapchain is about to present to the surface through
++ * host WSI, and whether the frame can be discarded instead. Returns FALSE if it
++ * should be. A driver calls it for its OpenGL drawables, which present through
++ * host WSI as well. */
++BOOL client_surface_prepare_present( struct client_surface *surface, BOOL superseded, BOOL discardable )
++{
++    BOOL ret = TRUE;
++
++    pthread_mutex_lock( &surfaces_lock );
++    /* only a driver that selects a presenter for the window has something to prepare */
++    if (surface->hwnd && surface->funcs->is_presentation_candidate && surface->funcs->prepare_present)
++        ret = surface->funcs->prepare_present( surface, superseded, discardable );
++    pthread_mutex_unlock( &surfaces_lock );
++    return ret;
++}
++
++/* Tells the driver that the present it was told about with client_surface_prepare_present() is over.
++ * Every such call is followed by this one, also where the present failed or the surface has been
++ * detached from its window since. */
++void client_surface_finish_present( struct client_surface *surface )
++{
++    pthread_mutex_lock( &surfaces_lock );
++    if (surface->funcs->finish_present) surface->funcs->finish_present( surface );
++    pthread_mutex_unlock( &surfaces_lock );
++}
++
+ void client_surface_update( struct client_surface *surface )
+ {
+     pthread_mutex_lock( &surfaces_lock );
+diff --git a/dlls/winewayland.drv/opengl.c b/dlls/winewayland.drv/opengl.c
+index e0b18d3f30f..57f1d769d59 100644
+--- a/dlls/winewayland.drv/opengl.c
++++ b/dlls/winewayland.drv/opengl.c
+@@ -393,6 +393,11 @@ static BOOL wayland_drawable_swap(struct opengl_drawable *base)
+             return GL_SWAP_HELD;
+     }
+ 
++    /* The drawable presents through host WSI like a swapchain: it takes the
++     * window by presenting, and the frame is dropped where the surface has to
++     * stay hidden, see wayland_client_surface_prepare_present(). */
++    if (!client_surface_prepare_present(base->client, FALSE, TRUE)) return TRUE;
++
+     client_surface_present(base->client);
+     if (!surface->toplevel && !surface->hwnd_dmabuf_producer)
+         return TRUE;
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index cee4e861371..c85043630c7 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -4806,19 +4806,26 @@ static BOOL wayland_client_surface_is_presentation_candidate(
+     return FALSE;
+ }
+ 
+-/* Presentation ownership follows graphics-surface creation order. Replacement
+- * flip-model presenters are newer than the legacy presenter they supersede.
+- * A locally retired presenter that keeps presenting after the owner stopped
+- * is moved to the newest position, see wayland_client_surface_present_retired(). */
+-/* Whether the surface has a swapchain that was retired to local images: an
+- * ownership change must invalidate it, so that the application recreates it
+- * for the new state. Host WSI swapchains keep presenting to their surface,
+- * which only changes stacking, see wayland_client_surface_present_native(). */
+-static BOOL wayland_client_surface_has_local_presenter(struct wayland_client_surface *surface)
++/* Whether an ownership change must invalidate the surface's swapchains, so that
++ * the application recreates them for the new state: a swapchain that was retired
++ * to local images always. Host WSI swapchains keep presenting to their surface,
++ * which only changes stacking, see wayland_client_surface_prepare_present(),
++ * provided that their frames can be discarded while the surface is hidden. If
++ * not, they are retired when they lose the window, as a present to a hidden
++ * surface may never return. */
++static BOOL wayland_client_surface_needs_recreation(struct wayland_client_surface *surface)
+ {
+-    return ReadAcquire(&surface->client.active_ref) > ReadAcquire(&surface->client.native_ref);
++    LONG active = ReadAcquire(&surface->client.active_ref);
++
++    return active > ReadAcquire(&surface->client.native_ref) || (active && !surface->discardable);
+ }
+ 
++/* Presentation ownership follows graphics-surface creation order. Replacement
++ * flip-model presenters are newer than the legacy presenter they supersede.
++ * A locally retired presenter that keeps presenting after the owner stopped
++ * is moved to the newest position, see wayland_client_surface_present_retired(),
++ * and so is a host WSI presenter that presents, see
++ * wayland_client_surface_prepare_present(). */
+ static BOOL wayland_client_surface_set_owner(struct wayland_win_data *data,
+                                              struct wayland_client_surface *surface)
+ {
+@@ -4830,15 +4837,16 @@ static BOOL wayland_client_surface_set_owner(struct wayland_win_data *data,
+     if (previous)
+     {
+         InterlockedExchange(&previous->client.presentation_owner, FALSE);
+-        if (wayland_client_surface_has_local_presenter(previous))
++        if (wayland_client_surface_needs_recreation(previous))
+             client_surface_invalidate_presentation(&previous->client);
+     }
+     data->client_surface = surface;
+     if (surface)
+     {
+         InterlockedExchange(&surface->client.presentation_owner, TRUE);
++        surface->retired = FALSE;
+         WriteRelease(&surface->last_present_time, NtGetTickCount());
+-        if (wayland_client_surface_has_local_presenter(surface))
++        if (wayland_client_surface_needs_recreation(surface))
+             client_surface_invalidate_presentation(&surface->client);
+     }
+ 
+@@ -4846,7 +4854,7 @@ static BOOL wayland_client_surface_set_owner(struct wayland_win_data *data,
+                         struct wayland_client_surface, hwnd_entry)
+     {
+         if (client == previous || client == surface ||
+-            !wayland_client_surface_has_local_presenter(client))
++            !wayland_client_surface_needs_recreation(client))
+             continue;
+         client_surface_invalidate_presentation(&client->client);
+     }
+@@ -4953,6 +4961,20 @@ static void client_surfaces_attach_info(struct wayland_win_data *data, HWND topl
+     struct wayland_client_surface *surface;
+     struct wayland_client_surface *owner = data->client_surface;
+     BOOL visible = toplevel && (info ? info->visible : is_client_visible(data->hwnd));
++    BOOL busy = FALSE;
++
++    /* A surface that lost the window while a frame is on its way to it through
++     * host WSI stays where it is, on top, until that present has returned, see
++     * wayland_client_surface_present(): the present may be waiting for the
++     * frame callback of the surface, which a hidden surface does not get. The
++     * new owner gets no new sub-surface until then, and is stacked under it
++     * where the two stack on the same side of the parent. */
++    if (visible)
++    {
++        LIST_FOR_EACH_ENTRY(surface, &data->client_surfaces,
++                            struct wayland_client_surface, hwnd_entry)
++            if (surface != owner && surface->host_present) busy = TRUE;
++    }
+ 
+     /* The owner first. Where a surface that takes the window over stacks above
+      * the parent, it does so under the previous owner, which keeps showing its
+@@ -4960,8 +4982,9 @@ static void client_surfaces_attach_info(struct wayland_win_data *data, HWND topl
+      * carrier, which follows the owner, stays as it is. */
+     if (owner)
+     {
+-        if (visible) wayland_client_surface_attach_owner(data, owner, toplevel, info);
+-        else wayland_client_surface_attach(owner, NULL);
++        if (!visible) wayland_client_surface_attach(owner, NULL);
++        else if (busy) wayland_client_surface_attach_info(owner, toplevel, info);
++        else wayland_client_surface_attach_owner(data, owner, toplevel, info);
+     }
+ 
+     /* Only native background presenters need compositor service. A pending
+@@ -4971,6 +4994,7 @@ static void client_surfaces_attach_info(struct wayland_win_data *data, HWND topl
+                         struct wayland_client_surface, hwnd_entry)
+     {
+         if (surface == owner) continue;
++        if (visible && surface->host_present) continue;
+ 
+         if ((ReadAcquire(&surface->client.native_ref) ||
+              ReadAcquire(&surface->client.native_pending_ref)) && visible)
+@@ -4979,7 +5003,7 @@ static void client_surfaces_attach_info(struct wayland_win_data *data, HWND topl
+             wayland_client_surface_attach(surface, NULL);
+     }
+ 
+-    if (owner && visible)
++    if (owner && visible && !busy)
+     {
+         /* A surface attached just now has a newer sub-surface than the owner. */
+         if (wayland_client_surface_has_newer_sibling(data, owner))
+@@ -5276,49 +5300,130 @@ static void wayland_client_surface_present_retired(struct wayland_client_surface
+ #define PRESENTER_SWITCH_WINDOW_MS 1000
+ #define PRESENTER_SWITCH_MAX 4
+ 
+-/* A host WSI swapchain that is not the presentation owner presented: its frame
+- * is on its surface, below the owner's. Windows shows the last frame presented
+- * to a window, so make it the owner, which only restacks the surfaces: neither
+- * swapchain is recreated and no frame is discarded. Games with an exclusive
+- * fullscreen swapchain and a windowed one, like Warhammer Survivors, switch
+- * between them on every Alt+Tab. Presenters that keep taking the window from
+- * each other present at the same time: retire this one to local images, as
+- * the newest active presenter owns the window then. */
+-static void wayland_client_surface_present_native(struct wayland_client_surface *surface)
++/* Whether the client surfaces of a window keep their stacking because it is
++ * minimized, see wayland_client_surface_attach_info(). */
++static BOOL wayland_toplevel_is_minimized(HWND toplevel)
++{
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++    BOOL ret = FALSE;
++
++    if (!(data = wayland_win_data_get(toplevel))) return FALSE;
++    if ((surface = data->wayland_surface))
++        ret = surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL && surface->window.minimized;
++    wayland_win_data_release(data);
++    return ret;
++}
++
++/* A host WSI swapchain or an OpenGL drawable is about to present to the
++ * surface. If the surface is not the presentation owner, it takes the window
++ * over: Windows shows the last frame presented to a window, and that only
++ * restacks the surfaces, neither swapchain is recreated and no frame is
++ * discarded. Games with an exclusive fullscreen swapchain and a windowed one,
++ * like Warhammer Survivors, switch between them on every Alt+Tab.
++ *
++ * It does so before the frame reaches the host. A compositor sends no frame
++ * callbacks to a surface hidden behind the owner's, and a host present that
++ * waits for one, as Mesa's does in FIFO mode without wp_fifo_v1, would never
++ * return to let the surface become visible.
++ *
++ * For the same reason the frame is discarded where the surface must stay
++ * hidden: while the window is minimized, when nothing is shown and the owner
++ * keeps the window for when it comes back; when a later swapchain of the same
++ * present targets the window as well, which is then the one to show; and when
++ * presenters keep taking the window from each other, which means that they
++ * present at the same time: this one is then retired, and the other one keeps
++ * the window until it goes quiet, see wayland_client_surface_present_retired().
++ * A swapchain is recreated on local images for that. An OpenGL drawable cannot
++ * be, its frames are dropped here.
++ *
++ * A frame of the previous owner may still be in the host at that time, in a
++ * present of another thread that waits for the frame callback of its surface.
++ * The surface is marked as having a frame in the host from here until the
++ * present is reported, and is left on top for that long, see
++ * client_surfaces_attach_info(): hidden, it would wait forever, and every
++ * other present behind it, as win32u lets one into the host at a time.
++ *
++ * All of this needs frames that can be discarded: the swapchain maintenance
++ * extension (KHR or EXT) on the device, or OpenGL, where a frame is discarded
++ * by not swapping. Without that the surface was invalidated when it lost the
++ * window, and its swapchain is recreated on local images, as before. So is,
++ * with or without it, a swapchain that is created while its surface is not the
++ * presentation candidate: wayland_client_surface_present_retired() and its
++ * rules apply to all of these. */
++static BOOL wayland_client_surface_prepare_present(struct client_surface *client, BOOL superseded,
++                                                   BOOL discardable)
+ {
++    struct wayland_client_surface *surface = impl_from_client_surface(client);
+     struct wayland_client_surface *owner;
+     struct client_attach_info info;
+     struct wayland_win_data *data;
++    BOOL minimized, ret = TRUE;
+     DWORD now;
+ 
+-    get_client_attach_info(surface->client.hwnd, &info);
+-    if (!info.visible) return;
+-    if (!(data = wayland_win_data_get(surface->client.hwnd))) return;
++    if (!ReadAcquire(&client->native_ref) || surface->hwnd_dmabuf_producer) return TRUE;
++    surface->discardable = discardable;
++    if (!discardable) return TRUE;
++    if (superseded)
++    {
++        TRACE("hwnd=%p discarding the frame of %s, a later swapchain presents to the window\n",
++              client->hwnd, debugstr_client_surface(client));
++        return FALSE;
++    }
++    if (ReadAcquire(&client->presentation_owner))
++    {
++        surface->host_present = TRUE;
++        return TRUE;
++    }
++    if (surface->retired)
++    {
++        wayland_client_surface_present_retired(surface);
++        return !!ReadAcquire(&client->presentation_owner);
++    }
++
++    get_client_attach_info(client->hwnd, &info);
++    if (!info.visible) return TRUE;
++    minimized = !!(NtUserGetWindowLongW(info.toplevel, GWL_STYLE) & WS_MINIMIZE);
++    if (!(data = wayland_win_data_get(client->hwnd))) return TRUE;
+ 
+     if ((owner = data->client_surface) && owner != surface && !list_empty(&surface->hwnd_entry))
+     {
+-        now = NtGetTickCount();
+-        if (now - data->presenter_switch_time > PRESENTER_SWITCH_WINDOW_MS)
+-        {
+-            data->presenter_switch_time = now;
+-            data->presenter_switches = 0;
+-        }
+-        if (++data->presenter_switches > PRESENTER_SWITCH_MAX)
++        if (minimized || wayland_toplevel_is_minimized(info.toplevel))
+         {
+-            TRACE("hwnd=%p presenters %s and %s present at the same time, retiring %s\n", data->hwnd,
+-                  debugstr_client_surface(&surface->client), debugstr_client_surface(&owner->client),
+-                  debugstr_client_surface(&surface->client));
+-            client_surface_invalidate_presentation(&surface->client);
++            TRACE("hwnd=%p discarding the frame of host presenter %s, the window is minimized\n",
++                  data->hwnd, debugstr_client_surface(client));
++            ret = FALSE;
+         }
+         else
+         {
+-            TRACE("hwnd=%p host presenter %s presented, taking the window from %s\n", data->hwnd,
+-                  debugstr_client_surface(&surface->client), debugstr_client_surface(&owner->client));
+-            wayland_client_surface_register_latest(data, surface);
+-            wayland_client_surface_update_owner(data, &info);
++            now = NtGetTickCount();
++            if (now - data->presenter_switch_time > PRESENTER_SWITCH_WINDOW_MS)
++            {
++                data->presenter_switch_time = now;
++                data->presenter_switches = 0;
++            }
++            if (++data->presenter_switches > PRESENTER_SWITCH_MAX)
++            {
++                TRACE("hwnd=%p presenters %s and %s present at the same time, retiring %s\n", data->hwnd,
++                      debugstr_client_surface(client), debugstr_client_surface(&owner->client),
++                      debugstr_client_surface(client));
++                client_surface_invalidate_presentation(client);
++                surface->retired = TRUE;
++                ret = FALSE;
++            }
++            else
++            {
++                TRACE("hwnd=%p host presenter %s presents, taking the window from %s%s\n", data->hwnd,
++                      debugstr_client_surface(client), debugstr_client_surface(&owner->client),
++                      owner->host_present ? ", which has a frame in the host" : "");
++                wayland_client_surface_register_latest(data, surface);
++                wayland_client_surface_update_owner(data, &info);
++                surface->host_present = TRUE;
++            }
+         }
+     }
+     wayland_win_data_release(data);
++    return ret;
+ }
+ 
+ static void wayland_client_surface_present(struct client_surface *client, HDC hdc)
+@@ -5327,6 +5432,7 @@ static void wayland_client_surface_present(struct client_surface *client, HDC hd
+     HWND hwnd = client->hwnd, toplevel = NtUserGetAncestor(hwnd, GA_ROOT);
+ 
+     TRACE("%s hdc=%p toplevel=%p\n", debugstr_client_surface(client), hdc, toplevel);
++    surface->host_present = FALSE;
+     wayland_client_surface_update_visual_constraint(surface, toplevel);
+ 
+     /* A dmabuf producer presents through the hwnd-dmabuf path, not this
+@@ -5350,12 +5456,22 @@ static void wayland_client_surface_present(struct client_surface *client, HDC hd
+     /* This frame went to the surface through host WSI. */
+     WriteRelease(&surface->present_serial, InterlockedIncrement(&client_present_serial));
+     surface->has_presented = TRUE;
+-    if (!ReadAcquire(&client->presentation_owner))
+-        wayland_client_surface_present_native(surface);
+     wayland_client_surface_update(client);
+     ensure_window_surface_contents(toplevel);
+ }
+ 
++/* The present that wayland_client_surface_prepare_present() was called for is
++ * over. A present that was reported has taken the mark away already, see
++ * wayland_client_surface_present(). One that failed in win32u, or whose surface
++ * was detached from its window in between, is not reported: without this the
++ * surface would keep its place on top for as long as it is not the owner. */
++static void wayland_client_surface_finish_present(struct client_surface *client)
++{
++    struct wayland_client_surface *surface = impl_from_client_surface(client);
++
++    surface->host_present = FALSE;
++}
++
+ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
+ {
+     struct wayland_client_surface *owner;
+@@ -5388,6 +5504,7 @@ static struct client_surface *wayland_client_surface_activate(struct client_surf
+     if (!(data = wayland_win_data_get(client->hwnd))) return client;
+ 
+     wayland_client_surface_register(data, surface);
++    surface->retired = FALSE;
+     owner = wayland_client_surface_find_owner(data, NULL, TRUE);
+     wayland_client_surface_set_owner(data, owner);
+     client_surfaces_attach_info(data, info.toplevel, &info);
+@@ -5436,6 +5553,8 @@ static const struct client_surface_funcs wayland_client_surface_funcs =
+     .activate = wayland_client_surface_activate,
+     .deactivate = wayland_client_surface_deactivate,
+     .present = wayland_client_surface_present,
++    .prepare_present = wayland_client_surface_prepare_present,
++    .finish_present = wayland_client_surface_finish_present,
+ };
+ 
+ static void client_dmabuf_feedback_handle_done(void *data, struct zwp_linux_dmabuf_feedback_v1 *feedback)
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 8ab323966d8..dc62f9c3222 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -469,6 +469,17 @@ struct wayland_client_surface
+      * wayland_client_surface_has_newer_sibling() */
+     LONG subsurface_stamp;
+     BOOL renew_subsurface;
++    /* win32u can discard the frames that host WSI swapchains present to the
++     * surface, known from the first of them */
++    BOOL discardable;
++    /* lost the window to a presenter that presents at the same time, see
++     * wayland_client_surface_prepare_present() */
++    BOOL retired;
++    /* a frame is on its way to the surface through host WSI: from
++     * wayland_client_surface_prepare_present() until the present is reported,
++     * or is over without that, see wayland_client_surface_finish_present().
++     * The surface keeps its place in the stack for that long. */
++    BOOL host_present;
+     struct wp_color_management_surface_v1 *wp_color_management_surface_v1;
+     struct wp_viewport *wp_viewport;
+     struct wp_content_type_v1 *wp_content_type_v1;
+@@ -735,7 +746,7 @@ struct wayland_win_data
+     /* all graphics clients targeting this HWND, oldest to newest */
+     struct list client_surfaces;
+     /* host WSI presenters that took the window over by presenting, see
+-     * wayland_client_surface_present_native() */
++     * wayland_client_surface_prepare_present() */
+     DWORD presenter_switch_time;
+     UINT presenter_switches;
+     /* track a stale client surface to ensure DMABUF modifiers stay valid */
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+index 04c20ccbcf9..33abd881b18 100644
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -262,6 +262,13 @@ struct client_surface_funcs
+     void (*deactivate)( struct client_surface *surface );
+     /* present the client surface if necessary, hdc != NULL when offscreen, called from render thread */
+     void (*present)( struct client_surface *surface, HDC hdc );
++    /* a swapchain or an OpenGL drawable is about to present to the surface through host WSI, called
++     * from render thread; superseded when a later swapchain of the same present targets the same
++     * window; returning FALSE discards the frame instead, which is only possible when discardable */
++    BOOL (*prepare_present)( struct client_surface *surface, BOOL superseded, BOOL discardable );
++    /* the present that prepare_present was called for is over, whether or not the frame was presented
++     * and whether or not the surface is still attached to a window, called from render thread */
++    void (*finish_present)( struct client_surface *surface );
+ };
+ 
+ struct client_surface
+@@ -291,6 +298,8 @@ W32KAPI BOOL client_surface_activate( struct client_surface *surface, BOOL nativ
+                                       struct client_surface **owner );
+ W32KAPI void client_surface_deactivate( struct client_surface *surface, BOOL native );
+ W32KAPI void client_surface_present( struct client_surface *surface );
++W32KAPI BOOL client_surface_prepare_present( struct client_surface *surface, BOOL superseded, BOOL discardable );
++W32KAPI void client_surface_finish_present( struct client_surface *surface );
+ W32KAPI void client_surface_update( struct client_surface *surface );
+ W32KAPI void update_client_surfaces( HWND hwnd );
+ W32KAPI void detach_client_surfaces( HWND hwnd );
