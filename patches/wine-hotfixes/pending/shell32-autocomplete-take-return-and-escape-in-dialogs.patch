@@ -1,30 +1,44 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Vladyslav Karpenko <46854131+Vladkarok@users.noreply.github.com>
-Date: Sun, 29 Nov 2026 21:18:50 +0100
-Subject: [PATCH] shell32: Let the autocomplete list take Return and Escape
- in dialogs.
+Date: Mon, 30 Nov 2026 02:48:17 +0100
+Subject: [PATCH] shell32: Let the autocomplete list take Return and Escape in
+ dialogs.
 
 In a dialog, IsDialogMessage turned Return into OK and Escape into
 Cancel before the edit control saw them, so Return could not pick the
 selected suggestion and Escape closed the whole dialog instead of the
 list. While the list is shown, the edit control now asks for Escape,
-and for Return when a suggestion is selected.
+Return when a suggestion is selected, Tab when ACO_USETAB is set, and
+Ctrl+Return when quickComplete is configured.
 
-The object also went away on WM_DESTROY and put the original window
-procedure back, which dropped any subclass a program had put on top
-of it, and a program that passed WM_NCDESTROY on afterwards crashed on
-the missing property. Programs often subclass the file name box of a
-hooked file dialog, which now has autocomplete. Tear down on
-WM_NCDESTROY instead, and only put the procedure back when it is still
-ours.
+Also fix three hazards exposed when attaching IAutoComplete with an
+IACList source to file dialogs:
+- Guard len > 0 before reading text[len - 1] in autocomplete_text(),
+  avoiding an underflow read when ResetEnumerator runs on an empty box.
+- Own the popup listbox by the edit control's root window with
+  WS_EX_TOOLWINDOW (clearing the handle on WM_NCDESTROY), so it stays
+  above topmost dialogs and maps as a Wayland popup instead of a
+  top-level window.
+- Tear down on WM_NCDESTROY rather than WM_DESTROY, and only restore
+  the original window procedure when it is still ours, so a subclass
+  installed on top of the file name box does not crash on teardown.
 ---
- dlls/shell32/autocomplete.c | 27 ++++++++++++++++++++++++---
- 1 file changed, 24 insertions(+), 3 deletions(-)
+ dlls/shell32/autocomplete.c | 49 ++++++++++++++++++++++++++++++++-----
+ 1 file changed, 43 insertions(+), 6 deletions(-)
 
 diff --git a/dlls/shell32/autocomplete.c b/dlls/shell32/autocomplete.c
-index e39e3662..71a600fc 100644
+index e39e3662..219b6c91 100644
 --- a/dlls/shell32/autocomplete.c
 +++ b/dlls/shell32/autocomplete.c
+@@ -625,7 +625,7 @@ static void autocomplete_text(IAutoCompleteImpl *ac, HWND hwnd, enum autoappend_
+ 
+     if (ac->aclist)
+     {
+-        if (text[len - 1] == '\\' || text[len - 1] == '/')
++        if (len && (text[len - 1] == '\\' || text[len - 1] == '/'))
+             flag = autoappend_flag_no;
+         expanded = aclist_expand(ac, text);
+     }
 @@ -752,7 +752,10 @@ static LRESULT APIENTRY ACEditSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam,
      IAutoCompleteImpl *This = GetPropW(hwnd, autocomplete_propertyW);
      LRESULT ret;
@@ -37,26 +51,36 @@ index e39e3662..71a600fc 100644
  
      switch (uMsg)
      {
-@@ -781,6 +784,18 @@ static LRESULT APIENTRY ACEditSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam,
+@@ -781,6 +784,28 @@ static LRESULT APIENTRY ACEditSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam,
                  show_listbox(This);
              break;
          }
 +        case WM_GETDLGCODE:
 +            ret = CallWindowProcW(This->wpOrigEditProc, hwnd, uMsg, wParam, lParam);
-+            /* In a dialog, Return picks the selected suggestion and Escape
-+               closes the list, instead of pressing OK or Cancel */
-+            if ((This->options & ACO_AUTOSUGGEST) && lParam && IsWindowVisible(This->hwndListBoxOwner))
++            /* In a dialog, let Return pick the selected suggestion, Escape close the
++               list, Tab cycle when ACO_USETAB is set, and Ctrl+Return run quickComplete */
++            if (lParam)
 +            {
 +                MSG *msg = (MSG *)lParam;
-+                if (msg->message == WM_KEYDOWN && (msg->wParam == VK_ESCAPE || (msg->wParam == VK_RETURN
-+                        && SendMessageW(This->hwndListBox, LB_GETCURSEL, 0, 0) >= 0)))
-+                    ret |= DLGC_WANTMESSAGE;
++                if (msg->message == WM_KEYDOWN)
++                {
++                    if ((This->options & ACO_AUTOSUGGEST) && IsWindowVisible(This->hwndListBoxOwner)
++                            && (msg->wParam == VK_ESCAPE
++                                || (msg->wParam == VK_RETURN
++                                    && SendMessageW(This->hwndListBox, LB_GETCURSEL, 0, 0) >= 0)
++                                || (msg->wParam == VK_TAB && (This->options & ACO_USETAB)
++                                    && !(GetKeyState(VK_CONTROL) & 0x8000))))
++                        ret |= DLGC_WANTMESSAGE;
++                    else if (msg->wParam == VK_RETURN && This->quickComplete
++                            && (GetKeyState(VK_CONTROL) & 0x8000))
++                        ret |= DLGC_WANTMESSAGE;
++                }
 +            }
 +            return ret;
          case WM_KEYDOWN:
              return ACEditSubclassProc_KeyDown(This, hwnd, uMsg, wParam, lParam);
          case WM_CHAR:
-@@ -819,11 +834,17 @@ static LRESULT APIENTRY ACEditSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam,
+@@ -819,11 +844,17 @@ static LRESULT APIENTRY ACEditSubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam,
              if (This->hwndListBox)
                  set_listbox_font(This, (HFONT)wParam);
              break;
@@ -76,3 +100,27 @@ index e39e3662..71a600fc 100644
              RemovePropW(hwnd, autocomplete_propertyW);
              destroy_autocomplete_object(This);
              return CallWindowProcW(proc, hwnd, uMsg, wParam, lParam);
+@@ -873,15 +904,21 @@ static LRESULT APIENTRY ACLBoxOwnerSubclassProc(HWND hwnd, UINT uMsg, WPARAM wPa
+             SetWindowPos(This->hwndListBox, NULL, 0, 0, LOWORD(lParam), HIWORD(lParam),
+                          SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER | SWP_DEFERERASE);
+             break;
++        case WM_NCDESTROY:
++            This->hwndListBoxOwner = NULL;
++            This->hwndListBox = NULL;
++            break;
+     }
+     return CallWindowProcW(This->wpOrigLBoxOwnerProc, hwnd, uMsg, wParam, lParam);
+ }
+ 
+ static void create_listbox(IAutoCompleteImpl *This)
+ {
+-    This->hwndListBoxOwner = CreateWindowExW(WS_EX_NOACTIVATE, WC_STATICW, NULL,
++    HWND owner = GetAncestor(This->hwndEdit, GA_ROOT);
++
++    This->hwndListBoxOwner = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WC_STATICW, NULL,
+                                              WS_BORDER | WS_POPUP | WS_CLIPCHILDREN,
+-                                             0, 0, 0, 0, NULL, NULL, shell32_hInstance, NULL);
++                                             0, 0, 0, 0, owner, NULL, shell32_hInstance, NULL);
+     if (!This->hwndListBoxOwner)
+     {
+         This->options &= ~ACO_AUTOSUGGEST;
