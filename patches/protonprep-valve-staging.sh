@@ -968,6 +968,9 @@ apply_all_in_dir() {
     echo "WINE: -WAYLAND- put off the toplevel role for server side decorations (NieR:Automata minimized itself in fullscreen mode on KDE since 11-13, #1035)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-put-off-the-toplevel-role-for-server-side-decorations.patch"
 
+    echo "WINE: -WININET- keep cookies that only have Max-Age (the FFXIV launcher forgot the saved Square Enix ID at every start)"
+    apply_patch "../patches/wine-hotfixes/pending/wininet-keep-cookies-that-only-have-max-age.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
