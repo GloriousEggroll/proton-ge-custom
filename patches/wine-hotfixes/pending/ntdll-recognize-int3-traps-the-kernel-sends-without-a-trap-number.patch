@@ -1,0 +1,106 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] ntdll: Recognize int3 traps the kernel sends without a trap
+ number.
+
+The SIGTRAP handler told breakpoints from single steps by the trap number
+in the signal context, and backed ExceptionAddress up over the int3 only
+when that number was 3.
+
+The kernel does not always set it. In a process that maps a file with
+uprobes, every int3 is first taken for a possible uprobe breakpoint
+(do_int3_user() returns early when uprobe_pre_sstep_notifier() claims the
+trap). When none is registered at that address, handle_swbp() sends a plain
+force_sig(SIGTRAP), and the trap number in the signal frame is still that
+of the thread's previous trap. An eBPF monitor that probes the host libc is
+enough for that, since Steam's container maps the host libc into the game.
+
+A breakpoint was then reported with ExceptionAddress one byte past the
+int3 while Rip pointed at it, or as a single step when the previous trap
+was one. AION 2 (build 26909920 and later) exits after its splash screen
+on such a host: its vectored handler does not take its own int3 at the
+wrong address, and the exception goes unhandled.
+
+The kernel sends SI_KERNEL for an int3 in both cases, and its own codes
+for single-step, hardware breakpoint and icebp traps. Go by that, and by
+the instruction before the instruction pointer, before the trap number.
+
+Diagnosed by ladderschool:
+https://github.com/ValveSoftware/Proton/issues/10244#issuecomment-7231198599
+GE issue: https://github.com/GloriousEggroll/proton-ge-custom/issues/1052
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+--- a/dlls/ntdll/unix/signal_i386.c
++++ b/dlls/ntdll/unix/signal_i386.c
+@@ -2076,6 +2076,25 @@
+ }
+ 
+ 
++/* Check whether a SIGTRAP was sent for an int3 instruction. The kernel sends those with
++ * SI_KERNEL, single-step and hardware breakpoint traps have their own codes. The trap number
++ * in the signal context cannot tell: in a process that maps a file with uprobes, like the
++ * host libc under an eBPF monitor, the kernel first takes every int3 for a possible uprobe
++ * and then sends the SIGTRAP without setting the trap number, which is left at that of
++ * the thread's previous trap. */
++static BOOL is_int3_trap( const siginfo_t *siginfo, ucontext_t *ucontext )
++{
++#ifdef SI_KERNEL
++    const BYTE *ip = (const BYTE *)EIP_sig(ucontext);
++
++    if (siginfo->si_code != SI_KERNEL) return FALSE;
++    return ip[-1] == 0xcc || (ip[-1] == 0x03 && ip[-2] == 0xcd);
++#else
++    return FALSE;
++#endif
++}
++
++
+ /**********************************************************************
+  *		trap_handler
+  *
+@@ -2090,7 +2109,7 @@
+ 
+     if (handle_syscall_trap( ucontext, siginfo )) return;
+ 
+-    switch (TRAP_sig(ucontext))
++    switch (is_int3_trap( siginfo, ucontext ) ? TRAP_x86_BPTFLT : TRAP_sig(ucontext))
+     {
+     case TRAP_x86_TRCTRAP:  /* Single-step exception */
+         rec.ExceptionCode = EXCEPTION_SINGLE_STEP;
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -2658,6 +2658,25 @@
+ }
+ 
+ 
++/* Check whether a SIGTRAP was sent for an int3 instruction. The kernel sends those with
++ * SI_KERNEL, single-step and hardware breakpoint traps have their own codes. The trap number
++ * in the signal context cannot tell: in a process that maps a file with uprobes, like the
++ * host libc under an eBPF monitor, the kernel first takes every int3 for a possible uprobe
++ * and then sends the SIGTRAP without setting the trap number, which is left at that of
++ * the thread's previous trap. */
++static BOOL is_int3_trap( const siginfo_t *siginfo, ucontext_t *ucontext )
++{
++#ifdef SI_KERNEL
++    const BYTE *ip = (const BYTE *)RIP_sig(ucontext);
++
++    if (siginfo->si_code != SI_KERNEL) return FALSE;
++    return ip[-1] == 0xcc || (ip[-1] == 0x03 && ip[-2] == 0xcd);
++#else
++    return FALSE;
++#endif
++}
++
++
+ /**********************************************************************
+  *		trap_handler
+  *
+@@ -2674,7 +2693,7 @@
+     rec.ExceptionAddress = (void *)RIP_sig(ucontext);
+     save_context( &context, ucontext );
+ 
+-    switch (TRAP_sig(ucontext))
++    switch (is_int3_trap( siginfo, ucontext ) ? TRAP_x86_BPTFLT : TRAP_sig(ucontext))
+     {
+     case TRAP_x86_TRCTRAP:
+         rec.ExceptionCode = EXCEPTION_SINGLE_STEP;

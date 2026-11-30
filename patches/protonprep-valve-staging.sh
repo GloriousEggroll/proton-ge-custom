@@ -944,6 +944,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- dinput: map user offsets for effect parameters (WRC 8 force feedback with Fanatec wheel bases, PR #928)"
     apply_patch "../patches/wine-hotfixes/pending/dinput-map-user-offsets-for-effect-parameters.patch"
 
+    # https://github.com/ValveSoftware/Proton/issues/10244#issuecomment-7231198599
+    echo "WINE: -NTDLL- recognize int3 traps the kernel sends without a trap number (breakpoints reported one byte too high in processes with uprobes; AION 2 exits after its splash screen, #1052)"
+    apply_patch "../patches/wine-hotfixes/pending/ntdll-recognize-int3-traps-the-kernel-sends-without-a-trap-number.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
