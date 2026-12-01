@@ -997,6 +997,10 @@ apply_all_in_dir() {
     echo "WINE: -WINEWAYLAND- change the decoration mode of a toplevel instead of replacing its role (#1063: a fullscreen game that minimizes itself on focus loss had no window left after Alt+Tab)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-change-the-decoration-mode-of-a-toplevel-instead-of-replacing-its-role.patch"
 
+    # after the patch above, which changes the same functions
+    echo "WINE: -WINEWAYLAND- give a window that is minimized before it was shown its toplevel (#1063: a program that starts minimized had no window in the compositor)"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-give-a-window-that-is-minimized-before-it-was-shown-its-toplevel.patch"
+
     # File dialogs: ExplorerBrowser lost the user's view mode on folder navigation, and classic dialog toolbar messages went to IDOK (IDC_TOOLBAR == 1)
     echo "WINE: -PENDING- shell32, comdlg32: keep ExplorerBrowser view mode and send toolbar control messages to the toolbar"
     apply_patch "../patches/wine-hotfixes/pending/shell32-keep-view-mode-on-explorerbrowser-navigate.patch"
