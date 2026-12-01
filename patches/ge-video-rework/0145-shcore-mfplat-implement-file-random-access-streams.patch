@@ -1,0 +1,502 @@
+From: Alexandre Derumier <aderumier@gmail.com>
+Subject: [PATCH] shcore, mfplat: Implement file random access streams.
+
+COTTON Reboot! opens its MP4 movie archive with CreateRandomAccessStreamOnFile
+and hands the stream to MFCreateMFByteStreamOnStreamEx. Both were stubs, so the
+game died on the unimplemented shcore function right after its warning screen.
+
+Implement CreateRandomAccessStreamOnFile with a file backed IRandomAccessStream
+(size, position, seek, clone, IClosable) on top of SHCreateStreamOnFileEx. The
+object also exposes that IStream, which MFCreateMFByteStreamOnStreamEx now uses
+to create the byte stream through MFCreateMFByteStreamOnStream. The WinRT
+IInputStream/IOutputStream accessors are left as stubs.
+---
+--- a/dlls/shcore/main.c
++++ b/dlls/shcore/main.c
+@@ -32,6 +32,10 @@
+ #include "shcore.h"
+ #define WINSHLWAPI
+ #include "shlwapi.h"
++#define WIDL_using_Windows_Foundation
++#define WIDL_using_Windows_Storage_Streams
++#include "windows.foundation.h"
++#include "windows.storage.streams.h"
+ 
+ #include "wine/debug.h"
+ 
+@@ -1172,6 +1176,436 @@
+     return S_OK;
+ }
+ 
++struct random_access_stream
++{
++    IRandomAccessStream IRandomAccessStream_iface;
++    IClosable IClosable_iface;
++    IStream IStream_iface;
++    LONG refcount;
++    IStream *stream;
++    WCHAR *path;
++    DWORD access_mode;
++};
++
++static HRESULT random_access_stream_create(const WCHAR *path, DWORD access_mode, IRandomAccessStream **out);
++
++static inline struct random_access_stream *impl_from_IRandomAccessStream(IRandomAccessStream *iface)
++{
++    return CONTAINING_RECORD(iface, struct random_access_stream, IRandomAccessStream_iface);
++}
++
++static HRESULT WINAPI random_access_stream_QueryInterface(IRandomAccessStream *iface, REFIID iid, void **out)
++{
++    struct random_access_stream *stream = impl_from_IRandomAccessStream(iface);
++
++    TRACE("(%p, %s, %p)\n", iface, debugstr_guid(iid), out);
++
++    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IInspectable) ||
++            IsEqualGUID(iid, &IID_IAgileObject) || IsEqualGUID(iid, &IID_IRandomAccessStream))
++        *out = &stream->IRandomAccessStream_iface;
++    else if (IsEqualGUID(iid, &IID_IClosable))
++        *out = &stream->IClosable_iface;
++    else if (IsEqualGUID(iid, &IID_IStream) || IsEqualGUID(iid, &IID_ISequentialStream))
++        *out = &stream->IStream_iface;
++    else
++    {
++        FIXME("%s not implemented, returning E_NOINTERFACE.\n", debugstr_guid(iid));
++        *out = NULL;
++        return E_NOINTERFACE;
++    }
++
++    IUnknown_AddRef((IUnknown *)*out);
++    return S_OK;
++}
++
++static ULONG WINAPI random_access_stream_AddRef(IRandomAccessStream *iface)
++{
++    struct random_access_stream *stream = impl_from_IRandomAccessStream(iface);
++    ULONG refcount = InterlockedIncrement(&stream->refcount);
++    TRACE("(%p) refcount %lu\n", iface, refcount);
++    return refcount;
++}
++
++static ULONG WINAPI random_access_stream_Release(IRandomAccessStream *iface)
++{
++    struct random_access_stream *stream = impl_from_IRandomAccessStream(iface);
++    ULONG refcount = InterlockedDecrement(&stream->refcount);
++
++    TRACE("(%p) refcount %lu\n", iface, refcount);
++
++    if (!refcount)
++    {
++        if (stream->stream) IStream_Release(stream->stream);
++        free(stream->path);
++        free(stream);
++    }
++    return refcount;
++}
++
++static HRESULT WINAPI random_access_stream_GetIids(IRandomAccessStream *iface, ULONG *count, IID **iids)
++{
++    FIXME("(%p, %p, %p) stub!\n", iface, count, iids);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI random_access_stream_GetRuntimeClassName(IRandomAccessStream *iface, HSTRING *name)
++{
++    FIXME("(%p, %p) stub!\n", iface, name);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI random_access_stream_GetTrustLevel(IRandomAccessStream *iface, TrustLevel *level)
++{
++    FIXME("(%p, %p) stub!\n", iface, level);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI random_access_stream_get_Size(IRandomAccessStream *iface, UINT64 *value)
++{
++    struct random_access_stream *stream = impl_from_IRandomAccessStream(iface);
++    STATSTG stat;
++    HRESULT hr;
++
++    TRACE("(%p, %p)\n", iface, value);
++
++    if (!stream->stream) return RO_E_CLOSED;
++    if (FAILED(hr = IStream_Stat(stream->stream, &stat, STATFLAG_NONAME))) return hr;
++    *value = stat.cbSize.QuadPart;
++    return S_OK;
++}
++
++static HRESULT WINAPI random_access_stream_put_Size(IRandomAccessStream *iface, UINT64 value)
++{
++    struct random_access_stream *stream = impl_from_IRandomAccessStream(iface);
++    ULARGE_INTEGER size;
++
++    TRACE("(%p, %s)\n", iface, wine_dbgstr_longlong(value));
++
++    if (!stream->stream) return RO_E_CLOSED;
++    size.QuadPart = value;
++    return IStream_SetSize(stream->stream, size);
++}
++
++static HRESULT WINAPI random_access_stream_GetInputStreamAt(IRandomAccessStream *iface, UINT64 position, IInputStream **value)
++{
++    FIXME("(%p, %s, %p) stub!\n", iface, wine_dbgstr_longlong(position), value);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI random_access_stream_GetOutputStreamAt(IRandomAccessStream *iface, UINT64 position, IOutputStream **value)
++{
++    FIXME("(%p, %s, %p) stub!\n", iface, wine_dbgstr_longlong(position), value);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI random_access_stream_get_Position(IRandomAccessStream *iface, UINT64 *value)
++{
++    struct random_access_stream *stream = impl_from_IRandomAccessStream(iface);
++    LARGE_INTEGER zero = {{0}};
++    ULARGE_INTEGER position;
++    HRESULT hr;
++
++    TRACE("(%p, %p)\n", iface, value);
++
++    if (!stream->stream) return RO_E_CLOSED;
++    if (FAILED(hr = IStream_Seek(stream->stream, zero, STREAM_SEEK_CUR, &position))) return hr;
++    *value = position.QuadPart;
++    return S_OK;
++}
++
++static HRESULT WINAPI random_access_stream_Seek(IRandomAccessStream *iface, UINT64 position)
++{
++    struct random_access_stream *stream = impl_from_IRandomAccessStream(iface);
++    LARGE_INTEGER offset;
++
++    TRACE("(%p, %s)\n", iface, wine_dbgstr_longlong(position));
++
++    if (!stream->stream) return RO_E_CLOSED;
++    offset.QuadPart = position;
++    return IStream_Seek(stream->stream, offset, STREAM_SEEK_SET, NULL);
++}
++
++static HRESULT WINAPI random_access_stream_CloneStream(IRandomAccessStream *iface, IRandomAccessStream **value)
++{
++    struct random_access_stream *stream = impl_from_IRandomAccessStream(iface);
++
++    TRACE("(%p, %p)\n", iface, value);
++
++    if (!stream->stream) return RO_E_CLOSED;
++    return random_access_stream_create(stream->path, stream->access_mode, value);
++}
++
++static HRESULT WINAPI random_access_stream_get_CanRead(IRandomAccessStream *iface, boolean *value)
++{
++    TRACE("(%p, %p)\n", iface, value);
++    *value = TRUE;
++    return S_OK;
++}
++
++static HRESULT WINAPI random_access_stream_get_CanWrite(IRandomAccessStream *iface, boolean *value)
++{
++    struct random_access_stream *stream = impl_from_IRandomAccessStream(iface);
++    TRACE("(%p, %p)\n", iface, value);
++    *value = stream->access_mode != 0;
++    return S_OK;
++}
++
++static const IRandomAccessStreamVtbl random_access_stream_vtbl =
++{
++    random_access_stream_QueryInterface,
++    random_access_stream_AddRef,
++    random_access_stream_Release,
++    random_access_stream_GetIids,
++    random_access_stream_GetRuntimeClassName,
++    random_access_stream_GetTrustLevel,
++    random_access_stream_get_Size,
++    random_access_stream_put_Size,
++    random_access_stream_GetInputStreamAt,
++    random_access_stream_GetOutputStreamAt,
++    random_access_stream_get_Position,
++    random_access_stream_Seek,
++    random_access_stream_CloneStream,
++    random_access_stream_get_CanRead,
++    random_access_stream_get_CanWrite,
++};
++
++static inline struct random_access_stream *impl_from_IClosable(IClosable *iface)
++{
++    return CONTAINING_RECORD(iface, struct random_access_stream, IClosable_iface);
++}
++
++static HRESULT WINAPI random_access_stream_closable_QueryInterface(IClosable *iface, REFIID iid, void **out)
++{
++    struct random_access_stream *stream = impl_from_IClosable(iface);
++    return IRandomAccessStream_QueryInterface(&stream->IRandomAccessStream_iface, iid, out);
++}
++
++static ULONG WINAPI random_access_stream_closable_AddRef(IClosable *iface)
++{
++    struct random_access_stream *stream = impl_from_IClosable(iface);
++    return IRandomAccessStream_AddRef(&stream->IRandomAccessStream_iface);
++}
++
++static ULONG WINAPI random_access_stream_closable_Release(IClosable *iface)
++{
++    struct random_access_stream *stream = impl_from_IClosable(iface);
++    return IRandomAccessStream_Release(&stream->IRandomAccessStream_iface);
++}
++
++static HRESULT WINAPI random_access_stream_closable_GetIids(IClosable *iface, ULONG *count, IID **iids)
++{
++    FIXME("(%p, %p, %p) stub!\n", iface, count, iids);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI random_access_stream_closable_GetRuntimeClassName(IClosable *iface, HSTRING *name)
++{
++    FIXME("(%p, %p) stub!\n", iface, name);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI random_access_stream_closable_GetTrustLevel(IClosable *iface, TrustLevel *level)
++{
++    FIXME("(%p, %p) stub!\n", iface, level);
++    return E_NOTIMPL;
++}
++
++static HRESULT WINAPI random_access_stream_closable_Close(IClosable *iface)
++{
++    struct random_access_stream *stream = impl_from_IClosable(iface);
++
++    TRACE("(%p)\n", iface);
++
++    if (stream->stream)
++    {
++        IStream_Release(stream->stream);
++        stream->stream = NULL;
++    }
++    return S_OK;
++}
++
++static const IClosableVtbl random_access_stream_closable_vtbl =
++{
++    random_access_stream_closable_QueryInterface,
++    random_access_stream_closable_AddRef,
++    random_access_stream_closable_Release,
++    random_access_stream_closable_GetIids,
++    random_access_stream_closable_GetRuntimeClassName,
++    random_access_stream_closable_GetTrustLevel,
++    random_access_stream_closable_Close,
++};
++
++static inline struct random_access_stream *random_access_stream_from_IStream(IStream *iface)
++{
++    return CONTAINING_RECORD(iface, struct random_access_stream, IStream_iface);
++}
++
++static HRESULT WINAPI random_access_stream_istream_QueryInterface(IStream *iface, REFIID iid, void **out)
++{
++    struct random_access_stream *stream = random_access_stream_from_IStream(iface);
++    return IRandomAccessStream_QueryInterface(&stream->IRandomAccessStream_iface, iid, out);
++}
++
++static ULONG WINAPI random_access_stream_istream_AddRef(IStream *iface)
++{
++    struct random_access_stream *stream = random_access_stream_from_IStream(iface);
++    return IRandomAccessStream_AddRef(&stream->IRandomAccessStream_iface);
++}
++
++static ULONG WINAPI random_access_stream_istream_Release(IStream *iface)
++{
++    struct random_access_stream *stream = random_access_stream_from_IStream(iface);
++    return IRandomAccessStream_Release(&stream->IRandomAccessStream_iface);
++}
++
++static HRESULT WINAPI random_access_stream_istream_Read(IStream *iface, void *buff, ULONG size, ULONG *read_len)
++{
++    struct random_access_stream *stream = random_access_stream_from_IStream(iface);
++    if (!stream->stream) return RO_E_CLOSED;
++    return IStream_Read(stream->stream, buff, size, read_len);
++}
++
++static HRESULT WINAPI random_access_stream_istream_Write(IStream *iface, const void *buff, ULONG size, ULONG *written)
++{
++    struct random_access_stream *stream = random_access_stream_from_IStream(iface);
++    if (!stream->stream) return RO_E_CLOSED;
++    return IStream_Write(stream->stream, buff, size, written);
++}
++
++static HRESULT WINAPI random_access_stream_istream_Seek(IStream *iface, LARGE_INTEGER move, DWORD origin, ULARGE_INTEGER *pos)
++{
++    struct random_access_stream *stream = random_access_stream_from_IStream(iface);
++    if (!stream->stream) return RO_E_CLOSED;
++    return IStream_Seek(stream->stream, move, origin, pos);
++}
++
++static HRESULT WINAPI random_access_stream_istream_SetSize(IStream *iface, ULARGE_INTEGER size)
++{
++    struct random_access_stream *stream = random_access_stream_from_IStream(iface);
++    if (!stream->stream) return RO_E_CLOSED;
++    return IStream_SetSize(stream->stream, size);
++}
++
++static HRESULT WINAPI random_access_stream_istream_CopyTo(IStream *iface, IStream *dest, ULARGE_INTEGER size,
++        ULARGE_INTEGER *read_len, ULARGE_INTEGER *written)
++{
++    struct random_access_stream *stream = random_access_stream_from_IStream(iface);
++    if (!stream->stream) return RO_E_CLOSED;
++    return IStream_CopyTo(stream->stream, dest, size, read_len, written);
++}
++
++static HRESULT WINAPI random_access_stream_istream_Commit(IStream *iface, DWORD flags)
++{
++    struct random_access_stream *stream = random_access_stream_from_IStream(iface);
++    if (!stream->stream) return RO_E_CLOSED;
++    return IStream_Commit(stream->stream, flags);
++}
++
++static HRESULT WINAPI random_access_stream_istream_Revert(IStream *iface)
++{
++    struct random_access_stream *stream = random_access_stream_from_IStream(iface);
++    if (!stream->stream) return RO_E_CLOSED;
++    return IStream_Revert(stream->stream);
++}
++
++static HRESULT WINAPI random_access_stream_istream_LockRegion(IStream *iface, ULARGE_INTEGER offset, ULARGE_INTEGER size, DWORD type)
++{
++    struct random_access_stream *stream = random_access_stream_from_IStream(iface);
++    if (!stream->stream) return RO_E_CLOSED;
++    return IStream_LockRegion(stream->stream, offset, size, type);
++}
++
++static HRESULT WINAPI random_access_stream_istream_UnlockRegion(IStream *iface, ULARGE_INTEGER offset, ULARGE_INTEGER size, DWORD type)
++{
++    struct random_access_stream *stream = random_access_stream_from_IStream(iface);
++    if (!stream->stream) return RO_E_CLOSED;
++    return IStream_UnlockRegion(stream->stream, offset, size, type);
++}
++
++static HRESULT WINAPI random_access_stream_istream_Stat(IStream *iface, STATSTG *stat, DWORD flags)
++{
++    struct random_access_stream *stream = random_access_stream_from_IStream(iface);
++    if (!stream->stream) return RO_E_CLOSED;
++    return IStream_Stat(stream->stream, stat, flags);
++}
++
++static HRESULT WINAPI random_access_stream_istream_Clone(IStream *iface, IStream **dest)
++{
++    struct random_access_stream *stream = random_access_stream_from_IStream(iface);
++    if (!stream->stream) return RO_E_CLOSED;
++    return IStream_Clone(stream->stream, dest);
++}
++
++static const IStreamVtbl random_access_stream_istream_vtbl =
++{
++    random_access_stream_istream_QueryInterface,
++    random_access_stream_istream_AddRef,
++    random_access_stream_istream_Release,
++    random_access_stream_istream_Read,
++    random_access_stream_istream_Write,
++    random_access_stream_istream_Seek,
++    random_access_stream_istream_SetSize,
++    random_access_stream_istream_CopyTo,
++    random_access_stream_istream_Commit,
++    random_access_stream_istream_Revert,
++    random_access_stream_istream_LockRegion,
++    random_access_stream_istream_UnlockRegion,
++    random_access_stream_istream_Stat,
++    random_access_stream_istream_Clone,
++};
++
++static HRESULT random_access_stream_create(const WCHAR *path, DWORD access_mode, IRandomAccessStream **out)
++{
++    struct random_access_stream *object;
++    DWORD mode;
++    HRESULT hr;
++
++    /* FileAccessMode_Read = 0, FileAccessMode_ReadWrite = 1 */
++    mode = access_mode ? STGM_READWRITE | STGM_SHARE_DENY_NONE : STGM_READ | STGM_SHARE_DENY_NONE;
++
++    if (!(object = calloc(1, sizeof(*object)))) return E_OUTOFMEMORY;
++    if (!(object->path = wcsdup(path)))
++    {
++        free(object);
++        return E_OUTOFMEMORY;
++    }
++    if (FAILED(hr = SHCreateStreamOnFileEx(path, mode, FILE_ATTRIBUTE_NORMAL, access_mode != 0, NULL, &object->stream)))
++    {
++        free(object->path);
++        free(object);
++        return hr;
++    }
++
++    object->IRandomAccessStream_iface.lpVtbl = &random_access_stream_vtbl;
++    object->IClosable_iface.lpVtbl = &random_access_stream_closable_vtbl;
++    object->IStream_iface.lpVtbl = &random_access_stream_istream_vtbl;
++    object->refcount = 1;
++    object->access_mode = access_mode;
++
++    *out = &object->IRandomAccessStream_iface;
++    return S_OK;
++}
++
++/*************************************************************************
++ * CreateRandomAccessStreamOnFile   [SHCORE.@]
++ */
++HRESULT WINAPI CreateRandomAccessStreamOnFile(const WCHAR *path, DWORD access_mode, REFIID riid, void **ppv)
++{
++    IRandomAccessStream *stream;
++    HRESULT hr;
++
++    TRACE("(%s, %lu, %s, %p)\n", debugstr_w(path), access_mode, debugstr_guid(riid), ppv);
++
++    if (!ppv) return E_POINTER;
++    *ppv = NULL;
++    if (!path || access_mode > 1) return E_INVALIDARG;
++
++    if (FAILED(hr = random_access_stream_create(path, access_mode, &stream))) return hr;
++    hr = IRandomAccessStream_QueryInterface(stream, riid, ppv);
++    IRandomAccessStream_Release(stream);
++    return hr;
++}
++
+ /*************************************************************************
+  * SHCreateStreamOnFileW   [SHCORE.@]
+  */
+--- a/dlls/shcore/shcore.spec
++++ b/dlls/shcore/shcore.spec
+@@ -1,6 +1,6 @@
+ 1 stub -noname SHCreateReadOnlySharedMemoryStream
+ @ stdcall CommandLineToArgvW(wstr ptr)
+-@ stub CreateRandomAccessStreamOnFile
++@ stdcall CreateRandomAccessStreamOnFile(wstr long ptr ptr)
+ @ stdcall CreateRandomAccessStreamOverStream(ptr long ptr ptr)
+ @ stub CreateStreamOverRandomAccessStream
+ @ stdcall -private DllCanUnloadNow()
+--- a/dlls/mfplat/main.c
++++ b/dlls/mfplat/main.c
+@@ -8132,9 +8132,24 @@
+  */
+ HRESULT WINAPI MFCreateMFByteStreamOnStreamEx(IUnknown *stream, IMFByteStream **bytestream)
+ {
+-    FIXME("(%p, %p): stub\n", stream, bytestream);
++    IStream *istream;
++    HRESULT hr;
+ 
+-    return E_NOTIMPL;
++    TRACE("(%p, %p).\n", stream, bytestream);
++
++    if (!stream || !bytestream)
++        return E_POINTER;
++
++    /* Random access streams returned by CreateRandomAccessStreamOnFile also expose IStream. */
++    if (FAILED(hr = IUnknown_QueryInterface(stream, &IID_IStream, (void **)&istream)))
++    {
++        FIXME("Unsupported stream %p.\n", stream);
++        return E_NOTIMPL;
++    }
++
++    hr = MFCreateMFByteStreamOnStream(istream, bytestream);
++    IStream_Release(istream);
++    return hr;
+ }
+ 
+ static HRESULT WINAPI system_clock_QueryInterface(IMFClock *iface, REFIID riid, void **obj)
