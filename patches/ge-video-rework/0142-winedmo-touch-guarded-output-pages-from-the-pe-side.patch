@@ -1,0 +1,63 @@
+From: Alexandre Derumier <aderumier@gmail.com>
+Subject: [PATCH] winedmo: Touch guarded output pages from the PE side.
+
+dgVoodoo protects the memory of the DirectDraw surfaces it hands out with
+PAGE_GUARD, to learn when an application writes them. When a game plays a
+video through amstream into such a surface, the quartz MPEG video decoder
+receives that memory as its output buffer and winedmo writes the decoded
+frame into it from the Unix side. A guard page hit there never reaches the
+application's exception handler: the Unix call fails with
+STATUS_GUARD_PAGE_VIOLATION, the frame stays pending in the FFmpeg
+transform, every following ProcessInput fails with MF_E_NOTACCEPTING and
+the video never shows. Knight Rider - The Game 2 played the sound of its
+first intro video over a black screen, then stayed black.
+
+Before getting the output, touch the guarded pages of the buffer from the
+PE side, so the application sees the same guard page exceptions as with a
+native decoder writing it. Buffers without guard pages only cost a
+VirtualQuery.
+---
+--- a/dlls/winedmo/main.c
++++ b/dlls/winedmo/main.c
+@@ -697,6 +697,33 @@
+     return status;
+ }
+ 
++/* Applications can protect a buffer they hand to a decoder with PAGE_GUARD to learn
++ * when it gets written, e.g. dgVoodoo for DirectDraw surface memory. A guard page
++ * hit from the Unix side never reaches the application's exception handler: the
++ * Unix call fails with STATUS_GUARD_PAGE_VIOLATION and the frame is lost. Touch the
++ * guarded pages from the PE side first, like a native decoder writing the buffer. */
++static void touch_guard_pages( const BYTE *data, SIZE_T size )
++{
++    const BYTE *ptr = data, *end = data + size;
++    MEMORY_BASIC_INFORMATION info;
++
++    while (ptr < end && VirtualQuery( ptr, &info, sizeof(info) ))
++    {
++        const BYTE *region_end = (const BYTE *)info.BaseAddress + info.RegionSize;
++
++        if (info.State == MEM_COMMIT && (info.Protect & PAGE_GUARD))
++        {
++            const BYTE *page;
++
++            TRACE( "touching guarded pages %p-%p\n", ptr, min( region_end, end ) );
++            for (page = ptr; page < region_end && page < end;
++                 page = (const BYTE *)(((UINT_PTR)page | 0xfff) + 1))
++                (void)*(const volatile BYTE *)page;
++        }
++        ptr = region_end;
++    }
++}
++
+ NTSTATUS CDECL winedmo_transform_get_output( struct winedmo_transform transform,
+                                               BYTE *data, UINT32 *size,
+                                               INT64 *pts, INT64 *duration, DWORD *flags )
+@@ -714,6 +741,7 @@
+ 
+     TRACE( "transform %#I64x data %p size %u\n", transform.handle, data, *size );
+ 
++    if (data && *size) touch_guard_pages( data, *size );
+     status = UNIX_CALL( transform_get_output, &params );
+     *size     = params.size;
+     *pts      = params.pts;
