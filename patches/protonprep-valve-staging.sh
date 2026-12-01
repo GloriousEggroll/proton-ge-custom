@@ -942,6 +942,15 @@ apply_all_in_dir() {
     apply_patch "../patches/wine-hotfixes/pending/winewayland-set-the-size-directly-where-maximizing-leaves-a-window-too-small.patch"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-give-a-window-the-non-client-area-of-the-configure-being-applied.patch"
 
+    # games with an exclusive-fullscreen and a windowed swapchain on one window (Warhammer Survivors, Unity 6 with D3D11):
+    # after winewayland-promote-retired-presenter-when-owner-stops-presenting.patch, the hidden-present patches and the ones above
+    echo "WINE: -WAYLAND- win32u, winewayland: let the presenter that presents take the window (old frame and delay after Alt+Tab from exclusive fullscreen)"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-dont-let-a-retired-presenters-stale-frame-take-the-window.patch"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-let-a-host-wsi-presenter-take-the-window-by-presenting.patch"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-keep-the-presentation-owners-surface-on-top-when-the-window-changes-hands.patch"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-keep-the-presentation-owners-sub-surface-the-newest.patch"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-winewayland-take-the-window-before-the-frame-reaches-the-host.patch"
+
     # https://gitlab.winehq.org/wine/wine/-/merge_requests/12499
     echo "WINE: -PENDING- dinput: map user offsets for effect parameters (WRC 8 force feedback with Fanatec wheel bases, PR #928)"
     apply_patch "../patches/wine-hotfixes/pending/dinput-map-user-offsets-for-effect-parameters.patch"
