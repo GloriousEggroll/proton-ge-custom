@@ -970,10 +970,6 @@ apply_all_in_dir() {
     echo "WINE: -WINEBUS- ignore the joystick of a keyboard (it took XInput slot 0 and games switched to it when the controller was unplugged); PROTON_ENABLE_KEYBOARD_GAMEPADS=1 keeps it"
     apply_patch "../patches/wine-hotfixes/pending/winebus-ignore-the-joystick-of-a-keyboard.patch"
 
-    # after every other winewayland patch
-    echo "WINE: -WAYLAND- put off the toplevel role for server side decorations (NieR:Automata minimized itself in fullscreen mode on KDE since 11-13, #1035)"
-    apply_patch "../patches/wine-hotfixes/pending/winewayland-put-off-the-toplevel-role-for-server-side-decorations.patch"
-
     echo "WINE: -WININET- keep cookies that only have Max-Age (the FFXIV launcher forgot the saved Square Enix ID at every start)"
     apply_patch "../patches/wine-hotfixes/pending/wininet-keep-cookies-that-only-have-max-age.patch"
 
@@ -985,8 +981,12 @@ apply_all_in_dir() {
     apply_patch "../patches/wine-hotfixes/pending/win32u-crop-window-surfaces-to-the-screen-in-raw-coordinates.patch"
 
     echo "WINE: -WINEWAYLAND- leave a fullscreen state the compositor chose alone (#1059: Battle.net drops out of fullscreen on the first Hyprland toggle)"
-    # after the winewayland toplevel role patch above
     apply_patch "../patches/wine-hotfixes/pending/winewayland-leave-a-fullscreen-state-the-compositor-chose-alone.patch"
+
+    # after every other winewayland patch
+    # NieR:Automata minimized itself in fullscreen mode on KDE since 11-13 (#1035): its window has a caption for some milliseconds
+    echo "WINE: -WINEWAYLAND- change the decoration mode of a toplevel instead of replacing its role (#1063: a fullscreen game that minimizes itself on focus loss had no window left after Alt+Tab)"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-change-the-decoration-mode-of-a-toplevel-instead-of-replacing-its-role.patch"
 
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
