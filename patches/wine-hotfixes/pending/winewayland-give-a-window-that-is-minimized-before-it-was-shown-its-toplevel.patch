@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jason Eggleston <eggnet@gmail.com>
+Date: Tue, 1 Dec 2026 07:22:41 -0800
+Subject: [PATCH] winewayland: Give a window that is minimized before it was
+ shown its toplevel.
+
+A window that is minimized before the compositor has seen it has no
+window there, and there is nothing in a task bar to bring it back with:
+a program that is started minimized (start /min, a shortcut set to run
+minimized), or one that shows its window and minimizes it before its
+first frame.
+
+Three things kept such a window away, and the fourth comes with the
+toplevel it now has.
+
+The rectangle of a minimized window is that of its icon, which is off
+screen, and a window that is off screen gets no role. Go by the position
+that the window is restored to instead.
+
+A toplevel is mapped once it has a buffer, and nothing paints a
+minimized window. Give a minimized toplevel that has no buffer a
+transparent one when its configure is handled, of the size that the
+window is restored to: the compositor places a window by the size it has
+when it is mapped, and one as small as its icon would hang off the
+screen once it is restored.
+
+A window that is minimized without ever having had the keyboard focus
+stayed the foreground window, as the leave event that ends that never
+came. The focus it got when the compositor brought it back was no change
+then, and the window was not restored. Run a state update when the
+minimized state is sent to the compositor for a window that does not
+have the focus.
+
+The compositor has such a toplevel minimized, and no request takes that
+back. Without a toplevel, a window that the application restored itself
+was shown like any new window. Give it a new surface in that case, which
+is when it is restored without having the keyboard focus.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ dlls/winewayland.drv/wayland_surface.c |  1 +
+ dlls/winewayland.drv/waylanddrv.h      | 10 ++++
+ dlls/winewayland.drv/window.c          | 83 +++++++++++++++++++++++++-
+ 3 files changed, 91 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 3739d4f5c4d..ba08e1c33b2 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -2301,6 +2301,7 @@ void wayland_surface_clear_role(struct wayland_surface *surface)
+ 
+     surface->content_width = 0;
+     surface->content_height = 0;
++    surface->mapped_minimized = FALSE;
+     surface->ensured_contents = WAYLAND_SURFACE_NOT_ENSURED;
+     SetRect(&surface->geometry, 0, 0, 0, 0);
+ 
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index ec9c3322eca..c2cfb9b489e 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -570,6 +570,9 @@ struct wayland_surface
+     struct wayland_window_config window, comitted;
+     RECT geometry;
+     int content_width, content_height;
++    /* the toplevel got its first buffer while the window was minimized, see
++     * ensure_window_surface_contents(), and the window was not restored since */
++    BOOL mapped_minimized;
+     UINT32 alpha_multiplier;
+ };
+ 
+@@ -680,6 +683,13 @@ static inline BOOL wayland_surface_supports_minimize(const struct wayland_surfac
+     return !caps || (caps & WAYLAND_SURFACE_WM_CAPS_MINIMIZE);
+ }
+ 
++/* Whether the surface has had a buffer since it got its role: the content
++ * size is set with every buffer and cleared with the role. */
++static inline BOOL wayland_surface_has_buffer(const struct wayland_surface *surface)
++{
++    return surface->content_width && surface->content_height;
++}
++
+ static inline BOOL wayland_surface_is_popup(struct wayland_surface *surface)
+ {
+     return surface->role == WAYLAND_SURFACE_ROLE_POPUP && surface->xdg_popup;
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 5db60283931..1d972ba25b1 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -333,6 +333,23 @@ static BOOL should_keep_minimized_toplevel_mapped(struct wayland_surface *surfac
+     return !!(style & WS_MINIMIZE);
+ }
+ 
++/* The rectangle of a minimized window is that of its icon, which is never on
++ * screen. Where the window is, and how large, shows in the position that it
++ * is restored to. Returns FALSE if that is not on screen either. */
++static BOOL get_minimized_window_restore_rect(HWND hwnd, RECT *rect)
++{
++    WINDOWPLACEMENT placement = {.length = sizeof(placement)};
++    UINT context = NtUserSetThreadDpiAwarenessContext(NTUSER_DPI_PER_MONITOR_AWARE);
++    BOOL ret;
++
++    ret = NtUserGetWindowPlacement(hwnd, &placement) &&
++          !IsRectEmpty(&placement.rcNormalPosition) &&
++          rect_intersects_virtual_screen(&placement.rcNormalPosition);
++    NtUserSetThreadDpiAwarenessContext(context);
++    if (ret) *rect = placement.rcNormalPosition;
++    return ret;
++}
++
+ static BOOL is_menu_popup_candidate_style(DWORD style, DWORD exstyle)
+ {
+     if (!(style & WS_POPUP)) return FALSE;
+@@ -394,7 +411,8 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+     struct wayland_client_surface *client = data->client_surface;
+     struct wayland_surface *surface;
+     enum wayland_surface_role role;
+-    BOOL visible, layer_set, keep_minimized_geometry, server_decor = FALSE;
++    BOOL visible, layer_set, keep_minimized_geometry, server_decor = FALSE, new_surface = FALSE;
++    RECT restore_rect;
+     DWORD exstyle = NtUserGetWindowLongW(data->hwnd, GWL_EXSTYLE);
+     DWORD style = NtUserGetWindowLongW(data->hwnd, GWL_STYLE);
+ 
+@@ -417,9 +435,14 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+         (client || wayland_surface_has_hwnd_dmabuf_content(surface)))
+         visible = TRUE;
+ 
++    /* A window that is minimized before it had a toplevel role gets one all
++     * the same (a program that is started minimized, a game that minimizes
++     * itself before its first frame): without it the compositor has no
++     * window, and there is nothing in a task bar to bring it back with. */
+     if (visible && !owner_surface && !use_layer_shell && !toplevel_surface &&
+         !rect_intersects_virtual_screen(&data->rects.window) &&
+-        !should_keep_minimized_toplevel_mapped(surface, style))
++        !should_keep_minimized_toplevel_mapped(surface, style) &&
++        !((style & WS_MINIMIZE) && get_minimized_window_restore_rect(data->hwnd, &restore_rect)))
+         visible = FALSE;
+ 
+     if (!visible || (stack_below_parent && !toplevel_surface)) role = WAYLAND_SURFACE_ROLE_NONE;
+@@ -443,8 +466,25 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+         surface = NULL;
+     }
+ 
++    /* A toplevel that was mapped while its window was minimized is minimized
++     * in the compositor, see ensure_window_surface_contents(), and no request
++     * takes that back. A window that the compositor brings back has the
++     * keyboard focus when it is restored. One that the application restores
++     * itself starts over with a new surface, which the compositor shows as it
++     * would have shown the first. */
++    if (surface && surface->mapped_minimized && !(style & WS_MINIMIZE) &&
++        role == WAYLAND_SURFACE_ROLE_TOPLEVEL && surface->role == role)
++    {
++        if (process_wayland.keyboard.focused_hwnd != data->hwnd)
++        {
++            TRACE("hwnd=%p restored by the application while the compositor has it minimized\n", data->hwnd);
++            new_surface = TRUE;
++        }
++        surface->mapped_minimized = FALSE;
++    }
++
+     /* we can temporarily clear the role of a surface but cannot assign a different one after it's set */
+-    if (surface && role && surface->role && surface->role != role)
++    if (surface && role && surface->role && (surface->role != role || new_surface))
+     {
+         /* Make sure any attached client surface is detached before we destroy the surface.
+          * They will be reattached when win32u updates them again after WindowPosChanged.
+@@ -657,6 +697,18 @@ static void wayland_surface_update_state_toplevel(struct wayland_surface *surfac
+         if (surface->window.minimized && !surface->comitted.minimized)
+         {
+             xdg_toplevel_set_minimized(surface->xdg_toplevel);
++            /* The compositor takes the keyboard focus from a window that it
++             * minimizes, and the leave event takes the foreground from the
++             * window. One that does not have the focus gets no such event.
++             * If it never had the focus it would stay the foreground window:
++             * the focus that it is given when the compositor brings it back
++             * would be no change then, and it would not be restored, see
++             * WAYLAND_GetWindowStateUpdates(). A window that has the focus
++             * is left to its leave event: a state update before that would
++             * restore it, where the application has made another window the
++             * foreground window in the meantime. */
++            if (process_wayland.keyboard.focused_hwnd != surface->hwnd)
++                NtUserPostMessage(surface->hwnd, WM_WINE_WINDOW_STATE_CHANGED, 0, 0);
+         }
+ 
+         /* Reset the size hint on state changes, and invalidate the cache so
+@@ -2144,6 +2196,31 @@ void ensure_window_surface_contents(HWND hwnd)
+             /* Producer content already visible: do not create a fallback
+              * window surface that could replace its carrier with default pixels. */
+             if (!data->window_contents && !has_dmabuf_content) expose = TRUE;
++
++            /* A toplevel is not mapped before it has a buffer, and nothing
++             * paints a minimized window. One that is minimized before its
++             * first buffer would never be mapped: the compositor would have
++             * no window to show in a task bar or to bring back. Give it a
++             * transparent buffer. The compositor places a window by the size
++             * that it has when it is mapped, and one as small as its icon
++             * would hang off the screen once it is restored: the buffer has
++             * the size that the window is restored to (with its frame, which
++             * is close enough for that). */
++            if (wayland_surface_is_toplevel(wayland_surface) &&
++                wayland_surface->window.minimized &&
++                !wayland_surface_has_buffer(wayland_surface))
++            {
++                RECT icon_rect = wayland_surface->window.rect, rect;
++
++                if (get_minimized_window_restore_rect(hwnd, &rect)) wayland_surface->window.rect = rect;
++                if (wayland_surface_attach_transparent_carrier(wayland_surface))
++                {
++                    TRACE("hwnd=%p mapped its minimized toplevel as %s\n", hwnd,
++                          wine_dbgstr_rect(&wayland_surface->window.rect));
++                    wayland_surface->mapped_minimized = TRUE;
++                }
++                wayland_surface->window.rect = icon_rect;
++            }
+         }
+ 
+         /* Flush queued commits now: the dmabuf present path has no other flush
