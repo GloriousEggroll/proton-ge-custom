@@ -401,14 +401,6 @@ apply_all_in_dir() {
     echo "WINE: -HOTFIX- Use a coarse monotonic clock for Black Ops III"
     apply_patch "../patches/wine-hotfixes/pending/ntdll-use-coarse-monotonic-clock-for-bo3.patch"
 
-    # Warcraft III 3.0: modern CERT_CHAIN_ENGINE_CONFIG used by ClientSdk login.
-    # Upstream Wine fixes for #59531 and the legacy-layout regression #59600.
-    apply_patch "../patches/wine-hotfixes/pending/crypt32-wc3-modern-chain-engine-config.patch"
-    apply_patch "../patches/wine-hotfixes/pending/crypt32-wc3-trace-chain-engine-config.patch"
-    apply_patch "../patches/wine-hotfixes/pending/crypt32-wc3-check-exclusive-flags-size.patch"
-    apply_patch "../patches/wine-hotfixes/pending/crypt32-wc3-accept-legacy-chain-engine-config.patch"
-    apply_patch "../patches/wine-hotfixes/pending/crypt32-wc3-preserve-exclusive-root-and-test-layouts.patch"
-
     echo "WINE: -HOTFIX- Support SHA-256 certificate hash properties for MTA"
     apply_patch "../patches/wine-hotfixes/mta-certificate/0001-crypt32-support-sha256-certificate-properties.patch"
 
