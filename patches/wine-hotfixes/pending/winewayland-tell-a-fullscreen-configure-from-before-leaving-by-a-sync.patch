@@ -1,0 +1,309 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] winewayland: Tell a fullscreen configure from before leaving
+ the state by a sync.
+
+A window that KWin keeps fullscreen by a window rule drew in the top left
+corner of a black screen when the application left fullscreen for a
+caption: the window had the application's size while KWin kept the
+toplevel as large as the output.
+
+The previous patch ignores a configure that still has the fullscreen
+state for a second after we asked the compositor to leave it, expecting
+a compositor that keeps the state to say so again later. KWin answers
+the request with one configure that has the state, within 20 ms, and
+none after, so its answer was ignored with the older ones.
+
+Tell the older configures by a wl_display.sync sent after the request,
+on the queue of the configures. The compositor answers it once it has
+handled the request, so a configure received before the answer was sent
+before that. KWin sends its configures from a timer and wlroots from an
+idle callback, after the answer to a sync that came with the request, so
+the answer to the request may still follow: a second sync is sent then,
+and the configures between the two answers count as the compositor's.
+If the newest configure at the second answer is one we ignored, the
+compositor has had nothing to say since, and keeps the state: it is
+applied then.
+
+Tested on labwc 0.20.2 with a relay that drops unset_fullscreen and
+gives the configures with the fullscreen state a 1920x1080 size, like
+KWin with the rule. A fullscreen window that becomes a 1320x680 window
+with a caption, twice: without this patch the window is 1320x680 while
+the compositor keeps it fullscreen, 4 of 4 runs; with it the window is
+1928x1114 with a 1920x1080 client area and the picture covers the
+screen, 4 of 4, with and without the relay passing the requests on one
+at a time. That is what KWin gave before the previous patch. With the
+relay passing unset_fullscreen on, the window is 1320x680 after both
+switches with this patch, 4 of 4, as with the previous one alone.
+
+Not tested on KWin.
+
+GE issue: https://github.com/GloriousEggroll/proton-ge-custom/issues/1063
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -552,10 +552,14 @@
+             enum zxdg_toplevel_decoration_v1_mode decoration_mode; /* the last one the compositor sent */
+             const struct wl_output *requested_output;
+             BOOL fullscreen_requested; /* we asked for the fullscreen state, the compositor did not choose it */
+-            /* we asked the compositor to leave the fullscreen state, and when,
+-             * see wayland_surface_config_is_stale_fullscreen() */
++            /* we asked the compositor to leave the fullscreen state, see
++             * wayland_surface_config_is_stale_fullscreen() */
+             BOOL leaving_fullscreen;
+-            DWORD leaving_fullscreen_time;
++            struct wl_callback *leaving_fullscreen_sync; /* sent after the request */
++            int leaving_fullscreen_round; /* of that sync, 1 or 2 */
++            uint32_t leaving_fullscreen_stale_serial; /* the newest configure before the first round */
++            struct wayland_surface_config leaving_fullscreen_dropped; /* the newest one not applied */
++            uint32_t last_configure_serial; /* the newest configure received */
+         };
+         struct
+         {
+@@ -649,6 +653,8 @@
+ BOOL wayland_surface_reconfigure(struct wayland_surface *surface);
+ BOOL wayland_surface_config_is_stale_fullscreen(struct wayland_surface *surface,
+                                                 const struct wayland_surface_config *conf);
++void wayland_surface_leave_fullscreen(struct wayland_surface *surface);
++void wayland_surface_end_leaving_fullscreen(struct wayland_surface *surface);
+ BOOL wayland_surface_config_is_compatible(struct wayland_surface_config *conf, RECT rect,
+                                           enum wayland_surface_config_state state);
+ void wayland_surface_update_toplevel_parent(struct wayland_surface *surface);
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -1020,6 +1020,7 @@
+         should_post = surface->requested.serial == 0;
+         should_expose = surface->current.serial == 0;
+         surface->pending.serial = serial;
++        surface->last_configure_serial = serial;
+         wayland_surface_config_inherit_caps_and_bounds(&surface->pending, surface);
+         if (!surface->pending.decor && surface->current.decor)
+             surface->pending.decor = surface->current.decor;
+@@ -2258,7 +2259,7 @@
+ 
+         surface->requested_output = NULL;
+         surface->fullscreen_requested = FALSE;
+-        surface->leaving_fullscreen = FALSE;
++        wayland_surface_end_leaving_fullscreen(surface);
+         surface->server_decoration = FALSE;
+         surface->decoration_mode = 0;
+         break;
+@@ -2377,24 +2378,23 @@
+     wayland_surface_attach_shm_buffer(surface, shm_buffer, surface_damage_region);
+ }
+ 
+-/* How long after we asked the compositor to leave the fullscreen state a
+- * configure that still has it is taken for an older one. */
+-#define LEAVING_FULLSCREEN_STALE_MS 1000
+-
+ /**********************************************************************
+  *          wayland_surface_config_is_stale_fullscreen
+  *
+  * Whether a configure still has the fullscreen state that we have asked the
+- * compositor to leave, for a window that is not fullscreen any more. Such a
+- * configure was sent before our request got there, in answer to an earlier
+- * one: a window that takes a caption when it leaves fullscreen asks for
+- * another decoration mode first, and KWin and wlroots answer that with a
+- * configure that has the state the toplevel is in at that time, and the size
+- * of the output. The window has the size the application gave it, and the
+- * configure that answers our request follows.
++ * compositor to leave, for a window that is not fullscreen any more, and was
++ * sent before our request got there, in answer to an earlier one: a window
++ * that takes a caption when it leaves fullscreen asks for another decoration
++ * mode first, and KWin and wlroots answer that with a configure that has the
++ * state the toplevel is in at that time, and the size of the output. The
++ * window has the size the application gave it, and the configure that
++ * answers our request follows.
+  *
+- * A compositor that keeps the state says so again later, and has the last
+- * word then.
++ * Which configures were sent before our request got there is told by a
++ * wl_display.sync sent after it: the compositor answers that once it has
++ * handled our request, and the configures received before its answer were
++ * sent before that. A compositor that keeps the state, such as KWin with a
++ * window rule that forces fullscreen, says so in a configure after that.
+  */
+ BOOL wayland_surface_config_is_stale_fullscreen(struct wayland_surface *surface,
+                                                 const struct wayland_surface_config *conf)
+@@ -2403,9 +2403,123 @@
+     if (!(conf->state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN)) return FALSE;
+     if (!surface->leaving_fullscreen) return FALSE;
+     if (surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) return FALSE;
+-    return NtGetTickCount() - surface->leaving_fullscreen_time < LEAVING_FULLSCREEN_STALE_MS;
++    /* the compositor has not answered the first sync yet */
++    if (surface->leaving_fullscreen_round < 2) return TRUE;
++    return (int32_t)(conf->serial - surface->leaving_fullscreen_stale_serial) <= 0;
+ }
+ 
++static const struct wl_callback_listener leaving_fullscreen_sync_listener;
++
++static void wayland_surface_send_leaving_fullscreen_sync(struct wayland_surface *surface)
++{
++    struct wl_display *wl_display_wrapper;
++    struct wl_callback *callback = NULL;
++
++    if ((wl_display_wrapper = wl_proxy_create_wrapper(process_wayland.wl_display)))
++    {
++        /* the queue of the configures, so that the answer comes in order with them */
++        wl_proxy_set_queue((struct wl_proxy *)wl_display_wrapper, process_wayland.wl_event_queue);
++        callback = wl_display_sync(wl_display_wrapper);
++        wl_proxy_wrapper_destroy(wl_display_wrapper);
++    }
++    if (callback)
++        wl_callback_add_listener(callback, &leaving_fullscreen_sync_listener, surface->hwnd);
++    surface->leaving_fullscreen_sync = callback;
++}
++
++/**********************************************************************
++ *          wayland_surface_leave_fullscreen
++ *
++ * Start taking configures with the fullscreen state for older ones, after we
++ * asked the compositor to leave the state.
++ */
++void wayland_surface_leave_fullscreen(struct wayland_surface *surface)
++{
++    if (surface->leaving_fullscreen) return;
++    wayland_surface_end_leaving_fullscreen(surface);
++    wayland_surface_send_leaving_fullscreen_sync(surface);
++    if (!surface->leaving_fullscreen_sync) return;
++    surface->leaving_fullscreen = TRUE;
++    surface->leaving_fullscreen_round = 1;
++}
++
++/**********************************************************************
++ *          wayland_surface_end_leaving_fullscreen
++ */
++void wayland_surface_end_leaving_fullscreen(struct wayland_surface *surface)
++{
++    if (surface->leaving_fullscreen_sync)
++    {
++        wl_callback_destroy(surface->leaving_fullscreen_sync);
++        surface->leaving_fullscreen_sync = NULL;
++    }
++    surface->leaving_fullscreen = FALSE;
++    surface->leaving_fullscreen_round = 0;
++    memset(&surface->leaving_fullscreen_dropped, 0, sizeof(surface->leaving_fullscreen_dropped));
++}
++
++static void leaving_fullscreen_sync_done(void *private, struct wl_callback *callback,
++                                         uint32_t callback_data)
++{
++    struct wayland_surface *surface;
++    struct wayland_win_data *data;
++    HWND hwnd = private;
++    BOOL should_post = FALSE;
++
++    if (!(data = wayland_win_data_get(hwnd))) return;
++
++    /* else it was destroyed when the window stopped leaving fullscreen */
++    if (!(surface = data->wayland_surface) || surface->leaving_fullscreen_sync != callback)
++    {
++        wayland_win_data_release(data);
++        return;
++    }
++    wl_callback_destroy(callback);
++    surface->leaving_fullscreen_sync = NULL;
++
++    if (surface->leaving_fullscreen_round == 1)
++    {
++        /* The compositor has handled our request, and the configures received
++         * so far were sent before. Its answer may still come: KWin sends its
++         * configures from a timer and wlroots from an idle callback, after the
++         * answer to a sync that came with the request. Wait for a second sync,
++         * which the compositor gets after that. */
++        TRACE("hwnd=%p the compositor has our request to leave fullscreen, configures up to %u are older\n",
++              hwnd, surface->last_configure_serial);
++        surface->leaving_fullscreen_stale_serial = surface->last_configure_serial;
++        wayland_surface_send_leaving_fullscreen_sync(surface);
++        if (surface->leaving_fullscreen_sync)
++        {
++            surface->leaving_fullscreen_round = 2;
++            wayland_win_data_release(data);
++            return;
++        }
++    }
++
++    /* If the newest configure is one we did not apply, the compositor has had
++     * nothing to say since: it answered our request with the fullscreen state
++     * before the first sync, and keeps the window fullscreen. Apply it. */
++    if (surface->leaving_fullscreen_dropped.serial &&
++        surface->leaving_fullscreen_dropped.serial == surface->last_configure_serial &&
++        !surface->requested.serial)
++    {
++        TRACE("hwnd=%p the compositor keeps the fullscreen state, applying configure %u\n",
++              hwnd, surface->leaving_fullscreen_dropped.serial);
++        surface->requested = surface->leaving_fullscreen_dropped;
++        should_post = TRUE;
++    }
++    wayland_surface_end_leaving_fullscreen(surface);
++
++    wayland_win_data_release(data);
++
++    if (should_post) NtUserPostMessage(hwnd, WM_WAYLAND_CONFIGURE, 0, 0);
++}
++
++static const struct wl_callback_listener leaving_fullscreen_sync_listener =
++{
++    leaving_fullscreen_sync_done
++};
++
+ /**********************************************************************
+  *          wayland_surface_config_is_compatible
+  *
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -650,13 +650,9 @@
+             wayland_surface_resend_decoration_mode(surface);
+             wayland_surface_shortcut_control(surface, FALSE);
+             surface->requested_output = NULL;
+-            /* a configure that still has the state now is an older one, see
+-             * wayland_surface_config_is_stale_fullscreen() */
+-            if (!surface->leaving_fullscreen)
+-            {
+-                surface->leaving_fullscreen = TRUE;
+-                surface->leaving_fullscreen_time = NtGetTickCount();
+-            }
++            /* a configure that still has the state now may be an older one,
++             * see wayland_surface_config_is_stale_fullscreen() */
++            wayland_surface_leave_fullscreen(surface);
+         }
+ 
+         if ((surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
+@@ -671,7 +667,7 @@
+             struct wayland_output *output;
+             struct wl_output *wl_output = NULL;
+ 
+-            surface->leaving_fullscreen = FALSE;
++            wayland_surface_end_leaving_fullscreen(surface);
+             if ((output = wayland_output_for_rect(rect)))
+                 wl_output = output->wl_output;
+ 
+@@ -1232,7 +1228,9 @@
+      * state is not for the window as it is now. Its size and state are not
+      * applied and it is not acknowledged: the window would get the size of
+      * the output, and keep it, as the configure that follows has no size. The
+-     * decoration mode that came with it is kept for that one. */
++     * decoration mode that came with it is kept for that one. If none
++     * follows, the compositor keeps the state, and this configure is applied
++     * then, see leaving_fullscreen_sync_done(). */
+     if (surface->requested.serial &&
+         wayland_surface_config_is_stale_fullscreen(surface, &surface->requested))
+     {
+@@ -1240,6 +1238,7 @@
+ 
+         TRACE("hwnd=%p ignoring configure %u, which has the fullscreen state we asked to leave\n",
+               hwnd, surface->requested.serial);
++        surface->leaving_fullscreen_dropped = surface->requested;
+         memset(&surface->requested, 0, sizeof(surface->requested));
+         surface->requested.decor = decor;
+         wayland_win_data_release(data);
+@@ -1332,7 +1331,7 @@
+         if ((surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) ||
+             !(surface->window.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN))
+             surface->fullscreen_requested = FALSE;
+-        surface->leaving_fullscreen = FALSE;
++        wayland_surface_end_leaving_fullscreen(surface);
+     }
+ 
+     if ((state & WAYLAND_SURFACE_CONFIG_STATE_RESIZING) && !surface->resizing)
