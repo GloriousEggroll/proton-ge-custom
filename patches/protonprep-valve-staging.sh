@@ -1005,6 +1005,10 @@ apply_all_in_dir() {
     echo "WINE: -WINEWAYLAND- don't apply a configure from before a fullscreen change (#1063: a fullscreen window that takes a caption stayed as large as the screen on KWin 5.27)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-dont-apply-a-configure-from-before-a-fullscreen-change.patch"
 
+    # after winewayland-dont-name-character-keys-in-the-layout-key-names.patch
+    echo "WINE: -WINEWAYLAND- name the keys without a character like the Windows US layout (#1076: \"Control_L+KEY\" hotkey labels in Company of Heroes 3)"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-name-keys-like-the-windows-us-layout.patch"
+
     # File dialogs: ExplorerBrowser lost the user's view mode on folder navigation, and classic dialog toolbar messages went to IDOK (IDC_TOOLBAR == 1)
     echo "WINE: -PENDING- shell32, comdlg32: keep ExplorerBrowser view mode and send toolbar control messages to the toolbar"
     apply_patch "../patches/wine-hotfixes/pending/shell32-keep-view-mode-on-explorerbrowser-navigate.patch"
