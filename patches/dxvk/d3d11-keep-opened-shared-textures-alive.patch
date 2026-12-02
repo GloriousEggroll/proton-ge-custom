@@ -1,0 +1,146 @@
+From: Alexandre Derumier <aderumier@gmail.com>
+Subject: [PATCH] d3d11: Keep textures opened from shared handles alive.
+
+Cobra Kai: The Karate Kid Saga Continues (Unity 2019.4) crashes about
+5 seconds in, when its intro video ends. Unity's video player opens each
+Media Foundation output texture on its render device with
+OpenSharedResource, releases it on the main thread, and its render thread
+then calls QueryInterface on it. DXVK destroys the texture on the last
+Release, so the render thread calls through a freed object (a NULL vtable
+slot). This only works on Windows because the native runtime destroys
+objects lazily.
+
+Add a d3d11.sharedResourceKeepAlive option that keeps private references
+to the last N textures opened with OpenSharedResource or
+OpenSharedResource1. Private references keep the objects valid without
+keeping the device alive. Enable it for Cobra Kai.
+
+--- a/dxvk.conf
++++ b/dxvk.conf
+@@ -396,6 +396,16 @@
+ # d3d11.enableContextLock = False
+ 
+ 
++# Keeps the last N textures opened with OpenSharedResource alive after
++# the application releases them. Works around applications that keep
++# using an opened texture after releasing it, which only works with the
++# delayed destruction of the native runtime (Unity's video player).
++#
++# Supported values: Any non-negative integer, 0 disables it
++
++# d3d11.sharedResourceKeepAlive = 0
++
++
+ # Exposes or hides support for driver command lists
+ #
+ # Some games use the feature flag to decide whether to use deferred
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -1440,6 +1440,26 @@
+   }
+ 
+ 
++  void D3D11Device::KeepSharedTextureAlive(
++          D3D11Texture2D*             pTexture) {
++    uint32_t count = m_d3d11Options.sharedResourceKeepAlive;
++
++    if (!count)
++      return;
++
++    // Private references keep the texture object valid without
++    // keeping the device alive.
++    std::lock_guard lock(m_sharedKeepAliveMutex);
++
++    if (m_sharedKeepAlive.size() < count) {
++      m_sharedKeepAlive.emplace_back(pTexture);
++    } else {
++      m_sharedKeepAlive[m_sharedKeepAliveIndex] = pTexture;
++      m_sharedKeepAliveIndex = (m_sharedKeepAliveIndex + 1) % count;
++    }
++  }
++
++
+   HRESULT STDMETHODCALLTYPE D3D11Device::OpenSharedResource(
+           HANDLE      hResource,
+           REFIID      ReturnedInterface,
+@@ -1511,6 +1531,7 @@
+         try {
+           const Com<D3D11Texture2D> texture = new D3D11Texture2D(this, &desc, nullptr, hResource);
+           texture->GetCommonTexture()->GetImage()->setKeyedMutex(std::move(mutex));
++          KeepSharedTextureAlive(texture.ptr());
+           texture->QueryInterface(ReturnedInterface, ppResource);
+           return S_OK;
+         }
+@@ -1609,6 +1630,7 @@
+         try {
+           const Com<D3D11Texture2D> texture = new D3D11Texture2D(this, &desc, nullptr, hResource);
+           texture->GetCommonTexture()->GetImage()->setKeyedMutex(std::move(mutex));
++          KeepSharedTextureAlive(texture.ptr());
+           texture->QueryInterface(ReturnedInterface, ppResource);
+           return S_OK;
+         }
+@@ -2615,6 +2637,7 @@
+     // Only 2D textures may be shared
+     try {
+       const Com<D3D11Texture2D> texture = new D3D11Texture2D(this, &d3d11Desc, nullptr, hResource);
++      KeepSharedTextureAlive(texture.ptr());
+       texture->QueryInterface(ReturnedInterface, ppResource);
+       return S_OK;
+     }
+--- a/src/d3d11/d3d11_device.h
++++ b/src/d3d11/d3d11_device.h
+@@ -494,6 +494,13 @@
+     
+     D3D11DXGIDevice*                m_container;
+ 
++    dxvk::mutex                         m_sharedKeepAliveMutex;
++    std::vector<Com<D3D11Texture2D, false>> m_sharedKeepAlive;
++    size_t                              m_sharedKeepAliveIndex = 0;
++
++    void KeepSharedTextureAlive(
++            D3D11Texture2D*             pTexture);
++
+     D3D_FEATURE_LEVEL               m_featureLevel;
+     UINT                            m_featureFlags;
+     
+--- a/src/d3d11/d3d11_options.cpp
++++ b/src/d3d11/d3d11_options.cpp
+@@ -30,6 +30,7 @@
+     this->reproducibleCommandStream = config.getOption<bool>("d3d11.reproducibleCommandStream", false);
+     this->disableDirectImageMapping = config.getOption<bool>("d3d11.disableDirectImageMapping", false);
+     this->ignoreExplicitFlush   = config.getOption<bool>("d3d11.ignoreExplicitFlush", false);
++    this->sharedResourceKeepAlive = std::max(0, config.getOption<int32_t>("d3d11.sharedResourceKeepAlive", 0));
+ 
+     // Clamp LOD bias so that people don't abuse this in unintended ways
+     this->samplerLodBias = dxvk::fclamp(this->samplerLodBias, -2.0f, 1.0f);
+--- a/src/d3d11/d3d11_options.h
++++ b/src/d3d11/d3d11_options.h
+@@ -105,6 +105,13 @@
+     /// Whether to ignore all calls to Flush() without signal
+     bool ignoreExplicitFlush = false;
+ 
++    /// Number of textures opened with OpenSharedResource that are kept
++    /// alive after the application releases them. Unity's video player
++    /// releases an opened video frame texture while its render thread
++    /// still uses it, which only works with the delayed destruction of
++    /// the native runtime.
++    uint32_t sharedResourceKeepAlive = 0;
++
+     /// Shader dump path
+     std::string shaderDumpPath;
+   };
+--- a/src/util/config/config.cpp
++++ b/src/util/config/config.cpp
+@@ -36,6 +36,12 @@
+     { R"(\\RiftApart\.exe$)", {{
+       { "dxgi.hideNvidiaGpu",              "False" },
+     }} },
++    /* Cobra Kai: The Karate Kid Saga Continues -     *
++     * Unity's video player releases opened shared    *
++     * video textures while still rendering them      */
++    { R"(\\Cobra Kai The Karate Kid Saga Continues\.exe$)", {{
++      { "d3d11.sharedResourceKeepAlive",      "16" },
++    }} },
+     /* Persona 3 Reload - disables vsync by default and *
+      * runs into severe frame latency issues on Deck.   */
+     { R"(\\P3R\.exe$)", {{
