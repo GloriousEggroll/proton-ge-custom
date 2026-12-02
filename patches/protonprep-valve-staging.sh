@@ -1001,6 +1001,10 @@ apply_all_in_dir() {
     echo "WINE: -WINEWAYLAND- give a window that is minimized before it was shown its toplevel (#1063: a program that starts minimized had no window in the compositor)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-give-a-window-that-is-minimized-before-it-was-shown-its-toplevel.patch"
 
+    # after the two patches above, which change the same functions
+    echo "WINE: -WINEWAYLAND- don't apply a configure from before a fullscreen change (#1063: a fullscreen window that takes a caption stayed as large as the screen on KWin 5.27)"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-dont-apply-a-configure-from-before-a-fullscreen-change.patch"
+
     # File dialogs: ExplorerBrowser lost the user's view mode on folder navigation, and classic dialog toolbar messages went to IDOK (IDC_TOOLBAR == 1)
     echo "WINE: -PENDING- shell32, comdlg32: keep ExplorerBrowser view mode and send toolbar control messages to the toolbar"
     apply_patch "../patches/wine-hotfixes/pending/shell32-keep-view-mode-on-explorerbrowser-navigate.patch"
