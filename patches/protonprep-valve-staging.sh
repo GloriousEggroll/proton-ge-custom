@@ -583,6 +583,10 @@ apply_all_in_dir() {
     echo "WINE: -FSR4- select the FSR4 model with FSR4_MODEL"
     apply_patch "../patches/proton/fsr4-model-select.patch"
 
+    # FSR4_MODEL=int8 with DXIL_SPIRV_CONFIG=wmma_rdna3_workaround still gave the FP8 model on RDNA3 (#1074)
+    echo "WINE: -FSR4- don't report the emulated FP8 where FSR4_MODEL asks for an INT8 model"
+    apply_patch "../patches/proton/fsr4-model-int8-without-emulated-fp8.patch"
+
     # https://github.com/GloriousEggroll/proton-ge-custom/pull/759
     echo "WINE: -PERF- read QueryPerformanceCounter from the TSC in user mode (DCS World: 39 -> 62 FPS)"
     apply_patch "../patches/proton/0001-ntdll-Read-QueryPerformanceCounter-from-the-TSC-in-us.patch"

@@ -614,7 +614,7 @@ The default DLL version is selected from the `fsr_40_drv` entries in the [upscal
 
 GE-Proton's DLL downloader remains opt-in: it does not automatically download `amdxcffx64.dll` without enabling this option. This is separate from a game's own FSR support or Wine using a DLL that is already installed. `PROTON_FSR4_INDICATOR=1` enables the FSR upscaling and frame-generation watermarks.
 
-On AMD GPUs the FSR 4 model follows the GPU. To force one, set `FSR4_MODEL` (or `PROTON_FSR4_MODEL`) to `fp8`, `int8`, `int8_lite` or `int8_rdna2`, for example `PROTON_FSR4_UPGRADE=1 FSR4_MODEL=int8 %command%`. The value is not checked against the GPU. `int8_lite` needs an FSR 4.1.2 or newer `amdxcffx64.dll`; as of November 29, 2026 the manifest has none, so point the upgrade option at your own copy with `PROTON_FSR4_UPGRADE=/absolute/path/to/amdxcffx64.dll`.
+On AMD GPUs the FSR 4 model follows the GPU. To force one, set `FSR4_MODEL` (or `PROTON_FSR4_MODEL`) to `fp8`, `int8`, `int8_lite` or `int8_rdna2`, for example `PROTON_FSR4_UPGRADE=1 FSR4_MODEL=int8 %command%`. The value is not checked against the GPU. `DXIL_SPIRV_CONFIG=wmma_rdna3_workaround` makes RDNA3 use the FP8 model through emulation; with one of the `int8` values set, the INT8 model is kept. `int8_lite` needs an FSR 4.1.2 or newer `amdxcffx64.dll`; as of November 29, 2026 the manifest has none, so point the upgrade option at your own copy with `PROTON_FSR4_UPGRADE=/absolute/path/to/amdxcffx64.dll`.
 
 Environment variable options:
 
