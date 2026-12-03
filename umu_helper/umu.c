@@ -530,6 +530,7 @@ static const WCHAR *ubisoft_bridge_names[] =
 struct ubisoft_processes
 {
     const WCHAR *dir;   /* Ubisoft Connect's install directory, with a trailing backslash */
+    const WCHAR *game_dir;  /* install directory of the game from uplay://launch/<id>, or NULL */
     BOOL bridge;
     unsigned int count;
     DWORD pids[MAXIMUM_WAIT_OBJECTS];
@@ -550,14 +551,59 @@ static BOOL get_ubisoft_install_dir( WCHAR *dir, DWORD dir_size )
     return TRUE;
 }
 
-/* Looks for the bridge and, if want_pids is set, for the processes running from Ubisoft Connect's directory. */
+/* Lutris starts Ubisoft games with "UbisoftConnect.exe uplay://launch/<id>". If the command line has that,
+ * reads the install directory of game <id> into dir, with backslashes and a trailing backslash. */
+static BOOL get_ubisoft_launch_game_dir( WCHAR *dir, DWORD dir_size )
+{
+    static const WCHAR prefix[] = L"uplay://launch/";
+    WCHAR key[80] = L"Software\\Ubisoft\\Launcher\\Installs\\";
+    DWORD size = (dir_size - 1) * sizeof(WCHAR);
+    unsigned int id_len = 0;
+    const WCHAR *id;
+    size_t len;
+
+    if (!(id = StrStrIW( GetCommandLineW(), prefix ))) return FALSE;
+    id += ARRAY_SIZE(prefix) - 1;
+    while (id_len < 16 && iswdigit( id[id_len] )) ++id_len;
+    if (!id_len) return FALSE;
+    wcsncat( key, id, id_len );
+
+    if (RegGetValueW( HKEY_LOCAL_MACHINE, key, L"InstallDir", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, NULL, dir, &size ))
+    {
+        WARN( "No install directory for Ubisoft game %s.\n", debugstr_wn(id, id_len) );
+        return FALSE;
+    }
+    for (len = 0; dir[len]; ++len)
+        if (dir[len] == '/') dir[len] = '\\';
+    if (!len) return FALSE;
+    if (dir[len - 1] != '\\') wcscpy( dir + len, L"\\" );
+    TRACE( "Ubisoft game %s installed in %s.\n", debugstr_wn(id, id_len), debugstr_w(dir) );
+    return TRUE;
+}
+
+static BOOL process_in_dir( DWORD pid, const WCHAR *dir )
+{
+    unsigned int dir_len = wcslen( dir );
+    WCHAR path[MAX_PATH];
+    DWORD size = ARRAY_SIZE(path);
+    HANDLE process;
+    BOOL ret;
+
+    if (!(process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid ))) return FALSE;
+    ret = QueryFullProcessImageNameW( process, 0, path, &size ) && size > dir_len
+            && CompareStringOrdinal( path, dir_len, dir, dir_len, TRUE ) == CSTR_EQUAL;
+    CloseHandle( process );
+    return ret;
+}
+
+/* Looks for the bridge and, if want_pids is set, for the processes running from Ubisoft Connect's directory.
+ * When Ubisoft Connect was started with uplay://launch/<id>, the processes of that game take the bridge's place:
+ * the client starts the game itself then. */
 static BOOL scan_ubisoft_processes( struct ubisoft_processes *procs, BOOL want_pids )
 {
     PROCESSENTRY32W entry = { sizeof(entry) };
-    unsigned int i, dir_len = wcslen( procs->dir );
-    HANDLE snapshot, process;
-    WCHAR path[MAX_PATH];
-    DWORD size;
+    HANDLE snapshot;
+    unsigned int i;
 
     procs->bridge = FALSE;
     procs->count = 0;
@@ -575,6 +621,8 @@ static BOOL scan_ubisoft_processes( struct ubisoft_processes *procs, BOOL want_p
         {
             for (i = 0; i < ARRAY_SIZE(ubisoft_bridge_names); ++i)
                 if (!lstrcmpiW( entry.szExeFile, ubisoft_bridge_names[i] )) procs->bridge = TRUE;
+            if (!procs->bridge && procs->game_dir && process_in_dir( entry.th32ProcessID, procs->game_dir ))
+                procs->bridge = TRUE;
         } while (!procs->bridge && Process32NextW( snapshot, &entry ));
     }
 
@@ -582,12 +630,8 @@ static BOOL scan_ubisoft_processes( struct ubisoft_processes *procs, BOOL want_p
     {
         do
         {
-            if (!(process = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID ))) continue;
-            size = ARRAY_SIZE(path);
-            if (QueryFullProcessImageNameW( process, 0, path, &size ) && size > dir_len
-                    && CompareStringOrdinal( path, dir_len, procs->dir, dir_len, TRUE ) == CSTR_EQUAL)
+            if (process_in_dir( entry.th32ProcessID, procs->dir ))
                 procs->pids[procs->count++] = entry.th32ProcessID;
-            CloseHandle( process );
         } while (procs->count < ARRAY_SIZE(procs->pids) && Process32NextW( snapshot, &entry ));
     }
 
@@ -710,10 +754,12 @@ static BOOL close_ubisoft_launcher( struct ubisoft_processes *procs )
     }
 }
 
+static WCHAR ubisoft_game_dir[MAX_PATH];
+
 /* arg is Ubisoft Connect's install directory, from get_ubisoft_install_dir(). */
 static DWORD WINAPI ubisoft_launcher_thread(void *arg)
 {
-    struct ubisoft_processes procs = { arg };
+    struct ubisoft_processes procs = { arg, ubisoft_game_dir[0] ? ubisoft_game_dir : NULL };
     unsigned int quiet = 0;
     BOOL armed = FALSE;
 
@@ -854,7 +900,8 @@ int main(int argc, char *argv[])
 
         if (game_process && !env_nonzero("PROTON_KEEP_UBISOFT_LAUNCHER")
                 && get_ubisoft_install_dir( ubisoft_dir, ARRAY_SIZE(ubisoft_dir) )
-                && !launched_ubisoft_connect( child, ubisoft_dir ))
+                && (!launched_ubisoft_connect( child, ubisoft_dir )
+                    || get_ubisoft_launch_game_dir( ubisoft_game_dir, ARRAY_SIZE(ubisoft_game_dir) )))
             CreateThread(NULL, 0, ubisoft_launcher_thread, ubisoft_dir, 0, NULL);
     }
 
