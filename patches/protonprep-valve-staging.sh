@@ -424,6 +424,9 @@ apply_all_in_dir() {
     echo "WINE: -HOTFIX- Add GetFileVersionInfoByHandle version export stub"
     apply_patch "../patches/wine-hotfixes/pending/version-GetFileVersionInfoByHandle-stub.patch"
 
+    echo "WINE: -HOTFIX- Read version info from the native file when a builtin is mapped in its place (Atomfall AGS/HDR)"
+    apply_patch "../patches/wine-hotfixes/pending/kernelbase-version-info-read-native-file-for-builtin.patch"
+
     echo "WINE: -HOTFIX- Validate Winsock connect address arguments"
     apply_patch "../patches/wine-hotfixes/pending/ws2_32-validate-connect-address.patch"
 
