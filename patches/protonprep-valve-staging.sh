@@ -1022,6 +1022,10 @@ apply_all_in_dir() {
     apply_patch "../patches/wine-hotfixes/pending/shell32-keep-view-mode-on-explorerbrowser-navigate.patch"
     apply_patch "../patches/wine-hotfixes/pending/comdlg32-send-toolbar-control-messages-to-toolbar.patch"
 
+    # File dialogs: shell view background context menu submenus were dropped on merge, commands missed FCIDM_BASE, and folder sort order was not remembered
+    echo "WINE: -PENDING- shell32: fix background context menu and remember per-folder sort order"
+    apply_patch "../patches/wine-hotfixes/pending/shell32-fix-background-menu-and-remember-folder-sort.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
