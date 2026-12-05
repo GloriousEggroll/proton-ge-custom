@@ -1,0 +1,108 @@
+From: Alexandre Derumier <aderumier@gmail.com>
+Subject: [PATCH] winedmo: Pad H.264 YV12 and I420 output to the coded size.
+
+The Windows H.264 decoder reports the 16-aligned coded frame size for all
+of its output formats and carries the visible area in the aperture
+attributes. winedmo already does that for NV12 and YUY2, but YV12 and
+I420/IYUV output kept the visible size, so a 1920x1080 video produced a
+1080-line buffer while consumers sized the planes for 1088 lines.
+
+Unity 5.6 (WindowsVideoMedia) requests YV12, lays out the planes from the
+coded height and copies past the end of the shorter buffer: a green band
+at the bottom of the picture (chroma read at the wrong offset) and an
+access violation in Night Trap 25th Anniversary's bonus videos.
+
+Announce the coded size for H.264 YV12/I420 output too, and copy the
+visible picture into a buffer laid out for that size, filling the padding
+with black.
+---
+--- a/dlls/winedmo/unix_transform.c
++++ b/dlls/winedmo/unix_transform.c
+@@ -320,11 +320,12 @@
+             && t->avctx->coded_height > height)
+         return false;
+ 
+-    /* H.264 NV12 and YUY2 output must announce the coded size even when the caller
++    /* H.264 NV12, YUY2 and YV12/I420 output must announce the coded size even when the caller
+      * selected a smaller placeholder before decoding the first frame. Both
+      * the format change and the copied planes must use the same padded size. */
+     if (t->avctx->codec_id == AV_CODEC_ID_H264
+-            && (t->out_pix_fmt == AV_PIX_FMT_NV12 || t->out_pix_fmt == AV_PIX_FMT_YUYV422))
++            && (t->out_pix_fmt == AV_PIX_FMT_NV12 || t->out_pix_fmt == AV_PIX_FMT_YUYV422
++                || t->out_pix_fmt == AV_PIX_FMT_YUV420P))
+         return true;
+ 
+     if (t->out_width > 0 && t->out_height > 0
+@@ -337,29 +338,46 @@
+ static int fill_output_image_arrays( struct unix_transform *t, uint8_t *data[4], int linesize[4],
+                                      BYTE *dst, enum AVPixelFormat fmt, int width, int height );
+ 
+-static NTSTATUS copy_yuv420_frame_to_yv12( const AVFrame *frame, BYTE *dst, UINT32 dst_size )
++/* Copy a decoded 4:2:0 frame into a contiguous YV12 (V before U) or I420/IYUV buffer laid
++ * out for out_width x out_height. H.264 output uses the 16-aligned coded size like the
++ * Windows decoder; the visible picture goes in the top-left corner and the padding is
++ * filled with black, so consumers that size the planes from the coded height (Unity's
++ * WindowsVideoMedia) neither read past the buffer nor show a green bottom band. */
++static NTSTATUS copy_yuv420_frame_to_planar( const AVFrame *frame, BYTE *dst, UINT32 dst_size,
++                                             int out_width, int out_height, int width, int height,
++                                             bool swap_uv )
+ {
+-    const int width = frame->width;
+-    const int height = frame->height;
+     const int chroma_width = AV_CEIL_RSHIFT( width, 1 );
+     const int chroma_height = AV_CEIL_RSHIFT( height, 1 );
+-    const UINT32 y_size = width * height;
+-    const UINT32 chroma_size = chroma_width * chroma_height;
++    const int out_chroma_width = AV_CEIL_RSHIFT( out_width, 1 );
++    const int out_chroma_height = AV_CEIL_RSHIFT( out_height, 1 );
++    const UINT32 y_size = out_width * out_height;
++    const UINT32 chroma_size = out_chroma_width * out_chroma_height;
+     BYTE *dst_y = dst;
+-    BYTE *dst_v = dst_y + y_size;
+-    BYTE *dst_u = dst_v + chroma_size;
++    BYTE *dst_1 = dst_y + y_size;
++    BYTE *dst_2 = dst_1 + chroma_size;
++    BYTE *dst_u = swap_uv ? dst_2 : dst_1;
++    BYTE *dst_v = swap_uv ? dst_1 : dst_2;
+     int y;
+ 
+     if (dst_size < y_size + chroma_size * 2) return STATUS_BUFFER_TOO_SMALL;
+     if (frame->format != AV_PIX_FMT_YUV420P && frame->format != AV_PIX_FMT_YUVJ420P)
+         return STATUS_NOT_SUPPORTED;
++    if (width > out_width || height > out_height || width > frame->width || height > frame->height)
++        return STATUS_NOT_SUPPORTED;
++
++    if (width != out_width || height != out_height)
++    {
++        memset( dst_y, 16, y_size );
++        memset( dst_1, 128, chroma_size * 2 );
++    }
+ 
+     for (y = 0; y < height; ++y)
+-        memcpy( dst_y + y * width, frame->data[0] + y * frame->linesize[0], width );
++        memcpy( dst_y + y * out_width, frame->data[0] + y * frame->linesize[0], width );
+     for (y = 0; y < chroma_height; ++y)
+     {
+-        memcpy( dst_v + y * chroma_width, frame->data[2] + y * frame->linesize[2], chroma_width );
+-        memcpy( dst_u + y * chroma_width, frame->data[1] + y * frame->linesize[1], chroma_width );
++        memcpy( dst_u + y * out_chroma_width, frame->data[1] + y * frame->linesize[1], chroma_width );
++        memcpy( dst_v + y * out_chroma_width, frame->data[2] + y * frame->linesize[2], chroma_width );
+     }
+ 
+     return STATUS_SUCCESS;
+@@ -668,10 +686,12 @@
+         src_height = out_height;
+     }
+ 
+-    if (t->out_video_fourcc == MAKEFOURCC('Y','V','1','2')
+-            && out_width == frame->width && out_height == frame->height)
++    if (out_fmt == AV_PIX_FMT_YUV420P
++            && out_width >= src_width && out_height >= src_height
++            && out_width - src_width < 16 && out_height - src_height < 16)
+     {
+-        NTSTATUS status = copy_yuv420_frame_to_yv12( frame, dst, dst_size );
++        NTSTATUS status = copy_yuv420_frame_to_planar( frame, dst, dst_size, out_width, out_height,
++                src_width, src_height, t->out_video_fourcc == MAKEFOURCC('Y','V','1','2') );
+         if (status != STATUS_NOT_SUPPORTED) return status;
+     }
+ 
