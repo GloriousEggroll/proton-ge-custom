@@ -977,6 +977,9 @@ apply_all_in_dir() {
     echo "WINE: -PLUGPLAY- tell the windows of the console session that devices changed (games did not notice a replugged controller since 11-15)"
     apply_patch "../patches/wine-hotfixes/pending/plugplay-tell-the-console-session-that-devices-changed.patch"
 
+    echo "WINE: -NTOSKRNL- handle device relation updates in the order they were requested (a reconnected controller's XInput interface came after its game controller interface, SP Football Life 2026 lost the controller, #1089)"
+    apply_patch "../patches/wine-hotfixes/pending/ntoskrnl-handle-device-relation-updates-in-the-order-they-were-requested.patch"
+
     echo "WINE: -WBEMPROX- leave removed devices out of Win32_PNPEntity (FFXIV: DualSense listed but no input in a prefix that ran with PROTON_PREFER_SDL=1 before, #1055)"
     apply_patch "../patches/wine-hotfixes/pending/wbemprox-leave-removed-devices-out-of-win32-pnpentity.patch"
 
