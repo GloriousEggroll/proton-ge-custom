@@ -1,0 +1,135 @@
+From: Damien <damien@vaultdp.au>
+Date: Fri, 04 Dec 2026 21:56:06 +1030
+Subject: [PATCH] kernelbase: Read version info from the native file when a builtin is mapped in its place.
+
+LoadLibraryExW( LOAD_LIBRARY_AS_IMAGE_RESOURCE ) goes through
+NtMapViewOfSection(), which replaces the mapping with the builtin
+whenever the load order prefers it. GetFileVersionInfoSize/Info therefore
+return the version resource of the builtin (or nothing, if the builtin has
+no version resource) instead of that of the native file the application
+asked about. Windows always reports the version resource of the file on
+disk.
+
+Some applications check the version of a DLL before loading it. Atomfall
+(Steam AppID 801800) requires amd_ags_x64.dll to report exactly 6.0.1
+before it calls agsInitialize(); with Proton's builtin amd_ags_x64 mapped
+in place of the shipped native DLL the size query returns 0, AGS is never
+initialised and the game's HDR option stays disabled.
+
+When the image mapped for the version query is a Wine builtin but the
+file the search path resolves to is a regular PE file (neither a builtin
+nor a placeholder DLL), read the version resource from that file instead.
+Builtins and placeholder DLLs keep the current behaviour.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/kernelbase/version.c | 61 ++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 60 insertions(+), 1 deletions(-)
+
+--- a/dlls/kernelbase/version.c
++++ b/dlls/kernelbase/version.c
+@@ -751,6 +751,46 @@
+     return GetFileVersionInfoSizeExA( FILE_VER_GET_LOCALISED, filename, handle );
+ }
+ 
++/***********************************************************************
++ *           open_substituted_native_file
++ *
++ * LoadLibraryExW( LOAD_LIBRARY_AS_IMAGE_RESOURCE ) may map a Wine builtin in
++ * place of a native DLL found on disk (e.g. amd_ags_x64.dll shipped with a
++ * game). Windows reports the version resource of the file itself, and some
++ * applications check it before loading the library, so in that case return a
++ * handle to the native file to read the version resource from.
++ */
++static HANDLE open_substituted_native_file( HMODULE module, LPCWSTR filename )
++{
++    static const char builtin_signature[] = "Wine builtin DLL";
++    static const char fakedll_signature[] = "Wine placeholder DLL";
++    HMODULE mod = (HMODULE)((ULONG_PTR)module & ~(ULONG_PTR)3);
++    const char *signature = (const char *)((IMAGE_DOS_HEADER *)mod + 1);
++    char buffer[sizeof(IMAGE_DOS_HEADER) + sizeof(fakedll_signature)];
++    const char *file_signature = buffer + sizeof(IMAGE_DOS_HEADER);
++    WCHAR path[MAX_PATH];
++    HANDLE file;
++    DWORD read;
++
++    if (memcmp( signature, builtin_signature, sizeof(builtin_signature) )) return INVALID_HANDLE_VALUE;
++    if (!SearchPathW( NULL, filename, L".dll", ARRAY_SIZE(path), path, NULL )) return INVALID_HANDLE_VALUE;
++
++    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0 );
++    if (file == INVALID_HANDLE_VALUE) return file;
++
++    if (!ReadFile( file, buffer, sizeof(buffer), &read, NULL ) || read < sizeof(buffer)
++            || ((IMAGE_DOS_HEADER *)buffer)->e_magic != IMAGE_DOS_SIGNATURE
++            || !memcmp( file_signature, builtin_signature, sizeof(builtin_signature) )
++            || !memcmp( file_signature, fakedll_signature, sizeof(fakedll_signature) ))
++    {
++        CloseHandle( file );
++        return INVALID_HANDLE_VALUE;
++    }
++
++    TRACE( "builtin mapped for native %s, reading version resource from file.\n", debugstr_w(path) );
++    return file;
++}
++
+ /******************************************************************************
+  *           GetFileVersionInfoSizeExW       (kernelbase.@)
+  */
+@@ -758,6 +798,7 @@
+ {
+     DWORD len, offset, magic = 1;
+     HMODULE hModule;
++    HANDLE native;
+ 
+     TRACE("(0x%lx,%s,%p)\n", flags, debugstr_w(filename), ret_handle );
+ 
+@@ -805,6 +846,14 @@
+             return 0;
+         }
+ 
++        if ((native = open_substituted_native_file( hModule, filename )) != INVALID_HANDLE_VALUE)
++        {
++            FreeLibrary( hModule );
++            magic = find_version_resource( native, &len, &offset, flags );
++            CloseHandle( native );
++            goto done;
++        }
++
+         if (!(flags & FILE_VER_GET_LOCALISED))
+         {
+             LANGID english = MAKELANGID( LANG_ENGLISH, SUBLANG_DEFAULT );
+@@ -830,6 +879,7 @@
+         CloseHandle( handle );
+     }
+ 
++done:
+     switch (magic)
+     {
+     case IMAGE_OS2_SIGNATURE:
+@@ -894,6 +944,7 @@
+     static const char signature[4] = "FE2X";
+     DWORD len, offset, magic = 1;
+     HMODULE hModule;
++    HANDLE native;
+     VS_VERSION_INFO_STRUCT32* vvis = data;
+ 
+     TRACE("(0x%lx,%s,%ld,size=%ld,data=%p)\n",
+@@ -907,7 +958,15 @@
+     if (flags & ~FILE_VER_GET_LOCALISED)
+         FIXME("flags 0x%lx ignored\n", flags & ~FILE_VER_GET_LOCALISED);
+ 
+-    if ((hModule = LoadLibraryExW( filename, 0, LOAD_LIBRARY_AS_IMAGE_RESOURCE )))
++    if ((hModule = LoadLibraryExW( filename, 0, LOAD_LIBRARY_AS_IMAGE_RESOURCE ))
++            && (native = open_substituted_native_file( hModule, filename )) != INVALID_HANDLE_VALUE)
++    {
++        FreeLibrary( hModule );
++        if ((magic = find_version_resource( native, &len, &offset, flags )))
++            len = read_data( native, offset, data, min( len, datasize ));
++        CloseHandle( native );
++    }
++    else if (hModule)
+     {
+         HRSRC hRsrc = NULL;
+         if (!(flags & FILE_VER_GET_LOCALISED))
+-- 
+Based on ValveSoftware/wine a47c73f5 (Wine 11.0, Proton branch)
