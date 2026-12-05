@@ -1,0 +1,160 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] winewayland: Ask for a minimize once the window thread is done
+ with its calls.
+
+The compositor was asked to minimize a toplevel as soon as its window was
+minimized. Wayland has no request to undo that: the compositor takes the
+keyboard focus from the window and may drop its fullscreen state, and the
+window doesn't get either back when it is restored.
+
+Warframe minimizes and restores its window within 2 ms while it resets
+its D3D12 swapchain, before it enters fullscreen. Windows doesn't show
+that. On GNOME the window then lost the fullscreen state and the keyboard
+focus, and the game, which minimizes itself when it loses the focus in
+fullscreen, minimized itself every time it was restored.
+
+Post WM_WAYLAND_MINIMIZE to the window instead, and ask for the minimize
+when it is handled, if the window is still minimized then. A minimize
+reaches the compositor a few milliseconds later; one that was undone
+right away doesn't reach it.
+
+https://github.com/GloriousEggroll/proton-ge-custom/issues/975
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -2259,6 +2259,8 @@
+ 
+         surface->requested_output = NULL;
+         surface->fullscreen_requested = FALSE;
++        /* a WM_WAYLAND_MINIMIZE on its way finds no toplevel */
++        surface->minimize_posted = FALSE;
+         wayland_surface_end_leaving_fullscreen(surface);
+         surface->server_decoration = FALSE;
+         surface->decoration_mode = 0;
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -90,6 +90,7 @@
+     WM_WAYLAND_EXPOSE,
+     WM_WAYLAND_RECALC_CLIENT_RECT,
+     WM_WAYLAND_RESTACK_CLIENTS,
++    WM_WAYLAND_MINIMIZE,
+ };
+ 
+ enum wayland_surface_config_state
+@@ -555,6 +556,7 @@
+             enum zxdg_toplevel_decoration_v1_mode decoration_mode; /* the last one the compositor sent */
+             const struct wl_output *requested_output;
+             BOOL fullscreen_requested; /* we asked for the fullscreen state, the compositor did not choose it */
++            BOOL minimize_posted; /* WM_WAYLAND_MINIMIZE is on its way, see wayland_surface_minimize() */
+             /* we asked the compositor to leave the fullscreen state, see
+              * wayland_surface_config_is_stale_fullscreen() */
+             BOOL leaving_fullscreen;
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -945,21 +945,13 @@
+         skip_fullscreen:
+             if (output) wayland_output_release(output);
+         }
+-        if (surface->window.minimized && !surface->comitted.minimized)
++        /* Ask for it from the window thread once the current messages are
++         * handled, see wayland_surface_minimize(). */
++        if (surface->window.minimized && !surface->comitted.minimized &&
++            !surface->minimize_posted)
+         {
+-            xdg_toplevel_set_minimized(surface->xdg_toplevel);
+-            /* The compositor takes the keyboard focus from a window that it
+-             * minimizes, and the leave event takes the foreground from the
+-             * window. One that does not have the focus gets no such event.
+-             * If it never had the focus it would stay the foreground window:
+-             * the focus that it is given when the compositor brings it back
+-             * would be no change then, and it would not be restored, see
+-             * WAYLAND_GetWindowStateUpdates(). A window that has the focus
+-             * is left to its leave event: a state update before that would
+-             * restore it, where the application has made another window the
+-             * foreground window in the meantime. */
+-            if (process_wayland.keyboard.focused_hwnd != surface->hwnd)
+-                NtUserPostMessage(surface->hwnd, WM_WINE_WINDOW_STATE_CHANGED, 0, 0);
++            surface->minimize_posted = TRUE;
++            NtUserPostMessage(surface->hwnd, WM_WAYLAND_MINIMIZE, 0, 0);
+         }
+ 
+         /* Reset the size hint on state changes, and invalidate the cache so
+@@ -972,7 +964,8 @@
+             wl_surface_commit(surface->wl_surface);
+         }
+ 
+-        surface->comitted.minimized = surface->window.minimized;
++        /* set when the minimize is sent, see wayland_surface_minimize() */
++        if (!surface->window.minimized) surface->comitted.minimized = FALSE;
+         surface->comitted.state = surface->window.state;
+     }
+     else
+@@ -982,6 +975,47 @@
+     }
+ }
+ 
++/***********************************************************************
++ *           wayland_surface_minimize
++ *
++ * Ask the compositor to minimize a toplevel whose window is still minimized.
++ *
++ * Wayland has no request to undo a minimize. The compositor takes the
++ * keyboard focus from the window and may drop its fullscreen state, which
++ * the window doesn't get back when it is restored. Some applications
++ * minimize and restore their window right away, which Windows doesn't
++ * show: Warframe does it while it resets its swapchain before it enters
++ * fullscreen, and then minimizes itself for the focus loss. So the request
++ * is made from a posted message, after the window thread is done with the
++ * calls it is in the middle of. Must be called with win_data_mutex held.
++ */
++static void wayland_surface_minimize(struct wayland_surface *surface)
++{
++    surface->minimize_posted = FALSE;
++    if (!surface->xdg_toplevel || !surface->window.minimized || surface->comitted.minimized)
++    {
++        TRACE("hwnd=%p restored before it was minimized\n", surface->hwnd);
++        return;
++    }
++
++    TRACE("hwnd=%p\n", surface->hwnd);
++    xdg_toplevel_set_minimized(surface->xdg_toplevel);
++    surface->comitted.minimized = TRUE;
++    wl_display_flush(process_wayland.wl_display);
++    /* The compositor takes the keyboard focus from a window that it
++     * minimizes, and the leave event takes the foreground from the
++     * window. One that does not have the focus gets no such event.
++     * If it never had the focus it would stay the foreground window:
++     * the focus that it is given when the compositor brings it back
++     * would be no change then, and it would not be restored, see
++     * WAYLAND_GetWindowStateUpdates(). A window that has the focus
++     * is left to its leave event: a state update before that would
++     * restore it, where the application has made another window the
++     * foreground window in the meantime. */
++    if (process_wayland.keyboard.focused_hwnd != surface->hwnd)
++        NtUserPostMessage(surface->hwnd, WM_WINE_WINDOW_STATE_CHANGED, 0, 0);
++}
++
+ static void wayland_win_data_update_wayland_state(struct wayland_win_data *data)
+ {
+     struct wayland_surface *surface = data->wayland_surface;
+@@ -1853,6 +1887,18 @@
+         /* A client surface was attached or placed on top by a render thread. */
+         update_client_stack_order(hwnd, FALSE);
+         return 0;
++    case WM_WAYLAND_MINIMIZE:
++    {
++        struct wayland_win_data *data;
++
++        if ((data = wayland_win_data_get(hwnd)))
++        {
++            if (data->wayland_surface && data->wayland_surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL)
++                wayland_surface_minimize(data->wayland_surface);
++            wayland_win_data_release(data);
++        }
++        return 0;
++    }
+     case WM_WAYLAND_EXPOSE:
+         /* Event-thread callbacks use this for exposes that must follow the
+          * window-thread lock order. */
