@@ -958,6 +958,10 @@ apply_all_in_dir() {
     apply_patch "../patches/wine-hotfixes/pending/winewayland-keep-the-presentation-owners-sub-surface-the-newest.patch"
     apply_patch "../patches/wine-hotfixes/pending/win32u-winewayland-take-the-window-before-the-frame-reaches-the-host.patch"
 
+    # made against the tree with every win32u vulkan.c patch above, among them the fshack FSR patch
+    echo "WINE: -FSHACK- leave the application's mutable format out of the host swapchain (black screen with WINE_FULLSCREEN_FSR=1 at a lower resolution since DXVK 14ac1eb1, #1081)"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-fshack-leave-the-applications-mutable-format-out-of-the-host-swapchain.patch"
+
     # https://gitlab.winehq.org/wine/wine/-/merge_requests/12499
     echo "WINE: -PENDING- dinput: map user offsets for effect parameters (WRC 8 force feedback with Fanatec wheel bases, PR #928)"
     apply_patch "../patches/wine-hotfixes/pending/dinput-map-user-offsets-for-effect-parameters.patch"

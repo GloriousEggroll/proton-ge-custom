@@ -1,0 +1,120 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] win32u: fshack: Leave the application's mutable format out of
+ the host swapchain.
+
+Since DXVK commit 14ac1eb1 ("[dxvk] Don't create swapchains with sRGB
+formats") DXVK creates its swapchain as UNORM with
+VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR and a view format list of the
+UNORM and sRGB formats. The host swapchain of the fullscreen hack copies
+the flag and the chain while it replaces the format and the usage
+(storage, written by the blit or FSR); the application only ever sees
+the user images, which are created with the flag already. When the
+present scaling structure is used the chain is replaced, so the list is
+left out but the flag stays, which the Vulkan spec does not allow
+(VUID-VkSwapchainCreateInfoKHR-flags-03168).
+
+Clear the flag on the host swapchain of the fullscreen hack and relink
+the chain without the view format list.
+
+GE issue (black screen with WINE_FULLSCREEN_FSR=1 at a lower resolution
+since that DXVK commit, AMD Barcelo, Mesa 26.3.1):
+https://github.com/GloriousEggroll/proton-ge-custom/issues/1081
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -3901,6 +3901,76 @@
+     return vk_device->p_vkSetLatencySleepModeNV(vk_device->host.device, vk_swapchain->obj.host.swapchain, &sleep_mode_info_host);
+ }
+ 
++/* copies of the structures in front of a VkImageFormatListCreateInfo in a swapchain's pNext chain */
++union fs_hack_chain_copy
++{
++    VkBaseOutStructure header;
++    VkSwapchainLatencyCreateInfoNV latency;
++    VkSwapchainPresentModesCreateInfoEXT present_modes;
++    VkSwapchainPresentScalingCreateInfoEXT present_scaling;
++    VkDeviceGroupSwapchainCreateInfoKHR device_group;
++    VkImageCompressionControlEXT compression;
++    VkSwapchainPresentBarrierCreateInfoNV present_barrier;
++};
++
++static size_t fs_hack_chain_struct_size( VkStructureType type )
++{
++    switch (type)
++    {
++    case VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV: return sizeof(VkSwapchainLatencyCreateInfoNV);
++    case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT: return sizeof(VkSwapchainPresentModesCreateInfoEXT);
++    case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_SCALING_CREATE_INFO_EXT: return sizeof(VkSwapchainPresentScalingCreateInfoEXT);
++    case VK_STRUCTURE_TYPE_DEVICE_GROUP_SWAPCHAIN_CREATE_INFO_KHR: return sizeof(VkDeviceGroupSwapchainCreateInfoKHR);
++    case VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT: return sizeof(VkImageCompressionControlEXT);
++    case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_BARRIER_CREATE_INFO_NV: return sizeof(VkSwapchainPresentBarrierCreateInfoNV);
++    default: return 0;
++    }
++}
++
++/* The host swapchain of the fullscreen hack has a format and usage of its own and is
++ * only written by our blit, the application gets the user images. Leave out the
++ * application's VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR and its view format list
++ * (DXVK sets both since its commit 14ac1eb1), else the host swapchain is created mutable
++ * with views of the application's formats, or, when the list was left out of the chain,
++ * mutable without the list that the flag requires. */
++static void fs_hack_remove_mutable_format( VkSwapchainCreateInfoKHR *info, union fs_hack_chain_copy *copies,
++                                           UINT max_copies )
++{
++    VkBaseOutStructure *prev = (VkBaseOutStructure *)info;
++    const VkBaseInStructure *next;
++    UINT count = 0;
++
++    if (!(info->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)) return;
++
++    for (next = info->pNext; next; next = next->pNext)
++        if (next->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) break;
++
++    if (next)
++    {
++        /* the structures in front of the list are the application's, relink copies of them */
++        for (next = info->pNext; next->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO; next = next->pNext)
++        {
++            if (!fs_hack_chain_struct_size( next->sType ) || ++count > max_copies)
++            {
++                FIXME( "Structure %#x in front of the view format list, keeping the mutable format.\n", next->sType );
++                return;
++            }
++        }
++
++        count = 0;
++        for (next = info->pNext; next->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO; next = next->pNext)
++        {
++            memcpy( &copies[count], next, fs_hack_chain_struct_size( next->sType ) );
++            prev->pNext = &copies[count].header;
++            prev = &copies[count++].header;
++        }
++        prev->pNext = (VkBaseOutStructure *)next->pNext;
++    }
++
++    TRACE( "Leaving out the application's mutable format.\n" );
++    info->flags &= ~VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
++}
++
+ static BOOL surface_get_fshack_dpi( struct surface *surface )
+ {
+     UINT dpi = NtUserGetDpiForWindow( surface->hwnd ), raw = NtUserGetWinMonitorDpi( surface->hwnd, MDT_RAW_DPI );
+@@ -5368,6 +5438,7 @@
+     struct vulkan_physical_device *physical_device = device->physical_device;
+     struct vulkan_instance *instance = physical_device->instance;
+     VkSwapchainCreateInfoKHR create_info_host = *create_info;
++    union fs_hack_chain_copy chain_copies[8];
+     VkSurfaceCapabilitiesKHR capabilities;
+     VkSwapchainKHR host_swapchain;
+     uint32_t format_count = 0;
+@@ -5448,6 +5519,8 @@
+         if (create_info->imageFormat != VK_FORMAT_B8G8R8A8_UNORM && create_info->imageFormat != VK_FORMAT_B8G8R8A8_SRGB)
+             FIXME( "swapchain image format is not BGRA8 UNORM/SRGB. Things may go badly. %d\n",
+                    create_info_host.imageFormat );
++
++        fs_hack_remove_mutable_format( &create_info_host, chain_copies, ARRAY_SIZE(chain_copies) );
+     }
+ 
+     native_hdr = prefer_native_hdr_colorspace( physical_device, surface, create_info_host.imageFormat,
