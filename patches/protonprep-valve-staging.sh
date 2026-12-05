@@ -1023,6 +1023,10 @@ apply_all_in_dir() {
     echo "WINE: -WINEWAYLAND- tell an older fullscreen configure by a sync, not by time (#1063: a window that KWin keeps fullscreen by a window rule drew in a corner)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-tell-a-fullscreen-configure-from-before-leaving-by-a-sync.patch"
 
+    # after every patch above that changes the client surface stacking
+    echo "WINE: -WINEWAYLAND- stack the client surfaces of a toplevel's windows in the Win32 Z order (#1091: Autodesk Fusion's 3D view went black under its UI child's surface)"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-stack-the-client-surfaces-of-a-toplevels-windows-in-the-win32-z-order.patch"
+
     # after winewayland-dont-name-character-keys-in-the-layout-key-names.patch
     echo "WINE: -WINEWAYLAND- name the keys without a character like the Windows US layout (#1076: \"Control_L+KEY\" hotkey labels in Company of Heroes 3)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-name-keys-like-the-windows-us-layout.patch"
