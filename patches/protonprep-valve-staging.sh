@@ -1026,6 +1026,10 @@ apply_all_in_dir() {
     echo "WINE: -WINEWAYLAND- don't recreate a popup the compositor dismissed again at the same place (#1092: Autodesk Fusion's window thread froze recreating a notification popup mutter kept dismissing)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-dont-recreate-a-popup-dismissed-again-at-the-same-place.patch"
 
+    # stands in for upstream Wine 87997d30 ("opengl32: Unset current context on thread detach", Wine 11.12), drop once Valve's tree has it
+    echo "WINE: -OPENGL32- release the current context of an exiting thread (#1093: Autodesk Fusion's 3D views froze after a worker thread exited with the shared context current)"
+    apply_patch "../patches/wine-hotfixes/pending/opengl32-release-the-current-context-of-an-exiting-thread.patch"
+
     # after winewayland-dont-name-character-keys-in-the-layout-key-names.patch
     echo "WINE: -WINEWAYLAND- name the keys without a character like the Windows US layout (#1076: \"Control_L+KEY\" hotkey labels in Company of Heroes 3)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-name-keys-like-the-windows-us-layout.patch"
