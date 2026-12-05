@@ -1023,6 +1023,9 @@ apply_all_in_dir() {
     echo "WINE: -WINEWAYLAND- ask for a minimize once the window thread is done with its calls (#975: Warframe's 2 ms minimize and restore before fullscreen made GNOME take its focus, the game minimized itself)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-ask-for-a-minimize-once-the-window-thread-is-done-with-its-calls.patch"
 
+    echo "WINE: -WINEWAYLAND- don't recreate a popup the compositor dismissed again at the same place (#1092: Autodesk Fusion's window thread froze recreating a notification popup mutter kept dismissing)"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-dont-recreate-a-popup-dismissed-again-at-the-same-place.patch"
+
     # after winewayland-dont-name-character-keys-in-the-layout-key-names.patch
     echo "WINE: -WINEWAYLAND- name the keys without a character like the Windows US layout (#1076: \"Control_L+KEY\" hotkey labels in Company of Heroes 3)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-name-keys-like-the-windows-us-layout.patch"

@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ulrieg <ulriegdt@gmail.com>
+Date: Sat, 5 Dec 2026 12:50:00 +0200
+Subject: [PATCH] winewayland: Don't recreate a popup dismissed again at the
+ same place.
+
+When the compositor dismisses a popup, it is recreated right away, which
+the protocol allows for ungrabbed popups. But if it is dismissed again
+with neither it nor its owner moved, recreating it only gets it
+dismissed again, in a loop that keeps the window thread busy.
+
+Autodesk Fusion shows a 1x1 owned popup ("MessageTray") at the
+bottom-right corner of the monitor it's maximized on. When its main
+window is restored onto the other monitor, the popup no longer touches
+its owner, and mutter dismisses popups that neither overlap nor touch
+their parent. It was recreated and dismissed about
+130 times a second (27,000 times in one log) until the owner moved
+back: Fusion's UI froze and its 3D view stayed black meanwhile.
+
+Recreate a dismissed popup once at the same place, as before. If it is
+dismissed there again within a second, keep it unmapped until it or its
+owner moves, it is hidden, or it stops being a popup. When the owner
+moves, have the popup reconsidered, as the application may not touch it;
+that check is skipped while no popup is held back. The compositor's
+verdict is what's tracked, so no compositor policy is hard-coded.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/winewayland.drv/wayland_surface.c | 27 +++++++++++
+ dlls/winewayland.drv/waylanddrv.h      | 11 +++++
+ dlls/winewayland.drv/window.c          | 64 ++++++++++++++++++++++++++
+ 3 files changed, 102 insertions(+)
+
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index ec188fc..f8dde3f 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -1242,6 +1242,33 @@ static void xdg_popup_handle_done(void *private, struct xdg_popup *xdg_popup)
+     if (!(data = wayland_win_data_get(hwnd))) return;
+     if ((surface = data->wayland_surface) && surface->xdg_popup == xdg_popup)
+     {
++        struct wayland_win_data *owner_data = NULL;
++        DWORD now = NtGetTickCount();
++        RECT owner_rect = {0};
++
++        if (surface->owner_hwnd && (owner_data = wayland_win_data_get_nolock(surface->owner_hwnd)))
++            owner_rect = owner_data->rects.window;
++
++        /* Dismissed again at the same place right after being recreated there:
++         * it would only be dismissed again, in a loop that keeps the window
++         * thread busy. Keep it unmapped until it or its owner moves, or it's
++         * hidden. A dismissal long after the last one is retried as usual. */
++        if (data->popup_dismissed && now - data->popup_dismissed_time < 1000 &&
++            data->popup_dismissed_owner == surface->owner_hwnd &&
++            EqualRect(&data->popup_dismissed_rect, &data->rects.window) &&
++            EqualRect(&data->popup_dismissed_owner_rect, &owner_rect))
++        {
++            if (!data->popup_suppressed)
++                WARN("hwnd=%p dismissed again at %s, not recreating it there\n",
++                     hwnd, wine_dbgstr_rect(&data->rects.window));
++            wayland_win_data_set_popup_suppressed(data, TRUE);
++        }
++        data->popup_dismissed = TRUE;
++        data->popup_dismissed_time = now;
++        data->popup_dismissed_owner = surface->owner_hwnd;
++        data->popup_dismissed_rect = data->rects.window;
++        data->popup_dismissed_owner_rect = owner_rect;
++
+         surface->xdg_popup = NULL;
+         wayland_surface_clear_role(surface);
+     }
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index ab07670..9d72f52 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -663,6 +663,7 @@ void wayland_set_layer_menu_hwnd(HWND hwnd);
+ void wayland_clear_layer_menu_hwnd(HWND hwnd);
+ void wayland_cancel_layer_menu(HWND hwnd);
+ void wayland_cancel_layer_menu_if_needed(HWND hwnd);
++void wayland_win_data_set_popup_suppressed(struct wayland_win_data *data, BOOL suppressed);
+ 
+ static inline BOOL wayland_surface_is_toplevel(struct wayland_surface *surface)
+ {
+@@ -740,6 +741,16 @@ struct wayland_win_data
+     UINT state_update_swp_flags;
+     RECT state_update_rect;
+     HWND state_update_foreground;
++
++    /* Popup dismissed by the compositor at popup_dismissed_rect, with its owner
++     * at popup_dismissed_owner_rect, at popup_dismissed_time. If dismissed again
++     * there soon after being recreated, it's suppressed: not recreated there. */
++    BOOL popup_dismissed;
++    BOOL popup_suppressed;
++    DWORD popup_dismissed_time;
++    HWND popup_dismissed_owner;
++    RECT popup_dismissed_rect;
++    RECT popup_dismissed_owner_rect;
+ };
+ 
+ struct wayland_win_data *wayland_win_data_get_nolock(HWND hwnd);
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index dced06a..7ce5f2e 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -106,6 +106,23 @@ static struct wayland_win_data *wayland_win_data_create(HWND hwnd, const struct
+     return data;
+ }
+ 
++/* number of popups not recreated where they were dismissed, see
++ * xdg_popup_handle_done(); protected by win_data_mutex */
++static unsigned int suppressed_popup_count;
++
++/***********************************************************************
++ *           wayland_win_data_set_popup_suppressed
++ *
++ * Must be called with win_data_mutex held.
++ */
++void wayland_win_data_set_popup_suppressed(struct wayland_win_data *data, BOOL suppressed)
++{
++    if (data->popup_suppressed == !!suppressed) return;
++    data->popup_suppressed = !!suppressed;
++    if (suppressed) suppressed_popup_count++;
++    else suppressed_popup_count--;
++}
++
+ /***********************************************************************
+  *           wayland_win_data_destroy
+  */
+@@ -115,6 +132,8 @@ static void wayland_win_data_destroy(struct wayland_win_data *data)
+ 
+     TRACE("hwnd=%p\n", data->hwnd);
+ 
++    wayland_win_data_set_popup_suppressed(data, FALSE);
++
+     LIST_FOR_EACH_ENTRY_SAFE(client, next, &data->client_surfaces,
+                              struct wayland_client_surface, hwnd_entry)
+     {
+@@ -431,6 +450,34 @@ static BOOL wayland_win_data_create_wayland_surface(struct wayland_win_data *dat
+     else if (!IsRectEmpty(&data->rects.window)) role = WAYLAND_SURFACE_ROLE_TOPLEVEL;
+     else role = WAYLAND_SURFACE_ROLE_NONE;
+ 
++    if (data->popup_dismissed)
++    {
++        struct wayland_win_data *owner_data = NULL;
++        BOOL same_place = FALSE;
++
++        if (role == WAYLAND_SURFACE_ROLE_POPUP &&
++            owner_surface->hwnd == data->popup_dismissed_owner &&
++            (owner_data = wayland_win_data_get_nolock(owner_surface->hwnd)))
++        {
++            same_place = EqualRect(&data->rects.window, &data->popup_dismissed_rect) &&
++                         EqualRect(&owner_data->rects.window, &data->popup_dismissed_owner_rect);
++        }
++
++        /* Moved, its owner moved, hidden or no longer a popup: it may be
++         * placed now, so recreate it as usual. */
++        if (!same_place)
++        {
++            data->popup_dismissed = FALSE;
++            wayland_win_data_set_popup_suppressed(data, FALSE);
++        }
++        else if (data->popup_suppressed)
++        {
++            TRACE("hwnd=%p not recreating popup dismissed at %s\n", data->hwnd,
++                  wine_dbgstr_rect(&data->rects.window));
++            role = WAYLAND_SURFACE_ROLE_NONE;
++        }
++    }
++
+     if (surface && role == WAYLAND_SURFACE_ROLE_LAYER &&
+         (surface->role == WAYLAND_SURFACE_ROLE_NONE ||
+          (surface->role == WAYLAND_SURFACE_ROLE_LAYER && !surface->zwlr_layer_surface_v1)))
+@@ -1014,6 +1061,16 @@ BOOL WAYLAND_WindowPosChanging(HWND hwnd, UINT swp_flags, BOOL shaped, const str
+     return TRUE;
+ }
+ 
++/* A popup suppressed at its place because its owner was elsewhere: have it
++ * reconsidered once its owner moved, as nothing else may update it. */
++static void retry_suppressed_popup(struct wayland_win_data *data, void *context)
++{
++    HWND owner = context;
++
++    if (!data->popup_suppressed || data->popup_dismissed_owner != owner) return;
++    NtUserPostMessage(data->hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0);
++}
++
+ /***********************************************************************
+  *           WAYLAND_WindowPosChanged
+  */
+@@ -1100,6 +1157,13 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+         toplevel_surface = NULL;
+     }
+ 
++    if (suppressed_popup_count && !EqualRect(&data->rects.window, &new_rects->window))
++    {
++        struct wayland_win_data *popup_data;
++
++        RB_FOR_EACH_ENTRY(popup_data, &win_data_rb, struct wayland_win_data, entry)
++            retry_suppressed_popup(popup_data, hwnd);
++    }
+     data->rects = *new_rects;
+     data->is_fullscreen = fullscreen;
+     data->managed = managed;
+-- 
+2.43.0
+
