@@ -24,31 +24,45 @@ The kernel sends SI_KERNEL for an int3 in both cases, and its own codes
 for single-step, hardware breakpoint and icebp traps. Go by that, and by
 the instruction before the instruction pointer, before the trap number.
 
+The trap number is still used when it is 3, and the instruction is only
+looked at when it is not. That read goes through
+virtual_uninterrupted_read_memory(): another thread may have made the page
+inaccessible since the int3 ran (World of Warcraft's protected code does
+that), and reading it directly faulted inside the SIGTRAP handler and killed
+the process.
+
 Diagnosed by ladderschool:
 https://github.com/ValveSoftware/Proton/issues/10244#issuecomment-7231198599
 GE issue: https://github.com/GloriousEggroll/proton-ge-custom/issues/1052
+Regression: https://github.com/GloriousEggroll/proton-ge-custom/issues/1087
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
 --- a/dlls/ntdll/unix/signal_i386.c
 +++ b/dlls/ntdll/unix/signal_i386.c
-@@ -2076,6 +2076,25 @@
+@@ -2076,6 +2076,31 @@
  }
  
  
 +/* Check whether a SIGTRAP was sent for an int3 instruction. The kernel sends those with
 + * SI_KERNEL, single-step and hardware breakpoint traps have their own codes. The trap number
-+ * in the signal context cannot tell: in a process that maps a file with uprobes, like the
-+ * host libc under an eBPF monitor, the kernel first takes every int3 for a possible uprobe
-+ * and then sends the SIGTRAP without setting the trap number, which is left at that of
-+ * the thread's previous trap. */
++ * in the signal context is normally 3 for them, but not always: in a process that maps a file
++ * with uprobes, like the host libc under an eBPF monitor, the kernel first takes every int3 for
++ * a possible uprobe and then sends the SIGTRAP without setting the trap number, which is left
++ * at that of the thread's previous trap. Only then look at the instruction, and read it under
++ * the virtual lock: another thread may have made the page inaccessible since the int3 ran. */
 +static BOOL is_int3_trap( const siginfo_t *siginfo, ucontext_t *ucontext )
 +{
 +#ifdef SI_KERNEL
 +    const BYTE *ip = (const BYTE *)EIP_sig(ucontext);
++    BYTE instr[2];
 +
 +    if (siginfo->si_code != SI_KERNEL) return FALSE;
-+    return ip[-1] == 0xcc || (ip[-1] == 0x03 && ip[-2] == 0xcd);
++    if (TRAP_sig(ucontext) == TRAP_x86_BPTFLT) return TRUE;
++    if (virtual_uninterrupted_read_memory( ip - 1, &instr[1], 1 ) != 1) return FALSE;
++    if (instr[1] == 0xcc) return TRUE;
++    return instr[1] == 0x03 && virtual_uninterrupted_read_memory( ip - 2, &instr[0], 1 ) == 1 &&
++           instr[0] == 0xcd;
 +#else
 +    return FALSE;
 +#endif
@@ -58,7 +72,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  /**********************************************************************
   *		trap_handler
   *
-@@ -2090,7 +2109,7 @@
+@@ -2090,7 +2115,7 @@
  
      if (handle_syscall_trap( ucontext, siginfo )) return;
  
@@ -69,23 +83,29 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
          rec.ExceptionCode = EXCEPTION_SINGLE_STEP;
 --- a/dlls/ntdll/unix/signal_x86_64.c
 +++ b/dlls/ntdll/unix/signal_x86_64.c
-@@ -2658,6 +2658,25 @@
+@@ -2658,6 +2658,31 @@
  }
  
  
 +/* Check whether a SIGTRAP was sent for an int3 instruction. The kernel sends those with
 + * SI_KERNEL, single-step and hardware breakpoint traps have their own codes. The trap number
-+ * in the signal context cannot tell: in a process that maps a file with uprobes, like the
-+ * host libc under an eBPF monitor, the kernel first takes every int3 for a possible uprobe
-+ * and then sends the SIGTRAP without setting the trap number, which is left at that of
-+ * the thread's previous trap. */
++ * in the signal context is normally 3 for them, but not always: in a process that maps a file
++ * with uprobes, like the host libc under an eBPF monitor, the kernel first takes every int3 for
++ * a possible uprobe and then sends the SIGTRAP without setting the trap number, which is left
++ * at that of the thread's previous trap. Only then look at the instruction, and read it under
++ * the virtual lock: another thread may have made the page inaccessible since the int3 ran. */
 +static BOOL is_int3_trap( const siginfo_t *siginfo, ucontext_t *ucontext )
 +{
 +#ifdef SI_KERNEL
 +    const BYTE *ip = (const BYTE *)RIP_sig(ucontext);
++    BYTE instr[2];
 +
 +    if (siginfo->si_code != SI_KERNEL) return FALSE;
-+    return ip[-1] == 0xcc || (ip[-1] == 0x03 && ip[-2] == 0xcd);
++    if (TRAP_sig(ucontext) == TRAP_x86_BPTFLT) return TRUE;
++    if (virtual_uninterrupted_read_memory( ip - 1, &instr[1], 1 ) != 1) return FALSE;
++    if (instr[1] == 0xcc) return TRUE;
++    return instr[1] == 0x03 && virtual_uninterrupted_read_memory( ip - 2, &instr[0], 1 ) == 1 &&
++           instr[0] == 0xcd;
 +#else
 +    return FALSE;
 +#endif
@@ -95,7 +115,7 @@ Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
  /**********************************************************************
   *		trap_handler
   *
-@@ -2674,7 +2693,7 @@
+@@ -2674,7 +2699,7 @@
      rec.ExceptionAddress = (void *)RIP_sig(ucontext);
      save_context( &context, ucontext );
  
