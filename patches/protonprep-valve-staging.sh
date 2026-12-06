@@ -1028,6 +1028,8 @@ apply_all_in_dir() {
 
     echo "WINE: -WINEWAYLAND- attach an owned window without WS_POPUP to its owner instead of making it a popup (#1098: Vermintide 2's launcher Play button stayed above other windows on KWin)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-attach-an-owned-window-without-ws-popup-to-its-owner.patch"
+    echo "WINE: -WINEWAYLAND- keep a window attached to its owner above the owner's surface (#1098: Vermintide 2's launcher Play button was hidden behind the launcher)"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-keep-a-window-attached-to-its-owner-above-the-owners-surface.patch"
 
     # stands in for upstream Wine 87997d30 ("opengl32: Unset current context on thread detach", Wine 11.12), drop once Valve's tree has it
     echo "WINE: -OPENGL32- release the current context of an exiting thread (#1093: Autodesk Fusion's 3D views froze after a worker thread exited with the shared context current)"
