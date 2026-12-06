@@ -1,34 +1,153 @@
 From: Alexandre Derumier <aderumier@gmail.com>
 Subject: [PATCH] mfreadwrite: Allow seeking during the sync read-ahead.
 
-In synchronous mode the source reader prefetches the next sample after
-each ReadSample() (source_reader_prefetch_stream_sample()), which bumps
-stream->requests. SetCurrentPosition() treats any pending request as an
-application read in flight and returns MF_E_INVALIDREQUEST, so a seek
-right after a synchronous read always fails. Windows only refuses the
-seek for pending requests in asynchronous mode.
+In synchronous mode the source reader keeps requests outstanding after a
+ReadSample(): the read-ahead of source_reader_prefetch_stream_sample()
+for Windows Media streams, or what is left of an ANY_STREAM read.
+SetCurrentPosition() treats any pending request as an application read
+in flight and returns MF_E_INVALIDREQUEST, so a seek right after a
+synchronous read fails. Windows only refuses the seek for pending
+requests in asynchronous mode.
 
-Only check pending requests when an async callback is set. The flush
-that follows already clears the read-ahead requests.
+Only check pending requests when an async callback is set. The samples
+for the requests made before the seek can still be delivered after it,
+ahead of the stream's MEStreamSeeked/MEStreamStarted; they come from the
+old position and were returned as the first samples after the seek (an
+extra sample, then shifted timestamps). Mark the streams when the seek is
+issued and drop their samples until MEStreamSeeked/MEStreamStarted.
 
 Night Trap 25th Anniversary (Unity 5.6) reads its embedded mp4 videos
 synchronously and seeks to the start before playing: every
 SetCurrentPosition failed with 0xc00d36b2 and the game crashed when the
 first video started.
+
+Sync IMFSourceReader on a WMV (where the read-ahead is active), 300
+rounds of a few reads + seek to 0: with the check removed only, the
+first sample after the seek was wrong in about half the rounds (old
+frames, or a sample at 0 and shifted timestamps); 0 with this and the
+winedmo seek fix (0149).
 ---
 --- a/dlls/mfreadwrite/reader.c
 +++ b/dlls/mfreadwrite/reader.c
-@@ -3353,8 +3353,11 @@
+@@ -72,6 +72,7 @@
+     STREAM_FLAG_PRESENTED = 0x4,        /* Set if stream was selected last time Start() was called. */
+     STREAM_FLAG_STOPPED = 0x8,          /* Received MEStreamStopped */
+     STREAM_FLAG_EOS_REPORTED = 0x10,    /* Per-stream EOS already surfaced in ANY_STREAM mode. */
++    STREAM_FLAG_SEEK_PENDING = 0x20,    /* Seek requested, drop samples until MEStreamSeeked/MEStreamStarted. */
+ };
+ 
+ enum transform_entry_state
+@@ -236,6 +237,7 @@
+ static HRESULT source_reader_end_stream(struct source_reader *reader, struct media_stream *stream);
+ static HRESULT source_reader_flush_transform_samples(struct source_reader *reader, struct media_stream *stream,
+         struct transform_entry *entry);
++static void source_reader_set_seek_pending(struct source_reader *reader, BOOL pending);
+ 
+ static ULONG source_reader_addref(struct source_reader *reader)
+ {
+@@ -1558,6 +1560,14 @@
+     {
+         if (id == reader->streams[i].id)
+         {
++            /* Samples for requests made before a seek can still be delivered after it, ahead of
++             * the stream's MEStreamSeeked/MEStreamStarted event; they belong to the old position. */
++            if (reader->streams[i].flags & STREAM_FLAG_SEEK_PENDING)
++            {
++                TRACE("Dropping pre-seek sample for stream %u.\n", i);
++                break;
++            }
++
+             /* FIXME: propagate processing errors? */
+             reader->streams[i].flags &= ~STREAM_FLAG_SAMPLE_REQUESTED;
+             hr = source_reader_process_sample(reader, &reader->streams[i], sample);
+@@ -1613,7 +1623,8 @@
+                     break;
+                 case MEStreamSeeked:
+                     stream->state = STREAM_STATE_READY;
+-                    stream->flags &= ~(STREAM_FLAG_SAMPLE_REQUESTED | STREAM_FLAG_EOS_REPORTED | STREAM_FLAG_STOPPED);
++                    stream->flags &= ~(STREAM_FLAG_SAMPLE_REQUESTED | STREAM_FLAG_EOS_REPORTED | STREAM_FLAG_STOPPED
++                            | STREAM_FLAG_SEEK_PENDING);
+                     source_reader_reset_stream_timing(stream);
+ 
+                     if ((ptr = list_head(&stream->transforms)))
+@@ -1627,7 +1638,8 @@
+                     break;
+                 case MEStreamStarted:
+                     stream->state = STREAM_STATE_READY;
+-                    stream->flags &= ~(STREAM_FLAG_SAMPLE_REQUESTED | STREAM_FLAG_EOS_REPORTED | STREAM_FLAG_STOPPED);
++                    stream->flags &= ~(STREAM_FLAG_SAMPLE_REQUESTED | STREAM_FLAG_EOS_REPORTED | STREAM_FLAG_STOPPED
++                            | STREAM_FLAG_SEEK_PENDING);
+                     source_reader_reset_stream_timing(stream);
+                     source_reader_reset_drained_transforms(reader, stream);
+ 
+@@ -2506,6 +2518,7 @@
+             {
+                 reader->completed_seek_serial = reader->seek_serial;
+                 reader->flags &= ~SOURCE_READER_SEEKING;
++                source_reader_set_seek_pending(reader, FALSE);
+             }
+             LeaveCriticalSection(&reader->cs);
+ 
+@@ -3299,6 +3312,19 @@
+     return hr;
+ }
+ 
++static void source_reader_set_seek_pending(struct source_reader *reader, BOOL pending)
++{
++    unsigned int i;
++
++    for (i = 0; i < reader->stream_count; ++i)
++    {
++        if (pending && reader->streams[i].stream)
++            reader->streams[i].flags |= STREAM_FLAG_SEEK_PENDING;
++        else
++            reader->streams[i].flags &= ~STREAM_FLAG_SEEK_PENDING;
++    }
++}
++
+ static HRESULT WINAPI src_reader_SetCurrentPosition(IMFSourceReaderEx *iface, REFGUID format, REFPROPVARIANT position)
+ {
+     struct source_reader *reader = impl_from_IMFSourceReaderEx(iface);
+@@ -3317,8 +3343,13 @@
  
      EnterCriticalSection(&reader->cs);
  
 -    /* Check if we got pending requests. */
 -    for (i = 0; i < reader->stream_count; ++i)
 +    /* Pending ReadSample() requests only block seeking in asynchronous mode.
-+     * In synchronous mode the only outstanding requests are the reader's own
-+     * read-ahead (source_reader_prefetch_stream_sample()), which the flush
-+     * below cancels; refusing the seek there broke Unity (Night Trap 25th). */
++     * In synchronous mode the outstanding requests are the reader's own (the
++     * read-ahead of source_reader_prefetch_stream_sample(), or what is left of
++     * an ANY_STREAM read); the flush below resets them and their samples are
++     * dropped until the stream is seeked. Refusing the seek broke Unity
++     * (Night Trap 25th). */
 +    for (i = 0; reader->async_callback && i < reader->stream_count; ++i)
      {
          if (reader->streams[i].requests)
          {
+@@ -3344,9 +3375,13 @@
+                 PropVariantCopy(&command->u.seek.position, position);
+ 
+                 reader->flags |= SOURCE_READER_ASYNC_SEEK_QUEUED;
++                source_reader_set_seek_pending(reader, TRUE);
+                 hr = MFPutWorkItem(reader->queue, &reader->async_commands_callback, &command->IUnknown_iface);
+                 if (FAILED(hr))
++                {
+                     reader->flags &= ~SOURCE_READER_ASYNC_SEEK_QUEUED;
++                    source_reader_set_seek_pending(reader, FALSE);
++                }
+                 IUnknown_Release(&command->IUnknown_iface);
+             }
+         }
+@@ -3354,10 +3389,12 @@
+         {
+             ++reader->seek_serial;
+             reader->flags |= SOURCE_READER_SEEKING;
++            source_reader_set_seek_pending(reader, TRUE);
+             if (FAILED(hr = IMFMediaSource_Start(reader->source, reader->descriptor, format, position)))
+             {
+                 reader->completed_seek_serial = reader->seek_serial;
+                 reader->flags &= ~SOURCE_READER_SEEKING;
++                source_reader_set_seek_pending(reader, FALSE);
+             }
+         }
+     }
