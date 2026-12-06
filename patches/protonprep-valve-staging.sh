@@ -1019,6 +1019,9 @@ apply_all_in_dir() {
     echo "WINE: -WINEWAYLAND- stack the client surfaces of a toplevel's windows in the Win32 Z order (#1091: Autodesk Fusion's 3D view went black under its UI child's surface)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-stack-the-client-surfaces-of-a-toplevels-windows-in-the-win32-z-order.patch"
 
+    echo "WINE: -SERVER- collect punch-through holes under WS_EX_TRANSPARENT windows (an embedded browser in another process got no hole and the toplevel painted over it)"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-punch-through-holes-under-transparent-windows.patch"
+
     # after the patch above, which it changes
     echo "WINE: -WINEWAYLAND- ask for a minimize once the window thread is done with its calls (#975: Warframe's 2 ms minimize and restore before fullscreen made GNOME take its focus, the game minimized itself)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-ask-for-a-minimize-once-the-window-thread-is-done-with-its-calls.patch"
