@@ -35,38 +35,31 @@ Important behavior covered by this change:
 - Warhammer 40,000: Dakka Squadron keeps its Vorbis/AAC media-source path working through general media type handling instead of a SteamGameId fake-AAC branch.
 
 The media-source side adds the event/state information needed by the reader to distinguish pending async starts, stream end, presentation end, and source replacement.
----
- dlls/mfreadwrite/reader.c    | 1306 ++++++++++++++++++++++++++++++++++++------
- dlls/mfsrcsnk/media_source.c |  325 ++++++++---
- include/mediaobj.idl         |   16 +-
- include/nserror.h            |    8 +
- include/wine/mfinternal.idl  |   13 +
- 5 files changed, 1429 insertions(+), 239 deletions(-)
 
+GE: Proton's wine now carries an upstream transform-drain rework
+(e505183c529..69d8632ae7d): each transform tracks a READY/DRAINING/DRAINED
+state, a transform gets MFT_MESSAGE_COMMAND_DRAIN once the one before it
+is drained, and samples left in the transforms at EOS are drained one at
+a time from ReadSample. This patch keeps that code, adapted to the
+changes here (MF_E_END_OF_STREAM from a draining transform also ends its
+drain, the EOS handler also clears STREAM_FLAG_EOS_REPORTED).
+---
 diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
-index 6107757..04cee40 100644
+index 6107757..357a692 100644
 --- a/dlls/mfreadwrite/reader.c
 +++ b/dlls/mfreadwrite/reader.c
-@@ -71,13 +71,7 @@ enum media_stream_flags
+@@ -71,6 +71,7 @@ enum media_stream_flags
      STREAM_FLAG_SELECTED = 0x2,         /* Mirrors descriptor, used to simplify tests when starting the source. */
      STREAM_FLAG_PRESENTED = 0x4,        /* Set if stream was selected last time Start() was called. */
      STREAM_FLAG_STOPPED = 0x8,          /* Received MEStreamStopped */
--};
--
--enum transform_entry_state
--{
--    MFT_STATE_READY = 0,
--    MFT_STATE_DRAINING,
--    MFT_STATE_DRAINED,
 +    STREAM_FLAG_EOS_REPORTED = 0x10,    /* Per-stream EOS already surfaced in ANY_STREAM mode. */
  };
  
- struct transform_entry
-@@ -89,7 +83,14 @@ struct transform_entry
-     GUID category;
+ enum transform_entry_state
+@@ -90,6 +91,14 @@ struct transform_entry
      BOOL hidden;
      BOOL attributes_initialized;
--    enum transform_entry_state state;
+     enum transform_entry_state state;
 +    IMFVideoSampleAllocator *allocator;
 +    IMFMediaType *allocator_type;
 +};
@@ -78,7 +71,7 @@ index 6107757..04cee40 100644
  };
  
  struct media_stream
-@@ -105,6 +106,14 @@ struct media_stream
+@@ -105,6 +114,14 @@ struct media_stream
      unsigned int requests;
      unsigned int responses;
      LONGLONG last_sample_ts;
@@ -93,7 +86,7 @@ index 6107757..04cee40 100644
      struct source_reader *reader;
  };
  
-@@ -155,6 +164,8 @@ enum source_reader_flags
+@@ -155,6 +172,8 @@ enum source_reader_flags
      SOURCE_READER_SHUTDOWN_ON_RELEASE = 0x4,
      SOURCE_READER_D3D9_DEVICE_MANAGER = 0x8,
      SOURCE_READER_DXGI_DEVICE_MANAGER = 0x10,
@@ -102,7 +95,7 @@ index 6107757..04cee40 100644
      SOURCE_READER_HAS_DEVICE_MANAGER = SOURCE_READER_D3D9_DEVICE_MANAGER | SOURCE_READER_DXGI_DEVICE_MANAGER,
  };
  
-@@ -175,6 +186,9 @@ struct source_reader
+@@ -175,6 +194,9 @@ struct source_reader
      unsigned int first_video_stream_index;
      DWORD stream_count;
      unsigned int flags;
@@ -112,7 +105,7 @@ index 6107757..04cee40 100644
      DWORD queue;
      enum media_source_state source_state;
      struct media_stream *streams;
-@@ -185,6 +199,7 @@ struct source_reader
+@@ -185,6 +207,7 @@ struct source_reader
      CONDITION_VARIABLE stop_event;
  
      BOOL flag_eos_for_all_streams;
@@ -120,7 +113,7 @@ index 6107757..04cee40 100644
      DWORD next_stream_eos_index;
  };
  
-@@ -214,6 +229,11 @@ static struct source_reader_async_command *impl_from_async_command_IUnknown(IUnk
+@@ -214,6 +237,11 @@ static struct source_reader_async_command *impl_from_async_command_IUnknown(IUnk
  }
  
  static void source_reader_release_responses(struct source_reader *reader, struct media_stream *stream);
@@ -132,7 +125,7 @@ index 6107757..04cee40 100644
  
  static ULONG source_reader_addref(struct source_reader *reader)
  {
-@@ -222,14 +242,32 @@ static ULONG source_reader_addref(struct source_reader *reader)
+@@ -222,14 +250,32 @@ static ULONG source_reader_addref(struct source_reader *reader)
  
  static void transform_entry_destroy(struct transform_entry *entry)
  {
@@ -165,7 +158,7 @@ index 6107757..04cee40 100644
      LIST_FOR_EACH_ENTRY_SAFE(entry, next, &stream->transforms, struct transform_entry, entry)
      {
          list_remove(&entry->entry);
-@@ -259,6 +297,8 @@ static ULONG source_reader_release(struct source_reader *reader)
+@@ -259,6 +305,8 @@ static ULONG source_reader_release(struct source_reader *reader)
              IMFPresentationDescriptor_Release(reader->descriptor);
          if (reader->attributes)
              IMFAttributes_Release(reader->attributes);
@@ -174,7 +167,7 @@ index 6107757..04cee40 100644
          IMFMediaSource_Release(reader->source);
  
          for (i = 0; i < reader->stream_count; ++i)
-@@ -412,17 +452,36 @@ static HRESULT WINAPI source_reader_callback_GetParameters(IMFAsyncCallback *ifa
+@@ -412,17 +460,36 @@ static HRESULT WINAPI source_reader_callback_GetParameters(IMFAsyncCallback *ifa
      return E_NOTIMPL;
  }
  
@@ -214,7 +207,7 @@ index 6107757..04cee40 100644
          if (SUCCEEDED(source_reader_create_async_op(SOURCE_READER_ASYNC_SAMPLE_READY, &command)))
          {
              command->u.sample.stream_index = stream->index;
-@@ -430,11 +489,68 @@ static void source_reader_response_ready(struct source_reader *reader, struct st
+@@ -430,11 +497,68 @@ static void source_reader_response_ready(struct source_reader *reader, struct st
                  WARN("Failed to submit async result, hr %#lx.\n", hr);
              IUnknown_Release(&command->IUnknown_iface);
          }
@@ -267,11 +260,11 @@ index 6107757..04cee40 100644
 +static void source_reader_retain_delivered_sample(struct media_stream *stream, IMFSample *sample)
 +{
 +    struct retained_audio_sample *retained_sample;
-+
-+    if (!sample || !source_reader_stream_is_audio(stream))
-+        return;
  
 -    stream->requests--;
++    if (!sample || !source_reader_stream_is_audio(stream))
++        return;
++
 +    if (!(retained_sample = calloc(1, sizeof(*retained_sample))))
 +    {
 +        WARN("Failed to retain delivered audio sample.\n");
@@ -284,7 +277,7 @@ index 6107757..04cee40 100644
  }
  
  static HRESULT source_reader_queue_response(struct source_reader *reader, struct media_stream *stream, HRESULT status,
-@@ -448,6 +564,8 @@ static HRESULT source_reader_queue_response(struct source_reader *reader, struct
+@@ -448,6 +572,8 @@ static HRESULT source_reader_queue_response(struct source_reader *reader, struct
      response->status = status;
      response->stream_index = stream->index;
      response->stream_flags = stream_flags;
@@ -293,7 +286,7 @@ index 6107757..04cee40 100644
      response->timestamp = timestamp;
      response->sample = sample;
      if (response->sample)
-@@ -458,7 +576,15 @@ static HRESULT source_reader_queue_response(struct source_reader *reader, struct
+@@ -458,7 +584,15 @@ static HRESULT source_reader_queue_response(struct source_reader *reader, struct
  
      source_reader_response_ready(reader, response);
  
@@ -310,7 +303,7 @@ index 6107757..04cee40 100644
  
      return S_OK;
  }
-@@ -466,14 +592,88 @@ static HRESULT source_reader_queue_response(struct source_reader *reader, struct
+@@ -466,14 +600,88 @@ static HRESULT source_reader_queue_response(struct source_reader *reader, struct
  static HRESULT source_reader_queue_sample(struct source_reader *reader, struct media_stream *stream,
          UINT flags, IMFSample *sample)
  {
@@ -399,7 +392,7 @@ index 6107757..04cee40 100644
  static HRESULT source_reader_request_sample(struct source_reader *reader, struct media_stream *stream)
  {
      HRESULT hr = S_OK;
-@@ -481,7 +681,18 @@ static HRESULT source_reader_request_sample(struct source_reader *reader, struct
+@@ -481,7 +689,18 @@ static HRESULT source_reader_request_sample(struct source_reader *reader, struct
      if (stream->stream && !(stream->flags & STREAM_FLAG_SAMPLE_REQUESTED))
      {
          if (FAILED(hr = IMFMediaStream_RequestSample(stream->stream, NULL)))
@@ -419,7 +412,7 @@ index 6107757..04cee40 100644
          else
          {
              stream->flags |= STREAM_FLAG_SAMPLE_REQUESTED;
-@@ -519,9 +730,30 @@ static HRESULT source_reader_new_stream_handler(struct source_reader *reader, IM
+@@ -519,9 +738,30 @@ static HRESULT source_reader_new_stream_handler(struct source_reader *reader, IM
      {
          if (id == reader->streams[i].id)
          {
@@ -451,7 +444,7 @@ index 6107757..04cee40 100644
                  IMFMediaStream_AddRef(reader->streams[i].stream);
                  if (FAILED(hr = IMFMediaStream_BeginGetEvent(stream, &reader->stream_events_callback,
                          (IUnknown *)stream)))
-@@ -529,9 +761,12 @@ static HRESULT source_reader_new_stream_handler(struct source_reader *reader, IM
+@@ -529,9 +769,12 @@ static HRESULT source_reader_new_stream_handler(struct source_reader *reader, IM
                      WARN("Failed to subscribe to stream events, hr %#lx.\n", hr);
                  }
  
@@ -465,7 +458,7 @@ index 6107757..04cee40 100644
              }
              break;
          }
-@@ -542,6 +777,8 @@ static HRESULT source_reader_new_stream_handler(struct source_reader *reader, IM
+@@ -542,6 +785,8 @@ static HRESULT source_reader_new_stream_handler(struct source_reader *reader, IM
  
      LeaveCriticalSection(&reader->cs);
  
@@ -474,7 +467,7 @@ index 6107757..04cee40 100644
      IMFMediaStream_Release(stream);
  
      return hr;
-@@ -556,12 +793,15 @@ static HRESULT source_reader_source_state_handler(struct source_reader *reader,
+@@ -556,12 +801,15 @@ static HRESULT source_reader_source_state_handler(struct source_reader *reader,
          case MESourceStarted:
              reader->source_state = SOURCE_STATE_STARTED;
              reader->flags &= ~SOURCE_READER_SEEKING;
@@ -490,7 +483,7 @@ index 6107757..04cee40 100644
              reader->flags &= ~SOURCE_READER_SEEKING;
              break;
          default:
-@@ -571,12 +811,27 @@ static HRESULT source_reader_source_state_handler(struct source_reader *reader,
+@@ -571,12 +819,27 @@ static HRESULT source_reader_source_state_handler(struct source_reader *reader,
      LeaveCriticalSection(&reader->cs);
  
      WakeAllConditionVariable(&reader->state_event);
@@ -518,7 +511,7 @@ index 6107757..04cee40 100644
  static HRESULT WINAPI source_reader_source_events_callback_Invoke(IMFAsyncCallback *iface, IMFAsyncResult *result)
  {
      struct source_reader *reader = impl_from_source_callback_IMFAsyncCallback(iface);
-@@ -607,6 +862,9 @@ static HRESULT WINAPI source_reader_source_events_callback_Invoke(IMFAsyncCallba
+@@ -607,6 +870,9 @@ static HRESULT WINAPI source_reader_source_events_callback_Invoke(IMFAsyncCallba
          case MESourceSeeked:
              hr = source_reader_source_state_handler(reader, event_type);
              break;
@@ -528,7 +521,7 @@ index 6107757..04cee40 100644
          case MEBufferingStarted:
          case MEBufferingStopped:
          case MEConnectStart:
-@@ -639,7 +897,7 @@ static const IMFAsyncCallbackVtbl source_events_callback_vtbl =
+@@ -639,7 +905,7 @@ static const IMFAsyncCallbackVtbl source_events_callback_vtbl =
      source_reader_callback_QueryInterface,
      source_reader_source_events_callback_AddRef,
      source_reader_source_events_callback_Release,
@@ -537,7 +530,7 @@ index 6107757..04cee40 100644
      source_reader_source_events_callback_Invoke,
  };
  
-@@ -655,17 +913,98 @@ static ULONG WINAPI source_reader_stream_events_callback_Release(IMFAsyncCallbac
+@@ -655,17 +921,98 @@ static ULONG WINAPI source_reader_stream_events_callback_Release(IMFAsyncCallbac
      return source_reader_release(reader);
  }
  
@@ -639,7 +632,7 @@ index 6107757..04cee40 100644
          IMFMediaType_Release(media_type);
      }
      if (FAILED(hr) && FAILED(hr = MFCreateAlignedMemoryBuffer(info->cbSize, info->cbAlignment, &buffer)))
-@@ -698,6 +1037,8 @@ static void media_type_try_copy_attr(IMFMediaType *dst, IMFMediaType *src, const
+@@ -698,6 +1045,8 @@ static void media_type_try_copy_attr(IMFMediaType *dst, IMFMediaType *src, const
  /* also present in mf/topology_loader.c pipeline */
  static HRESULT update_media_type_from_upstream(IMFMediaType *media_type, IMFMediaType *upstream_type, BOOL advanced)
  {
@@ -648,7 +641,7 @@ index 6107757..04cee40 100644
      HRESULT hr = S_OK;
  
      /* propagate common video attributes */
-@@ -720,21 +1061,84 @@ static HRESULT update_media_type_from_upstream(IMFMediaType *media_type, IMFMedi
+@@ -720,21 +1069,84 @@ static HRESULT update_media_type_from_upstream(IMFMediaType *media_type, IMFMedi
      if (!advanced)
          media_type_try_copy_attr(media_type, upstream_type, &MF_MT_DEFAULT_STRIDE, &hr);
  
@@ -686,8 +679,7 @@ index 6107757..04cee40 100644
  }
  
  static HRESULT source_reader_pull_transform_samples(struct source_reader *reader, struct media_stream *stream,
--        struct transform_entry *entry, BOOL drain);
-+        struct transform_entry *entry);
+         struct transform_entry *entry, BOOL drain);
 +static inline BOOL source_reader_is_nonfatal_transform_status(HRESULT hr)
 +{
 +    return hr == MF_E_TRANSFORM_NEED_MORE_INPUT || hr == MF_E_END_OF_STREAM;
@@ -742,23 +734,16 @@ index 6107757..04cee40 100644
  static HRESULT source_reader_push_transform_samples(struct source_reader *reader, struct media_stream *stream,
          struct transform_entry *entry, IMFSample *sample)
  {
-@@ -742,12 +1146,12 @@ static HRESULT source_reader_push_transform_samples(struct source_reader *reader
- 
+@@ -743,7 +1155,7 @@ static HRESULT source_reader_push_transform_samples(struct source_reader *reader
      do
      {
--        if (FAILED(hr = source_reader_pull_transform_samples(reader, stream, entry, FALSE))
+         if (FAILED(hr = source_reader_pull_transform_samples(reader, stream, entry, FALSE))
 -                && hr != MF_E_TRANSFORM_NEED_MORE_INPUT)
-+        if (FAILED(hr = source_reader_pull_transform_samples(reader, stream, entry))
 +                && !source_reader_is_nonfatal_transform_status(hr))
              return hr;
          if (SUCCEEDED(hr = IMFTransform_ProcessInput(entry->transform, 0, sample, 0)))
          {
--            hr = source_reader_pull_transform_samples(reader, stream, entry, FALSE);
-+            hr = source_reader_pull_transform_samples(reader, stream, entry);
-             return hr == MF_E_TRANSFORM_NEED_MORE_INPUT ? S_OK : hr;
-         }
-     }
-@@ -784,11 +1188,28 @@ static HRESULT set_matching_transform_output_type(IMFTransform *transform, IMFMe
+@@ -784,11 +1196,28 @@ static HRESULT set_matching_transform_output_type(IMFTransform *transform, IMFMe
  /* update the transform output type while keeping subtype which matches the old output type */
  static HRESULT transform_entry_update_output_type(struct transform_entry *entry, IMFMediaType *old_output_type)
  {
@@ -771,7 +756,7 @@ index 6107757..04cee40 100644
 +    if (FAILED(hr = set_matching_transform_output_type(entry->transform, old_output_type)))
 +        return hr;
 +    transform_entry_release_allocator(entry);
- 
++
 +    /* Only signal a format change to the consumer if the output format data actually
 +     * differs from what it was before. This avoids spurious CURRENTMEDIATYPECHANGED
 +     * notifications when the decoder normalizes its output (e.g. mono→stereo, upsample)
@@ -783,13 +768,13 @@ index 6107757..04cee40 100644
 +        if (FAILED(get_hr) || FAILED(eq_hr) || !(flags & MF_MEDIATYPE_EQUAL_FORMAT_DATA))
 +            entry->pending_flags |= MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED;
 +    }
-+
+ 
 +    if (new_output_type)
 +        IMFMediaType_Release(new_output_type);
      return hr;
  }
  
-@@ -802,6 +1223,7 @@ static HRESULT transform_entry_update_input_type(struct transform_entry *entry,
+@@ -802,6 +1231,7 @@ static HRESULT transform_entry_update_input_type(struct transform_entry *entry,
          return hr;
      if (FAILED(hr = IMFTransform_SetInputType(entry->transform, 0, input_type, 0)))
          return hr;
@@ -797,7 +782,7 @@ index 6107757..04cee40 100644
  
      /* check if transform output type is still valid or if we need to update it as well */
      if (FAILED(hr = IMFTransform_GetOutputCurrentType(entry->transform, 0, &new_output_type)))
-@@ -833,9 +1255,11 @@ static void transform_entry_initialize_attributes(struct source_reader *reader,
+@@ -833,9 +1263,11 @@ static void transform_entry_initialize_attributes(struct source_reader *reader,
              IMFAttributes_SetUINT32(attributes, &MF_SA_D3D11_SHARED, shared);
          if (SUCCEEDED(IMFAttributes_GetUINT32(reader->attributes, &MF_SA_D3D11_SHARED_WITHOUT_MUTEX, &shared_without_mutex)))
              IMFAttributes_SetUINT32(attributes, &MF_SA_D3D11_SHARED_WITHOUT_MUTEX, shared_without_mutex);
@@ -811,26 +796,7 @@ index 6107757..04cee40 100644
              IMFAttributes_SetUINT32(attributes, &MF_SA_D3D11_BINDFLAGS, 1024);
  
          IMFAttributes_Release(attributes);
-@@ -843,17 +1267,14 @@ static void transform_entry_initialize_attributes(struct source_reader *reader,
- }
- 
- static HRESULT source_reader_pull_transform_samples(struct source_reader *reader, struct media_stream *stream,
--        struct transform_entry *entry, BOOL drain)
-+        struct transform_entry *entry)
- {
--    enum transform_entry_state upstream_state = drain ? MFT_STATE_DRAINED : MFT_STATE_READY;
-     MFT_OUTPUT_STREAM_INFO stream_info = {0};
-     struct transform_entry *next = NULL;
-     struct list *ptr;
-     DWORD status;
-     HRESULT hr;
- 
--    if ((ptr = list_prev(&stream->transforms, &entry->entry)))
--        upstream_state = LIST_ENTRY(ptr, struct transform_entry, entry)->state;
-     if ((ptr = list_next(&stream->transforms, &entry->entry)))
-         next = LIST_ENTRY(ptr, struct transform_entry, entry);
- 
-@@ -873,16 +1294,9 @@ static HRESULT source_reader_pull_transform_samples(struct source_reader *reader
+@@ -873,7 +1305,7 @@ static HRESULT source_reader_pull_transform_samples(struct source_reader *reader
          IMFMediaType *media_type;
  
          if (!(stream_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))
@@ -838,28 +804,17 @@ index 6107757..04cee40 100644
 +                && FAILED(hr = source_reader_allocate_stream_sample(reader, entry, &stream_info, &out_buffer.pSample)))
              break;
  
--        if (upstream_state == MFT_STATE_DRAINED && entry->state == MFT_STATE_READY)
--        {
--            if (FAILED(hr = IMFTransform_ProcessMessage(entry->transform, MFT_MESSAGE_COMMAND_DRAIN, 0)))
--                WARN("Failed to drain transform %p, hr %#lx\n", entry->transform, hr);
--            entry->state = MFT_STATE_DRAINING;
--        }
--
-         if (SUCCEEDED(hr = IMFTransform_ProcessOutput(entry->transform, 0, 1, &out_buffer, &status)))
-         {
-             /* propagate upstream type to the transform input type */
-@@ -905,10 +1319,6 @@ static HRESULT source_reader_pull_transform_samples(struct source_reader *reader
+         if (upstream_state == MFT_STATE_DRAINED && entry->state == MFT_STATE_READY)
+@@ -905,7 +1337,7 @@ static HRESULT source_reader_pull_transform_samples(struct source_reader *reader
  
              entry->pending_flags = 0;
          }
 -        else if (entry->state == MFT_STATE_DRAINING && hr == MF_E_TRANSFORM_NEED_MORE_INPUT)
--        {
--            entry->state = MFT_STATE_DRAINED;
--        }
- 
-         if (hr == MF_E_TRANSFORM_STREAM_CHANGE && SUCCEEDED(hr = IMFTransform_GetOutputCurrentType(entry->transform, 0, &media_type)))
++        else if (entry->state == MFT_STATE_DRAINING && source_reader_is_nonfatal_transform_status(hr))
          {
-@@ -926,8 +1336,12 @@ static HRESULT source_reader_pull_transform_samples(struct source_reader *reader
+             entry->state = MFT_STATE_DRAINED;
+         }
+@@ -926,6 +1358,10 @@ static HRESULT source_reader_pull_transform_samples(struct source_reader *reader
              IMFSample_Release(out_buffer.pSample);
          if (out_buffer.pEvents)
              IMFCollection_Release(out_buffer.pEvents);
@@ -868,35 +823,18 @@ index 6107757..04cee40 100644
 +                && (!source_reader_stream_is_audio(stream) || !stream->unthrottled_audio_output))
 +            break;
      }
--    while (SUCCEEDED(hr) && next); /* output only one sample from the last transform to avoid exhausting its allocator on drain */
-+    while (SUCCEEDED(hr) && next); /* queue only one output sample to avoid transform allocators becoming empty on drain */
+     while (SUCCEEDED(hr) && next); /* output only one sample from the last transform to avoid exhausting its allocator on drain */
  
-     return hr;
- }
-@@ -942,10 +1356,12 @@ static HRESULT source_reader_drain_transform_samples(struct source_reader *reade
-     if ((ptr = list_next(&stream->transforms, &entry->entry)))
-         next = LIST_ENTRY(ptr, struct transform_entry, entry);
- 
-+    if (FAILED(hr = IMFTransform_ProcessMessage(entry->transform, MFT_MESSAGE_COMMAND_DRAIN, 0)))
-+        WARN("Failed to drain transform %p, hr %#lx\n", entry->transform, hr);
+@@ -945,7 +1381,7 @@ static HRESULT source_reader_drain_transform_samples(struct source_reader *reade
      /* MF_E_SAMPLEALLOCATOR_EMPTY can occur here if many samples are drained
       * from a transform, but it's not an issue if a later call succeeds. */
--    if (FAILED(hr = source_reader_pull_transform_samples(reader, stream, entry, TRUE))
+     if (FAILED(hr = source_reader_pull_transform_samples(reader, stream, entry, TRUE))
 -            && hr != MF_E_TRANSFORM_NEED_MORE_INPUT)
-+    if (FAILED(hr = source_reader_pull_transform_samples(reader, stream, entry))
 +            && !source_reader_is_nonfatal_transform_status(hr))
          WARN("Failed to pull pending samples, hr %#lx.\n", hr);
  
      return next ? source_reader_drain_transform_samples(reader, stream, next) : S_OK;
-@@ -963,7 +1379,6 @@ static HRESULT source_reader_flush_transform_samples(struct source_reader *reade
- 
-     if (FAILED(hr = IMFTransform_ProcessMessage(entry->transform, MFT_MESSAGE_COMMAND_FLUSH, 0)))
-         WARN("Failed to flush transform %p, hr %#lx\n", entry->transform, hr);
--    entry->state = MFT_STATE_READY;
- 
-     return next ? source_reader_flush_transform_samples(reader, stream, next) : S_OK;
- }
-@@ -996,10 +1411,15 @@ static HRESULT source_reader_process_sample(struct source_reader *reader, struct
+@@ -996,10 +1432,15 @@ static HRESULT source_reader_process_sample(struct source_reader *reader, struct
      entry = LIST_ENTRY(ptr, struct transform_entry, entry);
  
      /* It's assumed that decoder has 1 input and 1 output, both id's are 0. */
@@ -913,37 +851,16 @@ index 6107757..04cee40 100644
  
      return hr;
  }
-@@ -1081,34 +1501,37 @@ static HRESULT source_reader_media_stream_state_handler(struct source_reader *re
+@@ -1081,7 +1522,7 @@ static HRESULT source_reader_media_stream_state_handler(struct source_reader *re
              {
                  case MEEndOfStream:
                      stream->state = STREAM_STATE_EOS;
 -                    stream->flags &= ~STREAM_FLAG_SAMPLE_REQUESTED;
--
--                    /* The request which triggered MEEndOfStream is now dangling. If transforms are present,
--                     * complete the dangling request by draining a sample. Subsequent samples will be drained
--                     * in the sample read handler. If draining errors out here (the error is never NEED_INPUT),
--                     * we rely on the app continuing after the error response if it makes sense to do so. For
--                     * example, after a sample allocation failure, requests will succeed once the app has
--                     * released enough samples. Failure should be very rare. */
 +                    stream->flags &= ~(STREAM_FLAG_SAMPLE_REQUESTED | STREAM_FLAG_EOS_REPORTED);
-+
-                     if ((ptr = list_head(&stream->transforms)))
-                     {
-                         struct transform_entry *entry = LIST_ENTRY(ptr, struct transform_entry, entry);
-                         if (FAILED(hr = source_reader_drain_transform_samples(reader, stream, entry)))
--                        {
-                             WARN("Failed to drain pending samples, hr %#lx.\n", hr);
--                            if (stream->requests)
--                                source_reader_queue_response(reader, stream, hr, 0, 0, NULL);
--                        }
--                        /* Wake the synchronous reader loop to break on EOS in case nothing was drained. */
--                        if (!reader->async_callback)
--                            WakeAllConditionVariable(&reader->sample_event);
-                     }
--                    else while (stream->requests)
-+
-+                    while (stream->requests)
-                         source_reader_queue_response(reader, stream, S_OK, MF_SOURCE_READERF_ENDOFSTREAM, 0, NULL);
+ 
+                     /* The request which triggered MEEndOfStream is now dangling. If transforms are present,
+                      * complete the dangling request by draining a sample. Subsequent samples will be drained
+@@ -1107,8 +1548,23 @@ static HRESULT source_reader_media_stream_state_handler(struct source_reader *re
  
                      break;
                  case MEStreamSeeked:
@@ -967,7 +884,7 @@ index 6107757..04cee40 100644
  
                      if ((ptr = list_head(&stream->transforms)))
                      {
-@@ -1139,6 +1562,7 @@ static HRESULT source_reader_media_stream_state_handler(struct source_reader *re
+@@ -1139,6 +1595,7 @@ static HRESULT source_reader_media_stream_state_handler(struct source_reader *re
  
      LeaveCriticalSection(&reader->cs);
  
@@ -975,7 +892,7 @@ index 6107757..04cee40 100644
      if (event_type == MEStreamStopped)
          WakeAllConditionVariable(&reader->stop_event);
  
-@@ -1196,130 +1620,433 @@ static const IMFAsyncCallbackVtbl stream_events_callback_vtbl =
+@@ -1196,7 +1653,7 @@ static const IMFAsyncCallbackVtbl stream_events_callback_vtbl =
      source_reader_callback_QueryInterface,
      source_reader_stream_events_callback_AddRef,
      source_reader_stream_events_callback_Release,
@@ -984,16 +901,11 @@ index 6107757..04cee40 100644
      source_reader_stream_events_callback_Invoke,
  };
  
--static ULONG WINAPI source_reader_async_commands_callback_AddRef(IMFAsyncCallback *iface)
--{
--    struct source_reader *reader = impl_from_async_commands_callback_IMFAsyncCallback(iface);
--    return source_reader_addref(reader);
-+static ULONG WINAPI source_reader_async_commands_callback_AddRef(IMFAsyncCallback *iface)
-+{
-+    struct source_reader *reader = impl_from_async_commands_callback_IMFAsyncCallback(iface);
-+    return source_reader_addref(reader);
-+}
-+
+@@ -1206,120 +1663,423 @@ static ULONG WINAPI source_reader_async_commands_callback_AddRef(IMFAsyncCallbac
+     return source_reader_addref(reader);
+ }
+ 
+-static ULONG WINAPI source_reader_async_commands_callback_Release(IMFAsyncCallback *iface)
 +static ULONG WINAPI source_reader_async_commands_callback_Release(IMFAsyncCallback *iface)
 +{
 +    struct source_reader *reader = impl_from_async_commands_callback_IMFAsyncCallback(iface);
@@ -1262,7 +1174,9 @@ index 6107757..04cee40 100644
 +}
 +
 +static HRESULT source_reader_get_next_selected_eos_stream(struct source_reader *reader, DWORD *stream_index)
-+{
+ {
+-    struct source_reader *reader = impl_from_async_commands_callback_IMFAsyncCallback(iface);
+-    return source_reader_release(reader);
 +    unsigned int i, start;
 +    BOOL selected;
 +
@@ -1282,37 +1196,32 @@ index 6107757..04cee40 100644
 +    return MF_E_MEDIA_SOURCE_NO_STREAMS_SELECTED;
  }
  
--static ULONG WINAPI source_reader_async_commands_callback_Release(IMFAsyncCallback *iface)
+-static struct stream_response * media_stream_detach_response(struct source_reader *reader, struct stream_response *response)
 +static HRESULT source_reader_get_next_unreported_selected_eos_stream(struct source_reader *reader, DWORD *stream_index)
  {
--    struct source_reader *reader = impl_from_async_commands_callback_IMFAsyncCallback(iface);
--    return source_reader_release(reader);
--}
+-    struct media_stream *stream;
+-
+-    list_remove(&response->entry);
 +    unsigned int i, start;
 +    BOOL selected;
  
--static struct stream_response * media_stream_detach_response(struct source_reader *reader, struct stream_response *response)
--{
--    struct media_stream *stream;
+-    if (response->stream_index < reader->stream_count)
 +    start = reader->next_stream_eos_index;
 +    for (i = 0; i < reader->stream_count; ++i)
-+    {
+     {
+-        stream = &reader->streams[response->stream_index];
+-        if (stream->responses)
+-            --stream->responses;
 +        DWORD index = (start + i) % reader->stream_count;
 +        struct media_stream *stream = &reader->streams[index];
- 
--    list_remove(&response->entry);
++
 +        if (FAILED(source_reader_get_stream_selection(reader, index, &selected)) || !selected)
 +            continue;
 +        if (stream->state != STREAM_STATE_EOS && !(reader->flag_eos_for_all_streams && reader->presentation_ended))
 +            continue;
 +        if (stream->flags & STREAM_FLAG_EOS_REPORTED)
 +            continue;
- 
--    if (response->stream_index < reader->stream_count)
--    {
--        stream = &reader->streams[response->stream_index];
--        if (stream->responses)
--            --stream->responses;
++
 +        *stream_index = index;
 +        stream->flags |= STREAM_FLAG_EOS_REPORTED;
 +        reader->next_stream_eos_index = index + 1;
@@ -1489,63 +1398,76 @@ index 6107757..04cee40 100644
  }
  
  static BOOL source_reader_get_read_result(struct source_reader *reader, struct media_stream *stream, DWORD flags,
-@@ -1327,47 +2054,108 @@ static BOOL source_reader_get_read_result(struct source_reader *reader, struct m
- {
-     struct stream_response *response = NULL;
-     BOOL request_sample = FALSE;
--    HRESULT hr = S_OK;
-     struct list *ptr;
- 
--    if (!(response = media_stream_pop_response(reader, stream)) && stream->state == STREAM_STATE_EOS
--            && (ptr = list_head(&stream->transforms)))
-+    while ((response = media_stream_pop_response(reader, stream)))
-     {
--        struct transform_entry *entry = LIST_ENTRY(ptr, struct transform_entry, entry);
-+        *status = response->status;
-+        *stream_index = stream->index;
-+        *stream_flags = response->stream_flags;
-+        *timestamp = response->timestamp;
-+        *sample = response->sample;
-+        if (*sample)
-+        {
-+            IMFSample_AddRef(*sample);
-+            if (stream->state == STREAM_STATE_EOS && (ptr = list_head(&stream->transforms)))
-+            {
-+                struct transform_entry *entry = LIST_ENTRY(ptr, struct transform_entry, entry);
-+                /* Try to drain another sample in case the decoder emits many while draining.
-+                 * Draining one at a time prevents exhaustion of the allocator in some cases. */
-+                source_reader_drain_transform_samples(reader, stream, entry);
-+            }
-+        }
+@@ -1349,6 +2109,14 @@ static BOOL source_reader_get_read_result(struct source_reader *reader, struct m
+         *sample = response->sample;
+         if (*sample)
+             IMFSample_AddRef(*sample);
 +        if (*sample)
 +        {
 +            stream->delivered_sample_ts = *timestamp;
 +            source_reader_retain_delivered_sample(stream, *sample);
 +        }
- 
--        /* Try to drain a sample at EOS if transforms are present. Draining one at a time prevents
--         * exhaustion of the allocator in some cases. This call never returns NEED_INPUT. */
--        hr = source_reader_drain_transform_samples(reader, stream, entry);
++
 +        if ((*stream_flags & MF_SOURCE_READERF_ENDOFSTREAM) && !*sample)
 +            stream->flags |= STREAM_FLAG_EOS_REPORTED;
+ 
+         source_reader_release_response(response);
+     }
+@@ -1364,6 +2132,7 @@ static BOOL source_reader_get_read_result(struct source_reader *reader, struct m
+         if (SUCCEEDED(hr) && stream->state == STREAM_STATE_EOS)
+         {
+             *stream_flags = MF_SOURCE_READERF_ENDOFSTREAM;
++            stream->flags |= STREAM_FLAG_EOS_REPORTED;
+         }
+         else
+         {
+@@ -1375,11 +2144,66 @@ static BOOL source_reader_get_read_result(struct source_reader *reader, struct m
+     return !request_sample;
+ }
+ 
++static BOOL source_reader_get_read_result_any(struct source_reader *reader, DWORD flags, HRESULT *status,
++        DWORD *stream_index, DWORD *stream_flags, LONGLONG *timestamp, IMFSample **sample)
++{
++    struct stream_response *response;
++    BOOL request_sample = FALSE;
++
++    if ((response = media_stream_pop_response_any_selected(reader)))
++    {
++        *status = response->status;
++        *stream_index = response->stream_index;
++        *stream_flags = response->stream_flags;
++        *timestamp = response->timestamp;
++        *sample = response->sample;
++        if (*sample)
++            IMFSample_AddRef(*sample);
++        if (*sample)
++        {
++            reader->streams[*stream_index].delivered_sample_ts = *timestamp;
++            source_reader_retain_delivered_sample(&reader->streams[*stream_index], *sample);
++        }
++
++        if ((*stream_flags & MF_SOURCE_READERF_ENDOFSTREAM) && !*sample)
++            reader->streams[*stream_index].flags |= STREAM_FLAG_EOS_REPORTED;
 +
 +        source_reader_release_response(response);
-+        break;
-     }
- 
--    if (response || (response = media_stream_pop_response(reader, stream)))
-+    if (!response)
-     {
--        *status = response->status;
++    }
++    else
++    {
 +        *status = S_OK;
-         *stream_index = stream->index;
++        *stream_index = MF_SOURCE_READER_ANY_STREAM;
 +        *timestamp = 0;
 +        *sample = NULL;
 +
-+        if (stream->state == STREAM_STATE_EOS)
++        if (reader->flag_eos_for_all_streams
++                && SUCCEEDED(source_reader_get_next_unreported_selected_eos_stream(reader, stream_index)))
 +        {
 +            *stream_flags = MF_SOURCE_READERF_ENDOFSTREAM;
-+            stream->flags |= STREAM_FLAG_EOS_REPORTED;
++        }
++        else if (source_reader_selected_streams_eos(reader))
++        {
++            *stream_flags = MF_SOURCE_READERF_ENDOFSTREAM;
++            if (reader->flag_eos_for_all_streams)
++                source_reader_get_next_selected_eos_stream(reader, stream_index);
 +        }
 +        else
 +        {
@@ -1557,63 +1479,8 @@ index 6107757..04cee40 100644
 +    return !request_sample;
 +}
 +
-+static BOOL source_reader_get_read_result_any(struct source_reader *reader, DWORD flags, HRESULT *status,
-+        DWORD *stream_index, DWORD *stream_flags, LONGLONG *timestamp, IMFSample **sample)
-+{
-+    struct stream_response *response;
-+    BOOL request_sample = FALSE;
-+
-+    if ((response = media_stream_pop_response_any_selected(reader)))
-+    {
-+        *status = response->status;
-+        *stream_index = response->stream_index;
-         *stream_flags = response->stream_flags;
-         *timestamp = response->timestamp;
-         *sample = response->sample;
-         if (*sample)
-             IMFSample_AddRef(*sample);
-+        if (*sample)
-+        {
-+            reader->streams[*stream_index].delivered_sample_ts = *timestamp;
-+            source_reader_retain_delivered_sample(&reader->streams[*stream_index], *sample);
-+        }
-+
-+        if ((*stream_flags & MF_SOURCE_READERF_ENDOFSTREAM) && !*sample)
-+            reader->streams[*stream_index].flags |= STREAM_FLAG_EOS_REPORTED;
- 
-         source_reader_release_response(response);
-     }
-     else
-     {
--        *status = hr;
--        *stream_index = stream->index;
-+        *status = S_OK;
-+        *stream_index = MF_SOURCE_READER_ANY_STREAM;
-         *timestamp = 0;
-         *sample = NULL;
- 
--        /* If an error other than NEED_INPUT occurs during draining, we should probably return it and not
--         * flag EOS. This is difficult to test in native because it's highly dependent on decoder behaviour. */
--        if (SUCCEEDED(hr) && stream->state == STREAM_STATE_EOS)
-+        if (reader->flag_eos_for_all_streams
-+                && SUCCEEDED(source_reader_get_next_unreported_selected_eos_stream(reader, stream_index)))
-+        {
-+            *stream_flags = MF_SOURCE_READERF_ENDOFSTREAM;
-+        }
-+        else if (source_reader_selected_streams_eos(reader))
-         {
-             *stream_flags = MF_SOURCE_READERF_ENDOFSTREAM;
-+            if (reader->flag_eos_for_all_streams)
-+                source_reader_get_next_selected_eos_stream(reader, stream_index);
-         }
-         else
-         {
--            request_sample = stream->state != STREAM_STATE_EOS && !(flags & MF_SOURCE_READER_CONTROLF_DRAIN);
-+            request_sample = !(flags & MF_SOURCE_READER_CONTROLF_DRAIN);
-             *stream_flags = 0;
-         }
-     }
-@@ -1380,6 +2168,7 @@ static HRESULT source_reader_get_next_selected_stream(struct source_reader *read
+ static HRESULT source_reader_get_next_selected_stream(struct source_reader *reader, DWORD *stream_index)
+ {
      unsigned int i, first_selected = ~0u;
      BOOL selected, stream_drained;
      LONGLONG min_ts = MAXLONGLONG;
@@ -1621,7 +1488,7 @@ index 6107757..04cee40 100644
  
      for (i = 0; i < reader->stream_count; ++i)
      {
-@@ -1391,10 +2180,10 @@ static HRESULT source_reader_get_next_selected_stream(struct source_reader *read
+@@ -1391,10 +2215,10 @@ static HRESULT source_reader_get_next_selected_stream(struct source_reader *read
              if (first_selected == ~0u)
                  first_selected = i;
  
@@ -1635,7 +1502,7 @@ index 6107757..04cee40 100644
                  *stream_index = i;
              }
          }
-@@ -1404,12 +2193,26 @@ static HRESULT source_reader_get_next_selected_stream(struct source_reader *read
+@@ -1404,12 +2228,26 @@ static HRESULT source_reader_get_next_selected_stream(struct source_reader *read
      if (first_selected != ~0u && min_ts == MAXLONGLONG)
      {
          if (reader->flag_eos_for_all_streams)
@@ -1664,7 +1531,7 @@ index 6107757..04cee40 100644
  }
  
  static HRESULT source_reader_get_stream_read_index(struct source_reader *reader, unsigned int index, DWORD *stream_index)
-@@ -1471,7 +2274,9 @@ static void source_reader_flush_stream(struct source_reader *reader, DWORD strea
+@@ -1471,7 +2309,9 @@ static void source_reader_flush_stream(struct source_reader *reader, DWORD strea
              WARN("Failed to drain pending samples, hr %#lx.\n", hr);
      }
  
@@ -1674,7 +1541,7 @@ index 6107757..04cee40 100644
  }
  
  static HRESULT source_reader_flush(struct source_reader *reader, unsigned int index)
-@@ -1532,7 +2337,14 @@ static HRESULT WINAPI source_reader_async_commands_callback_Invoke(IMFAsyncCallb
+@@ -1532,7 +2372,14 @@ static HRESULT WINAPI source_reader_async_commands_callback_Invoke(IMFAsyncCallb
  
              if (SUCCEEDED(hr = source_reader_start_source(reader)))
              {
@@ -1690,7 +1557,7 @@ index 6107757..04cee40 100644
                  {
                      stream = &reader->streams[stream_index];
  
-@@ -1565,10 +2377,14 @@ static HRESULT WINAPI source_reader_async_commands_callback_Invoke(IMFAsyncCallb
+@@ -1565,10 +2412,14 @@ static HRESULT WINAPI source_reader_async_commands_callback_Invoke(IMFAsyncCallb
          case SOURCE_READER_ASYNC_SEEK:
  
              EnterCriticalSection(&reader->cs);
@@ -1707,7 +1574,7 @@ index 6107757..04cee40 100644
              }
              LeaveCriticalSection(&reader->cs);
  
-@@ -1687,7 +2503,6 @@ static ULONG WINAPI src_reader_Release(IMFSourceReaderEx *iface)
+@@ -1687,7 +2538,6 @@ static ULONG WINAPI src_reader_Release(IMFSourceReaderEx *iface)
              LeaveCriticalSection(&reader->cs);
          }
  
@@ -1715,7 +1582,7 @@ index 6107757..04cee40 100644
          source_reader_release(reader);
      }
  
-@@ -1771,7 +2586,7 @@ static HRESULT WINAPI src_reader_SetStreamSelection(IMFSourceReaderEx *iface, DW
+@@ -1771,7 +2621,7 @@ static HRESULT WINAPI src_reader_SetStreamSelection(IMFSourceReaderEx *iface, DW
      {
          for (i = 0; i < reader->stream_count; ++i)
          {
@@ -1724,7 +1591,7 @@ index 6107757..04cee40 100644
          }
      }
  
-@@ -1825,13 +2640,72 @@ static HRESULT source_reader_get_native_media_type(struct source_reader *reader,
+@@ -1825,13 +2675,72 @@ static HRESULT source_reader_get_native_media_type(struct source_reader *reader,
      return hr;
  }
  
@@ -1797,7 +1664,7 @@ index 6107757..04cee40 100644
      return source_reader_get_native_media_type(reader, index, type_index, type);
  }
  
-@@ -2045,7 +2919,7 @@ static HRESULT source_reader_create_transform(struct source_reader *reader, BOOL
+@@ -2045,7 +2954,7 @@ static HRESULT source_reader_create_transform(struct source_reader *reader, BOOL
  
          if (SUCCEEDED(IMFMediaType_GetUINT32(output_type, &MF_MT_AUDIO_BLOCK_ALIGNMENT, &entry->min_buffer_size))
                  && SUCCEEDED(IMFMediaType_GetUINT32(output_type, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &bytes_per_second)))
@@ -1806,7 +1673,7 @@ index 6107757..04cee40 100644
      }
  
      if (IsEqualGUID(&out_type.guidMajorType, &MFMediaType_Video) && IsEqualGUID(&out_type.guidSubtype, &MFVideoFormat_ABGR32)
-@@ -2307,7 +3181,8 @@ static HRESULT WINAPI src_reader_SetCurrentPosition(IMFSourceReaderEx *iface, RE
+@@ -2307,7 +3216,8 @@ static HRESULT WINAPI src_reader_SetCurrentPosition(IMFSourceReaderEx *iface, RE
      {
          for (i = 0; i < reader->stream_count; ++i)
          {
@@ -1816,7 +1683,7 @@ index 6107757..04cee40 100644
          }
  
          if (reader->async_callback)
-@@ -2317,19 +3192,21 @@ static HRESULT WINAPI src_reader_SetCurrentPosition(IMFSourceReaderEx *iface, RE
+@@ -2317,19 +3227,21 @@ static HRESULT WINAPI src_reader_SetCurrentPosition(IMFSourceReaderEx *iface, RE
                  command->u.seek.format = *format;
                  PropVariantCopy(&command->u.seek.position, position);
  
@@ -1844,7 +1711,7 @@ index 6107757..04cee40 100644
              }
          }
      }
-@@ -2343,8 +3220,8 @@ static HRESULT source_reader_read_sample(struct source_reader *reader, DWORD ind
+@@ -2343,8 +3255,8 @@ static HRESULT source_reader_read_sample(struct source_reader *reader, DWORD ind
          DWORD *stream_flags, LONGLONG *timestamp, IMFSample **sample)
  {
      struct media_stream *stream;
@@ -1855,7 +1722,7 @@ index 6107757..04cee40 100644
      DWORD stream_index;
      HRESULT hr = S_OK;
  
-@@ -2359,14 +3236,41 @@ static HRESULT source_reader_read_sample(struct source_reader *reader, DWORD ind
+@@ -2359,14 +3271,41 @@ static HRESULT source_reader_read_sample(struct source_reader *reader, DWORD ind
      if (!actual_index)
          actual_index = &actual_index_tmp;
  
@@ -1898,7 +1765,7 @@ index 6107757..04cee40 100644
              if (!source_reader_get_read_result(reader, stream, flags, &hr, actual_index, stream_flags,
                     timestamp, sample))
              {
-@@ -2375,18 +3279,25 @@ static HRESULT source_reader_read_sample(struct source_reader *reader, DWORD ind
+@@ -2375,18 +3314,25 @@ static HRESULT source_reader_read_sample(struct source_reader *reader, DWORD ind
                      stream->requests++;
                      if (FAILED(hr = source_reader_request_sample(reader, stream)))
                          WARN("Failed to request a sample, hr %#lx.\n", hr);
@@ -1926,7 +1793,7 @@ index 6107757..04cee40 100644
          }
          else
          {
-@@ -2458,6 +3369,9 @@ static HRESULT source_reader_flush_async(struct source_reader *reader, unsigned
+@@ -2458,6 +3404,9 @@ static HRESULT source_reader_flush_async(struct source_reader *reader, unsigned
      unsigned int stream_index;
      HRESULT hr;
  
@@ -1936,7 +1803,7 @@ index 6107757..04cee40 100644
      if (reader->flags & SOURCE_READER_FLUSHING)
          return MF_E_INVALIDREQUEST;
  
-@@ -2473,17 +3387,19 @@ static HRESULT source_reader_flush_async(struct source_reader *reader, unsigned
+@@ -2473,17 +3422,19 @@ static HRESULT source_reader_flush_async(struct source_reader *reader, unsigned
              stream_index = index;
      }
  
@@ -1958,7 +1825,7 @@ index 6107757..04cee40 100644
      IUnknown_Release(&command->IUnknown_iface);
  
      return hr;
-@@ -2494,19 +3410,8 @@ static HRESULT WINAPI src_reader_Flush(IMFSourceReaderEx *iface, DWORD index)
+@@ -2494,19 +3445,8 @@ static HRESULT WINAPI src_reader_Flush(IMFSourceReaderEx *iface, DWORD index)
      struct source_reader *reader = impl_from_IMFSourceReaderEx(iface);
      HRESULT hr;
  
@@ -1978,7 +1845,7 @@ index 6107757..04cee40 100644
      EnterCriticalSection(&reader->cs);
  
      if (reader->async_callback)
-@@ -2758,6 +3663,33 @@ static DWORD reader_get_first_stream_index(IMFPresentationDescriptor *descriptor
+@@ -2758,6 +3698,33 @@ static DWORD reader_get_first_stream_index(IMFPresentationDescriptor *descriptor
      return MF_SOURCE_READER_INVALID_STREAM_INDEX;
  }
  
@@ -2012,7 +1879,7 @@ index 6107757..04cee40 100644
  static HRESULT create_source_reader_from_source(IMFMediaSource *source, IMFAttributes *attributes,
          BOOL shutdown_on_release, REFIID riid, void **out)
  {
-@@ -2765,8 +3697,6 @@ static HRESULT create_source_reader_from_source(IMFMediaSource *source, IMFAttri
+@@ -2765,8 +3732,6 @@ static HRESULT create_source_reader_from_source(IMFMediaSource *source, IMFAttri
      unsigned int i;
      HRESULT hr;
  
@@ -2021,7 +1888,7 @@ index 6107757..04cee40 100644
      object = calloc(1, sizeof(*object));
      if (!object)
          return E_OUTOFMEMORY;
-@@ -2808,6 +3738,7 @@ static HRESULT create_source_reader_from_source(IMFMediaSource *source, IMFAttri
+@@ -2808,6 +3773,7 @@ static HRESULT create_source_reader_from_source(IMFMediaSource *source, IMFAttri
          BOOL selected;
  
          list_init(&object->streams[i].transforms);
@@ -2029,7 +1896,7 @@ index 6107757..04cee40 100644
  
          if (FAILED(hr = MFCreateMediaType(&object->streams[i].current)))
              break;
-@@ -2829,12 +3760,15 @@ static HRESULT create_source_reader_from_source(IMFMediaSource *source, IMFAttri
+@@ -2829,12 +3795,15 @@ static HRESULT create_source_reader_from_source(IMFMediaSource *source, IMFAttri
              break;
  
          hr = IMFMediaType_CopyAllItems(src_type, (IMFAttributes *)object->streams[i].current);
@@ -2045,7 +1912,7 @@ index 6107757..04cee40 100644
      }
  
      if (FAILED(hr))
-@@ -2850,6 +3784,28 @@ static HRESULT create_source_reader_from_source(IMFMediaSource *source, IMFAttri
+@@ -2850,6 +3819,28 @@ static HRESULT create_source_reader_from_source(IMFMediaSource *source, IMFAttri
          hr = MF_E_ATTRIBUTENOTFOUND;
      }
  
@@ -2074,7 +1941,7 @@ index 6107757..04cee40 100644
      if (FAILED(hr = IMFMediaSource_BeginGetEvent(object->source, &object->source_events_callback,
              (IUnknown *)object->source)))
      {
-@@ -2888,19 +3844,6 @@ static HRESULT create_source_reader_from_source(IMFMediaSource *source, IMFAttri
+@@ -2888,19 +3879,6 @@ static HRESULT create_source_reader_from_source(IMFMediaSource *source, IMFAttri
          }
      }
  
