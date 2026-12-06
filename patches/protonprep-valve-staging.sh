@@ -1043,6 +1043,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- shell32: fix background context menu and remember per-folder sort order"
     apply_patch "../patches/wine-hotfixes/pending/shell32-fix-background-menu-and-remember-folder-sort.patch"
 
+    # Proton's wineserver exits as soon as its last process does (master_socket_timeout 0); a client queued on its socket was reset
+    echo "WINE: -NTDLL- connect again when an exiting wineserver resets the connection (umu-protonfixes#640: winetricks corefonts failed with \"recvmsg: Connection reset by peer\")"
+    apply_patch "../patches/wine-hotfixes/pending/ntdll-connect-again-when-an-exiting-server-resets-the-connection.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
