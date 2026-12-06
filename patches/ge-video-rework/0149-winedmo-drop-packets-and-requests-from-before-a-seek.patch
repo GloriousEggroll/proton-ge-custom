@@ -1,0 +1,197 @@
+From: Alexandre Derumier <aderumier@gmail.com>
+Subject: [PATCH] winedmo: Drop packets and sample requests from before a seek.
+
+Seeking the media source flushed the stream packet queues, but packets
+from the old position could still be delivered after MEStreamSeeked:
+
+- the demux thread can hold a packet it read before the seek and queue
+  it after the flush;
+- wait_on_sample() releases the source lock while it waits for a packet,
+  so a request can take a packet before the seek and send it after;
+- sample requests queued as work items before the seek still run after
+  it and take packets from the new position.
+
+The source reader took such a packet as the first sample after the seek
+and rebased the following timestamps on it (a sample at 0 then every
+timestamp shifted, or old frames first).
+
+Count seeks per stream and in the demuxer: packets read before the
+demuxer seek are dropped when queued (or flushed again under demuxer_cs),
+and requests made before a seek, or seeked while waiting, are dropped.
+
+Sync IMFSourceReader on a WMV, 300 rounds of a few reads + seek to 0:
+first sample after the seek wrong in ~20 rounds with the mfreadwrite
+fix alone, 0 with both.
+---
+--- a/dlls/winedmo/media_source.c
++++ b/dlls/winedmo/media_source.c
+@@ -283,6 +283,7 @@
+     UINT queued_packets;
+     UINT64 queued_bytes;
+     UINT64 queued_duration;
++    UINT seek_generation; /* Incremented when a seek flushes the packet queue. */
+ };
+ 
+ static void media_packet_queue_flush(struct media_stream *stream)
+@@ -323,6 +324,7 @@
+         {
+             struct media_stream *stream;
+             IUnknown *token;
++            UINT generation;
+         } request_sample;
+     } u;
+ };
+@@ -364,6 +366,7 @@
+     bool read_flushing;
+     bool flushing;
+     bool demux_eof;
++    UINT demux_generation; /* Incremented under demuxer_cs when the demuxer seeks. */
+     bool eop_queued;
+ 
+     IMFStreamDescriptor **descriptors;
+@@ -610,6 +613,7 @@
+                 struct source_async_command *command = impl_from_async_command_IUnknown(op);
+                 command->u.request_sample.stream = stream;
+                 command->u.request_sample.token = stream->token_queue[i];
++                command->u.request_sample.generation = stream->seek_generation;
+ 
+                 /* SOURCE_ASYNC_REQUEST_SAMPLE can block in wait_on_sample().
+                  * Do not serialize those waits on the private command queue used
+@@ -934,8 +938,9 @@
+             EnterCriticalSection(&stream->queue_cs);
+             media_packet_queue_flush(stream);
+             stream->eos = FALSE;
++            ++stream->seek_generation;
+             LeaveCriticalSection(&stream->queue_cs);
+-            WakeConditionVariable(&stream->queue_cv);
++            WakeAllConditionVariable(&stream->queue_cv);
+         }
+ 
+         WARN("MF media source seek to %s.\n", debugstr_time(position->hVal.QuadPart));
+@@ -947,6 +952,18 @@
+          * the middle of a packet, without the keyframe). */
+         source->read_flushing = FALSE;
+         winedmo_demuxer_seek(source->demuxer, position->hVal.QuadPart);
++        /* The demux thread may hold a packet it read before the seek: it is dropped when queued
++         * (demux_generation changed) or flushed here if it was queued before the increment. */
++        ++source->demux_generation;
++        for (i = 0; i < source->stream_count; i++)
++        {
++            struct media_stream *stream = source->streams[i];
++            EnterCriticalSection(&stream->queue_cs);
++            media_packet_queue_flush(stream);
++            ++stream->seek_generation;
++            LeaveCriticalSection(&stream->queue_cs);
++            WakeAllConditionVariable(&stream->queue_cv);
++        }
+         LeaveCriticalSection(&source->demuxer_cs);
+ 
+         source->flushing = FALSE;
+@@ -1123,15 +1140,16 @@
+     return hr;
+ }
+ 
+-static struct media_packet *stream_dequeue_packet(struct media_stream *stream)
++static struct media_packet *stream_dequeue_packet(struct media_stream *stream, UINT generation)
+ {
+     struct media_source *source = impl_from_IMFMediaSource(stream->media_source);
+     struct media_packet *pkt = NULL;
+ 
+     EnterCriticalSection(&stream->queue_cs);
+-    while (list_empty(&stream->packet_queue) && !stream->eos && !source->demux_thread_shutdown)
++    while (list_empty(&stream->packet_queue) && !stream->eos && !source->demux_thread_shutdown
++            && stream->seek_generation == generation)
+         SleepConditionVariableCS(&stream->queue_cv, &stream->queue_cs, INFINITE);
+-    if (!list_empty(&stream->packet_queue))
++    if (stream->seek_generation == generation && !list_empty(&stream->packet_queue))
+     {
+         pkt = LIST_ENTRY(list_head(&stream->packet_queue), struct media_packet, entry);
+         list_remove(&pkt->entry);
+@@ -1143,7 +1161,7 @@
+     return pkt;
+ }
+ 
+-static HRESULT wait_on_sample(struct media_stream *stream, IUnknown *token)
++static HRESULT wait_on_sample(struct media_stream *stream, IUnknown *token, UINT generation)
+ {
+     struct media_source *source = impl_from_IMFMediaSource(stream->media_source);
+     struct media_packet *pkt;
+@@ -1152,11 +1170,23 @@
+     TRACE("%p, %p\n", stream, token);
+ 
+     LeaveCriticalSection(&source->cs);
+-    pkt = stream_dequeue_packet(stream);
++    pkt = stream_dequeue_packet(stream, generation);
+     EnterCriticalSection(&source->cs);
+ 
+     if (source->state == SOURCE_SHUTDOWN)
++    {
++        if (pkt) media_packet_free(pkt);
+         return S_OK;
++    }
++
++    /* A seek while waiting cancels the request: a packet taken before it is from the old
++     * position and must not be sent after MEStreamSeeked. */
++    if (stream->seek_generation != generation)
++    {
++        TRACE("Dropping request for stream %p, seeked while waiting.\n", stream);
++        if (pkt) media_packet_free(pkt);
++        return S_OK;
++    }
+ 
+     if (!pkt)
+         return media_stream_send_eos(source, stream);
+@@ -1181,7 +1211,7 @@
+     {
+         struct simple_buffer *sbuf;
+         DMO_OUTPUT_DATA_BUFFER output = {0};
+-        UINT stream_idx = 0, needed_size;
++        UINT stream_idx = 0, needed_size, generation;
+         NTSTATUS status;
+         struct media_stream *stream;
+         struct media_packet *pkt;
+@@ -1217,6 +1247,7 @@
+ 
+         EnterCriticalSection(&source->demuxer_cs);
+         status = winedmo_demuxer_read(source->demuxer, &stream_idx, &output, &needed_size);
++        generation = source->demux_generation;
+         LeaveCriticalSection(&source->demuxer_cs);
+ 
+         if (status == STATUS_BUFFER_TOO_SMALL)
+@@ -1285,6 +1316,14 @@
+             list_init(&pkt->entry);
+ 
+             EnterCriticalSection(&stream->queue_cs);
++            if (generation != source->demux_generation)
++            {
++                /* Read before a seek, from the old position. */
++                LeaveCriticalSection(&stream->queue_cs);
++                media_packet_free(pkt);
++                IMediaBuffer_Release(&sbuf->IMediaBuffer_iface);
++                continue;
++            }
+             list_add_tail(&stream->packet_queue, &pkt->entry);
+             ++stream->queued_packets;
+             stream->queued_bytes += pkt->size;
+@@ -1348,10 +1387,12 @@
+         case SOURCE_ASYNC_REQUEST_SAMPLE:
+             if (source->state == SOURCE_PAUSED)
+                 enqueue_token(command->u.request_sample.stream, command->u.request_sample.token);
++            else if (command->u.request_sample.generation != command->u.request_sample.stream->seek_generation)
++                TRACE("Dropping sample request made before a seek.\n");
+             else if (source->state == SOURCE_RUNNING)
+             {
+                 if (FAILED(hr = wait_on_sample(command->u.request_sample.stream,
+-                        command->u.request_sample.token)))
++                        command->u.request_sample.token, command->u.request_sample.generation)))
+                     WARN("Failed to request sample, hr %#lx\n", hr);
+             }
+             break;
+@@ -1539,6 +1580,7 @@
+             if (token)
+                 IUnknown_AddRef(token);
+             command->u.request_sample.token = token;
++            command->u.request_sample.generation = stream->seek_generation;
+ 
+             /* SOURCE_ASYNC_REQUEST_SAMPLE may block waiting for demuxed packets.
+              * Use the standard MF queue so per-stream sample waits are not
