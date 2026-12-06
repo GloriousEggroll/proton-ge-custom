@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Sun, 6 Dec 2026 18:30:00 -0500
+Subject: [PATCH] winewayland: Reattach windows to a new surface of their
+ owner.
+
+A subsurface is not shown any more once its parent wl_surface is
+destroyed, as when a toplevel that the application restores while the
+compositor has it minimized starts over with a new surface. A window
+attached to it stayed on the destroyed surface until the application
+moved or repainted it. Have those windows update their surface when the
+parent surface is destroyed, so that they are attached to the new one.
+
+A surface that gets its subsurface role again starts without a buffer,
+and a layered window that the application only updates when it changes
+is not painted again: attach the last window contents.
+
+The Vermintide 2 launcher's Play button, a WPF overlay attached to the
+launcher, stayed hidden until the pointer hovered it.
+
+Issue: https://github.com/GloriousEggroll/proton-ge-custom/issues/1098
+---
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -824,6 +824,7 @@
+ void wayland_win_data_for_each_nolock(void (*callback)(struct wayland_win_data *data, void *context),
+                                       void *context);
+ void wayland_win_data_clear_owned_popups(HWND owner);
++void wayland_win_data_update_subsurfaces(HWND parent);
+ 
+ struct wayland_client_surface *get_client_surface(HWND hwnd);
+ void set_client_surface(HWND hwnd, struct wayland_client_surface *client);
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -1573,6 +1573,8 @@
+     {
+         wl_surface_destroy(surface->wl_surface);
+         surface->wl_surface = NULL;
++        /* windows attached to it are not shown any more */
++        wayland_win_data_update_subsurfaces(surface->hwnd);
+     }
+ 
+     if (surface->big_icon_buffer)
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -462,6 +462,34 @@
+     pthread_mutex_unlock(&win_data_mutex);
+ }
+ 
++/***********************************************************************
++ *           wayland_win_data_update_subsurfaces
++ *
++ * Subsurfaces are not shown once their parent wl_surface is destroyed, as
++ * when a toplevel starts over with a new surface on restore. Have the windows
++ * attached to it update their surface: wayland_surface_make_subsurface()
++ * attaches them to the new surface of the parent.
++ */
++void wayland_win_data_update_subsurfaces(HWND parent)
++{
++    struct wayland_win_data *data;
++    struct wayland_surface *surface;
++
++    /* the caller may or may not hold the (recursive) lock */
++    pthread_mutex_lock(&win_data_mutex);
++    RB_FOR_EACH_ENTRY(data, &win_data_rb, struct wayland_win_data, entry)
++    {
++        if (data->hwnd == parent || !(surface = data->wayland_surface)) continue;
++        if (surface->role != WAYLAND_SURFACE_ROLE_SUBSURFACE || !surface->wl_subsurface ||
++            surface->toplevel_hwnd != parent)
++            continue;
++
++        TRACE("updating subsurface hwnd=%p of destroyed parent hwnd=%p\n", data->hwnd, parent);
++        NtUserPostMessage(data->hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0);
++    }
++    pthread_mutex_unlock(&win_data_mutex);
++}
++
+ static void wayland_win_data_queue_state_update(struct wayland_win_data *data,
+                                                 UINT state_cmd, const RECT *rect)
+ {
+@@ -1084,6 +1112,31 @@
+     wl_display_flush(process_wayland.wl_display);
+ }
+ 
++/* A surface that gets its subsurface role again (its owner was hidden and
++ * shown, it was attached to another window) starts without a buffer, and the
++ * window is not necessarily painted again: a layered window that the
++ * application updates only when it changes stays invisible (the Vermintide 2
++ * launcher's Play button until the pointer hovers it). Show the last contents. */
++static void wayland_win_data_reattach_subsurface_contents(struct wayland_win_data *data)
++{
++    struct wayland_surface *surface = data->wayland_surface;
++    struct wayland_shm_buffer *shm_buffer = data->window_contents;
++    HRGN damage;
++
++    if (!surface || !shm_buffer || surface->role != WAYLAND_SURFACE_ROLE_SUBSURFACE ||
++        !surface->wl_subsurface || wayland_surface_has_buffer(surface))
++        return;
++    if (!wayland_surface_reconfigure(surface)) return;
++    if (!(damage = NtGdiCreateRectRgn(0, 0, shm_buffer->width, shm_buffer->height))) return;
++
++    TRACE("hwnd=%p reattaching the last window contents %p\n", data->hwnd, shm_buffer);
++    wl_surface_set_opaque_region(surface->wl_surface, NULL);
++    wayland_surface_attach_shm(surface, shm_buffer, damage);
++    wl_surface_commit(surface->wl_surface);
++    NtGdiDeleteObjectApp(damage);
++    wl_display_flush(process_wayland.wl_display);
++}
++
+ static BOOL is_managed(HWND hwnd)
+ {
+     struct wayland_win_data *data = wayland_win_data_get(hwnd);
+@@ -1557,6 +1610,7 @@
+                                                      backing_parent != NULL))
+     {
+         wayland_win_data_update_wayland_state(data);
++        wayland_win_data_reattach_subsurface_contents(data);
+     }
+ 
+     if (owner_data) wayland_win_data_release(owner_data);
