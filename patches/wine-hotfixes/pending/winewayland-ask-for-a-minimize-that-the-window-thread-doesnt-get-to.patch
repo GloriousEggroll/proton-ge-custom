@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Mon, 7 Dec 2026 12:00:00 -0500
+Subject: [PATCH] winewayland: Ask for a minimize that the window thread
+ doesn't get to.
+
+The compositor is asked to minimize a toplevel when the window thread
+handles WM_WAYLAND_MINIMIZE, so that a window minimized and restored
+right away isn't minimized in the compositor (#975). The Vermintide 2
+launcher minimizes itself when it starts the game and then waits for the
+game without handling messages. The message stayed in its queue, the
+compositor kept the launcher on screen, and with it the Play button
+attached to it: a transparent window with a Play button over the game
+and the desktop, until the game was closed.
+
+Ask for the minimize from the dispatcher thread when the window thread
+hasn't handled the message 250 ms after it was posted. The dispatcher
+waits with a timeout while such a message is pending, and an eventfd
+wakes it up when one is posted.
+
+Issue: https://github.com/GloriousEggroll/proton-ge-custom/issues/1098
+---
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -557,6 +557,7 @@
+             const struct wl_output *requested_output;
+             BOOL fullscreen_requested; /* we asked for the fullscreen state, the compositor did not choose it */
+             BOOL minimize_posted; /* WM_WAYLAND_MINIMIZE is on its way, see wayland_surface_minimize() */
++            DWORD minimize_post_time; /* when it was posted, see wayland_minimize_overdue() */
+             /* we asked the compositor to leave the fullscreen state, see
+              * wayland_surface_config_is_stale_fullscreen() */
+             BOOL leaving_fullscreen;
+@@ -825,6 +826,8 @@
+                                       void *context);
+ void wayland_win_data_clear_owned_popups(HWND owner);
+ void wayland_win_data_update_subsurfaces(HWND parent);
++int wayland_minimize_overdue(void);
++void wayland_dispatcher_wake(void);
+ 
+ struct wayland_client_surface *get_client_surface(HWND hwnd);
+ void set_client_surface(HWND hwnd, struct wayland_client_surface *client);
+--- a/dlls/winewayland.drv/waylanddrv_main.c
++++ b/dlls/winewayland.drv/waylanddrv_main.c
+@@ -30,6 +30,9 @@
+ #include <errno.h>
+ #include <poll.h>
+ #include <pthread.h>
++#include <stdint.h>
++#include <unistd.h>
++#include <sys/eventfd.h>
+ 
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+@@ -208,29 +211,51 @@
+     wl_display_cancel_read(process_wayland.wl_display);
+ }
+ 
++/* Wakes the dispatcher thread up, see wayland_dispatcher_wake(). */
++static int dispatcher_wake_fd = -1;
++
++/***********************************************************************
++ *           wayland_dispatcher_wake
++ *
++ * Have the dispatcher thread check when it has to wake up next, see
++ * wayland_minimize_overdue().
++ */
++void wayland_dispatcher_wake(void)
++{
++    uint64_t value = 1;
++    ssize_t ret;
++
++    if (dispatcher_wake_fd == -1) return;
++    ret = write(dispatcher_wake_fd, &value, sizeof(value));
++    (void)ret;
++}
++
+ /* Like wl_display_dispatch_queue(), except that the read intent is only held
+  * while waiting in poll(), not while flushing, so that the destructor above
+  * never runs with the display lock held. */
+ static int dispatcher_dispatch(struct wl_display *display, struct wl_event_queue *queue)
+ {
+-    struct pollfd pfd = {.fd = wl_display_get_fd(display)};
+-    int ret;
++    struct pollfd pfd[2] = {{.fd = wl_display_get_fd(display)}, {.fd = dispatcher_wake_fd, .events = POLLIN}};
++    int ret, timeout;
+ 
+     if (wl_display_dispatch_queue_pending(display, queue) == -1) return -1;
++    /* without a read intent: this takes the window data lock */
++    timeout = wayland_minimize_overdue();
+ 
+     for (;;)
+     {
+         if (wl_display_flush(display) != -1 || errno != EAGAIN) break;
+-        pfd.events = POLLOUT;
+-        if (poll(&pfd, 1, -1) == -1 && errno != EINTR) return -1;
++        pfd[0].events = POLLOUT;
++        if (poll(pfd, 1, -1) == -1 && errno != EINTR) return -1;
+     }
+ 
+     if (wl_display_prepare_read_queue(display, queue) == -1)
+         return wl_display_dispatch_queue_pending(display, queue);
+ 
+     pthread_setspecific(dispatcher_read_key, display);
+-    pfd.events = POLLIN;
+-    while ((ret = poll(&pfd, 1, -1)) == -1 && errno == EINTR) continue;
++    pfd[0].events = POLLIN;
++    while ((ret = poll(pfd, dispatcher_wake_fd == -1 ? 1 : 2, timeout)) == -1 && errno == EINTR)
++        continue;
+     pthread_setspecific(dispatcher_read_key, NULL);
+ 
+     if (ret == -1)
+@@ -238,6 +263,18 @@
+         wl_display_cancel_read(display);
+         return -1;
+     }
++    if (pfd[1].revents & POLLIN)
++    {
++        uint64_t value;
++        ssize_t size = read(dispatcher_wake_fd, &value, sizeof(value));
++        (void)size;
++    }
++    /* woken up or timed out, without events */
++    if (!pfd[0].revents)
++    {
++        wl_display_cancel_read(display);
++        return 0;
++    }
+     if (wl_display_read_events(display) == -1) return -1;
+     return wl_display_dispatch_queue_pending(display, queue);
+ }
+@@ -250,6 +287,7 @@
+ 
+     if (!pthread_key_create(&dispatcher_read_key, dispatcher_cancel_read))
+     {
++        dispatcher_wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+         while (dispatcher_dispatch(process_wayland.wl_display,
+                                    process_wayland.wl_event_queue) != -1)
+             continue;
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -53,6 +53,8 @@
+ }
+ 
+ static pthread_mutex_t win_data_mutex;
++/* a WM_WAYLAND_MINIMIZE was posted, see wayland_minimize_overdue() */
++static LONG minimize_waiting;
+ static struct rb_tree win_data_rb = { wayland_win_data_cmp_rb };
+ static BOOL window_surface_configure_blocks_dmabuf(HWND hwnd);
+ static BOOL window_surface_has_requested_configure(HWND hwnd);
+@@ -1033,7 +1035,11 @@
+             !surface->minimize_posted)
+         {
+             surface->minimize_posted = TRUE;
++            surface->minimize_post_time = NtGetTickCount();
+             NtUserPostMessage(surface->hwnd, WM_WAYLAND_MINIMIZE, 0, 0);
++            /* in case the window thread doesn't get to it */
++            InterlockedExchange(&minimize_waiting, TRUE);
++            wayland_dispatcher_wake();
+         }
+ 
+         /* Reset the size hint on state changes, and invalidate the cache so
+@@ -1098,6 +1104,61 @@
+         NtUserPostMessage(surface->hwnd, WM_WINE_WINDOW_STATE_CHANGED, 0, 0);
+ }
+ 
++/* How long the window thread has to handle WM_WAYLAND_MINIMIZE. */
++#define MINIMIZE_TIMEOUT 250
++
++struct minimize_overdue_context
++{
++    DWORD now;
++    int next; /* ms until the next minimize is due, -1 if none */
++};
++
++static void minimize_overdue_callback(struct wayland_win_data *data, void *context)
++{
++    struct minimize_overdue_context *ctx = context;
++    struct wayland_surface *surface = data->wayland_surface;
++    DWORD waited;
++
++    if (!surface || !surface->minimize_posted) return;
++
++    waited = ctx->now - surface->minimize_post_time;
++    if (waited < MINIMIZE_TIMEOUT)
++    {
++        if (ctx->next == -1 || MINIMIZE_TIMEOUT - waited < ctx->next)
++            ctx->next = MINIMIZE_TIMEOUT - waited;
++        return;
++    }
++
++    TRACE("hwnd=%p WM_WAYLAND_MINIMIZE not handled after %u ms\n", data->hwnd, (UINT)waited);
++    if (surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL) wayland_surface_minimize(surface);
++    else surface->minimize_posted = FALSE;
++}
++
++/***********************************************************************
++ *           wayland_minimize_overdue
++ *
++ * Ask for the minimizes that the window threads didn't get to. A program
++ * may minimize its window and then not handle messages for as long as it
++ * waits for something: the Vermintide 2 launcher waits for the game. The
++ * compositor then kept the window on screen, with the windows attached to
++ * it. Called from the dispatcher thread, returns the time in ms until the
++ * next call is due, or -1.
++ */
++int wayland_minimize_overdue(void)
++{
++    struct minimize_overdue_context ctx = {.next = -1};
++
++    if (!InterlockedExchange(&minimize_waiting, FALSE)) return -1;
++
++    pthread_mutex_lock(&win_data_mutex);
++    ctx.now = NtGetTickCount();
++    wayland_win_data_for_each_nolock(minimize_overdue_callback, &ctx);
++    if (ctx.next != -1) InterlockedExchange(&minimize_waiting, TRUE);
++    pthread_mutex_unlock(&win_data_mutex);
++
++    return ctx.next;
++}
++
+ static void wayland_win_data_update_wayland_state(struct wayland_win_data *data)
+ {
+     struct wayland_surface *surface = data->wayland_surface;
