@@ -1061,6 +1061,10 @@ apply_all_in_dir() {
     echo "WINE: -NTDLL- connect again when an exiting wineserver resets the connection (umu-protonfixes#640: winetricks corefonts failed with \"recvmsg: Connection reset by peer\")"
     apply_patch "../patches/wine-hotfixes/pending/ntdll-connect-again-when-an-exiting-server-resets-the-connection.patch"
 
+    # NumLock on at launch: the first key event sent a fake NumLock press and release to the game (wine bug 59055)
+    echo "WINE: -X11- winex11: sync lock key toggles when a window gains focus (StarCraft II ignored control group double-taps when NumLock was on at launch)"
+    apply_patch "../patches/wine-hotfixes/pending/winex11-sync-lock-toggles-on-keymapnotify.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
