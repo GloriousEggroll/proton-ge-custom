@@ -656,11 +656,23 @@ struct ubisoft_visible_params
     BOOL visible;
 };
 
+/* Ubisoft Connect's main window. Its dialogs are separate windows of other classes. */
+static BOOL is_ubisoft_main_window( HWND hwnd )
+{
+    WCHAR class[32];
+
+    if (GetWindow( hwnd, GW_OWNER ) || (GetWindowLongW( hwnd, GWL_STYLE ) & WS_POPUP)) return FALSE;
+    return GetClassNameW( hwnd, class, ARRAY_SIZE(class) ) && !wcscmp( class, L"Chrome_WidgetWin_1" );
+}
+
 static BOOL CALLBACK find_visible_ubisoft_window( HWND hwnd, LPARAM lparam )
 {
     struct ubisoft_visible_params *params = (struct ubisoft_visible_params *)lparam;
 
     if (!is_ubisoft_window( hwnd, params->procs ) || !IsWindowVisible( hwnd )) return TRUE;
+    /* Started with uplay://launch/<id>, Ubisoft Connect shows its main window when the game exits, and keeps
+     * it open. */
+    if (params->procs->game_dir && is_ubisoft_main_window( hwnd )) return TRUE;
     params->visible = TRUE;
     return FALSE;
 }
