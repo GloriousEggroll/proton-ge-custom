@@ -733,6 +733,8 @@ apply_all_in_dir() {
     apply_patch "../patches/wine-hotfixes/pending/winedmo-disable-d3d11-aware-for-phantom-blade-zero.patch"
     # FlatOut 2 (#939): XInput deadlocked when first called with the loader lock held
     apply_patch "../patches/wine-hotfixes/pending/xinput-dont-wait-for-update-thread-under-loader-lock.patch"
+    # XInput hotplug: never wait on an unfinished HID read while holding xinput_cs.
+    apply_patch "../patches/wine-hotfixes/pending/xinput-avoid-blocking-on-stale-read-event.patch"
     # Le Mans Ultimate VR loads a .cur cursor through D3DX (#944)
     apply_patch "../patches/wine-hotfixes/pending/d3dx-cur-ico-loading-for-le-mans-ultimate.patch"
     apply_patch "../patches/wine-hotfixes/pending/d3dx-cur-ico-bounds-and-cursor-alpha-for-le-mans-ultimate.patch"
