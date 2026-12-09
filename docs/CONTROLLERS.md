@@ -368,3 +368,19 @@ speaker must remain selected across hotplug. Use
 trace means the native transition was requested, not that audible output was
 verified. If it is missing, check the output-window creation trace and whether
 the game dispatches the posted message before investigating Pulse routing.
+
+### Optional asynchronous XInput polling
+
+Set `PROTON_XINPUT_ASYNC_POLL=1` for games that stutter when controllers
+are disconnected or reconnected. State polling reads the existing cached
+state without performing synchronous discovery on a cache miss. The HID
+update thread continues to handle device notifications and periodic discovery.
+An application may temporarily receive `ERROR_DEVICE_NOT_CONNECTED` until
+the worker discovers the controller. The default retains synchronous discovery
+for compatibility with device-arrival handlers.
+
+For games that cache player-one connectivity, combine this with
+`PROTON_XINPUT_PERSISTENT_PLAYER1=1` to return neutral input while the
+controller is absent. Neither option guarantees uninterrupted frame pacing:
+initialization, capability queries, vibration and other input APIs may still
+block.
