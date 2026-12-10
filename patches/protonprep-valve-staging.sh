@@ -1075,6 +1075,11 @@ apply_all_in_dir() {
     echo "WINE: -X11- winex11: sync lock key toggles when a window gains focus (StarCraft II ignored control group double-taps when NumLock was on at launch)"
     apply_patch "../patches/wine-hotfixes/pending/winex11-sync-lock-toggles-on-keymapnotify.patch"
 
+    # File dialogs: add address box, New folder / View buttons, and remembered dialog size to IFileDialog (plus fix DoNewFolder error handling)
+    echo "WINE: -PENDING- shell32, comdlg32: add address box, toolbar buttons, and remembered size to item dialog"
+    apply_patch "../patches/wine-hotfixes/pending/shell32-fix-do-new-folder-error-handling.patch"
+    apply_patch "../patches/wine-hotfixes/pending/comdlg32-itemdlg-address-box-and-toolbar.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
