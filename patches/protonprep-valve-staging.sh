@@ -582,6 +582,10 @@ apply_all_in_dir() {
     echo "WINE: -FSR4- don't report the emulated FP8 where FSR4_MODEL asks for an INT8 model"
     apply_patch "../patches/proton/fsr4-model-int8-without-emulated-fp8.patch"
 
+    # AMD's FSR 4 frame generation provider only sets up ML frame generation on Windows 11 (#1103)
+    echo "WINE: -FSR4- report Windows 11 to the FSR 4 frame generation provider"
+    apply_patch "../patches/proton/fsr4-report-windows-11-to-the-frame-generation-provider.patch"
+
     # https://github.com/GloriousEggroll/proton-ge-custom/pull/759
     echo "WINE: -PERF- read QueryPerformanceCounter from the TSC in user mode (DCS World: 39 -> 62 FPS)"
     apply_patch "../patches/proton/0001-ntdll-Read-QueryPerformanceCounter-from-the-TSC-in-us.patch"
