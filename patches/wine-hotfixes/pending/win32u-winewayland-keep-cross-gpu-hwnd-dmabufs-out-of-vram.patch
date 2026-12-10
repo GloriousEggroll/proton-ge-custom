@@ -1,0 +1,326 @@
+From d527b2dee2c3c9ea7547d43e45bc7fb7db840636 Mon Sep 17 00:00:00 2001
+From: ulrieg <ulriegdt@gmail.com>
+Date: Thu, 10 Dec 2026 07:33:39 +0200
+Subject: [PATCH] win32u, winewayland: Keep cross-GPU hwnd dma-bufs out of
+ VRAM.
+
+On hybrid laptops the compositor often runs on the integrated GPU while
+a cross-process producer renders on the discrete GPU. managed_create_image()
+always preferred device-local memory, so the compositor received dma-bufs
+in the discrete GPU's VRAM. The integrated GPU cannot map those:
+nvidia-drm fails get_sg_table with -ENOMEM, Mesa iris keeps retrying the
+execbuf and then aborts, which takes the whole session down (GNOME on Intel
+with Autodesk Fusion's drawing view or WebView2 rendering on NVIDIA).
+
+winewayland now records the compositor's main device from the linux-dmabuf
+feedback and reports its PCI address and DRM device number in the hwnd
+dma-buf caps (the device number for later users, e.g. EGL device matching).
+win32u compares it with the render device (VK_EXT_pci_bus_info) and, when
+they differ, allocates the shared images as LINEAR in system memory
+(host-visible first), like the drivers' own PRIME paths. Same-GPU setups keep using VRAM, and nothing changes when the
+address is unknown (no feedback, no VK_EXT_pci_bus_info, non-PCI GPUs).
+
+managed_find_memory_type() and prefer_shared follow the fork's names and
+signature. The way the compositor's GPU reaches win32u differs from the
+fork (a caps field instead of a new driver callback argument).
+
+Adapted from nanomatters/wine-salkim c376055865 ("winewayland: Negotiate
+cross-GPU DMA-BUF imports") by Erhan Bilgili.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01PEMrmXA7VkCE1HBXrxN3aJ
+---
+ dlls/win32u/vulkan.c              | 78 ++++++++++++++++++++++++-------
+ dlls/winewayland.drv/vulkan.c     |  3 ++
+ dlls/winewayland.drv/wayland.c    | 25 ++++++++++
+ dlls/winewayland.drv/waylanddrv.h |  6 +++
+ include/wine/hwnd_dmabuf.h        |  6 +++
+ 5 files changed, 100 insertions(+), 18 deletions(-)
+
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index dd2135bb2ec..0b98782e193 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -430,6 +430,7 @@ struct wine_managed_swapchain
+     VkImageUsageFlags usage;
+     enum wine_managed_image_layout layout;
+     BOOL discard;                   /* retire frames without an external consumer */
++    BOOL prefer_shared;             /* compositor is on another GPU: keep images out of VRAM */
+ 
+     /* ring / publish state */
+     uint32_t next_acquire;
+@@ -4175,9 +4176,11 @@ static uint32_t vk_collect_managed_modifiers( struct vulkan_device *device, VkFo
+                                               enum wine_managed_image_layout layout,
+                                               const struct managed_image_info *image_info,
+                                               uint64_t *out_mods, uint64_t *out_wire_mods,
+-                                              uint32_t max_out )
++                                              uint32_t max_out, BOOL cross_device )
+ {
+-    BOOL force_linear = vk_managed_force_linear_modifier( device );
++    /* Another GPU can't be expected to read our tiling: share LINEAR images,
++     * like the drivers' own PRIME paths do. */
++    BOOL force_linear = cross_device || vk_managed_force_linear_modifier( device );
+     UINT best_tranche = ~0u, i;
+     uint32_t out_count = 0;
+ 
+@@ -4238,6 +4241,31 @@ static uint32_t vk_collect_managed_modifiers( struct vulkan_device *device, VkFo
+     return out_count;
+ }
+ 
++/* Whether we render on another GPU than the compositor (hybrid laptops). Its
++ * GPU cannot map our VRAM, so shared images must go to system memory. */
++static BOOL vk_device_is_cross_device( struct vulkan_device *device, unsigned int main_pci_address )
++{
++    struct vulkan_physical_device *physical_device = device->physical_device;
++    struct vulkan_instance *instance = physical_device->instance;
++    VkPhysicalDevicePCIBusInfoPropertiesEXT pci = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
++    VkPhysicalDeviceProperties2 props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &pci};
++    PFN_vkGetPhysicalDeviceProperties2 get_properties2 = NULL;
++    unsigned int render_pci_address;
++
++    if (!main_pci_address || !physical_device->extensions.has_VK_EXT_pci_bus_info) return FALSE;
++    if (instance->extensions.has_VK_KHR_get_physical_device_properties2)
++        get_properties2 = instance->p_vkGetPhysicalDeviceProperties2KHR;
++    else if (instance->api_version >= VK_API_VERSION_1_1)
++        get_properties2 = instance->p_vkGetPhysicalDeviceProperties2;
++    if (!get_properties2) return FALSE;
++
++    get_properties2( physical_device->host.physical_device, &props );
++    render_pci_address = pci.pciDomain << 16 | pci.pciBus << 8 | pci.pciDevice << 3 | pci.pciFunction;
++    if (render_pci_address == main_pci_address) return FALSE;
++    TRACE( "rendering on PCI %08x, compositor on %08x\n", render_pci_address, main_pci_address );
++    return TRUE;
++}
++
+ /* Build the candidate modifier list = caps modifiers (matching fourcc) that the
+  * host can also export as a single-plane dmabuf. out_mods is what Vulkan gets,
+  * out_wire_mods is what the consumer must see. Returns the count placed in
+@@ -4288,18 +4316,22 @@ static uint32_t vk_select_managed_modifiers( struct vulkan_device *device, HWND
+         return 0;
+     }
+     *caps_flags_out = caps.flags;
++    if (vk_device_is_cross_device( device, caps.main_pci_address ))
++        *caps_flags_out |= HWND_DMABUF_HOST_CAP_CROSS_DEVICE;
+ 
+     *fourcc_out = 0;
+     if (fourcc_first)
+     {
+         out_count = vk_collect_managed_modifiers( device, format, usage, caps_mods, caps_count,
+-                                                  fourcc_first, layout, image_info, out_mods, out_wire_mods, max_out );
++                                                  fourcc_first, layout, image_info, out_mods, out_wire_mods, max_out,
++                                                  !!(*caps_flags_out & HWND_DMABUF_HOST_CAP_CROSS_DEVICE) );
+         if (out_count) *fourcc_out = fourcc_first;
+     }
+     if (!out_count && fourcc_second)
+     {
+         out_count = vk_collect_managed_modifiers( device, format, usage, caps_mods, caps_count,
+-                                                  fourcc_second, layout, image_info, out_mods, out_wire_mods, max_out );
++                                                  fourcc_second, layout, image_info, out_mods, out_wire_mods, max_out,
++                                                  !!(*caps_flags_out & HWND_DMABUF_HOST_CAP_CROSS_DEVICE) );
+         if (out_count) *fourcc_out = fourcc_second;
+     }
+ 
+@@ -4414,9 +4446,11 @@ static void managed_free( struct vulkan_device *device, struct wine_managed_swap
+     free( managed );
+ }
+ 
++/* Pick a memory type with the required flags. Device-local (VRAM) types come
++ * first, or last with prefer_shared, for images another GPU has to read. */
+ static uint32_t managed_find_memory_type( struct vulkan_device *device,
+                                           uint32_t type_bits,
+-                                          VkMemoryPropertyFlags required )
++                                          VkMemoryPropertyFlags required, BOOL prefer_shared )
+ {
+     const VkPhysicalDeviceMemoryProperties *properties =
+             &device->physical_device->memory_properties;
+@@ -4427,7 +4461,8 @@ static uint32_t managed_find_memory_type( struct vulkan_device *device,
+         VkMemoryPropertyFlags flags = properties->memoryTypes[i].propertyFlags;
+ 
+         if (!(type_bits & (1u << i)) || (flags & required) != required) continue;
+-        if (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) return i;
++        if (prefer_shared ? !(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) :
++                            !!(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) return i;
+         if (fallback == UINT32_MAX) fallback = i;
+     }
+     return fallback;
+@@ -4489,7 +4524,7 @@ static VkResult managed_create_discard_image( struct vulkan_device *device,
+     device->p_vkGetImageMemoryRequirements( device->host.device, image->image,
+                                             &requirements );
+     memory_type = managed_find_memory_type( device, requirements.memoryTypeBits,
+-                                            required );
++                                            required, FALSE );
+     if (memory_type == UINT32_MAX)
+     {
+         res = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+@@ -4630,7 +4665,6 @@ static VkResult managed_create_image( struct vulkan_device *device, struct wine_
+     VkImageDrmFormatModifierPropertiesEXT mod_props = { .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT };
+     VkMemoryGetFdInfoKHR get_fd = { .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR };
+     VkImageSubresource subresource = {0};
+-    struct vulkan_physical_device *physical_device = device->physical_device;
+     VkSubresourceLayout layout = {0};
+     uint32_t mem_type_index = ~0u, plane_count, i;
+     uint64_t wire_modifier = 0;
+@@ -4660,19 +4694,26 @@ static VkResult managed_create_image( struct vulkan_device *device, struct wine_
+     req_info.image = image->image;
+     device->p_vkGetImageMemoryRequirements2( device->host.device, &req_info, &req );
+ 
+-    for (i = 0; i < physical_device->memory_properties.memoryTypeCount; i++)
++    /* A compositor on another GPU can only map system memory: prefer a
++     * host-visible system memory type, then any system memory type. */
++    if (managed->prefer_shared)
+     {
+-        if (!(req.memoryRequirements.memoryTypeBits & (1u << i))) continue;
+-        if (!(physical_device->memory_properties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) continue;
+-        mem_type_index = i;
+-        break;
++        const VkPhysicalDeviceMemoryProperties *props = &device->physical_device->memory_properties;
++        uint32_t bits = req.memoryRequirements.memoryTypeBits;
++
++        mem_type_index = managed_find_memory_type( device, bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, TRUE );
++        if (mem_type_index == ~0u || (props->memoryTypes[mem_type_index].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
++            mem_type_index = managed_find_memory_type( device, bits, 0, TRUE );
++        /* Still device-local on a GPU that has a system memory heap means VRAM.
++         * Integrated GPUs only have device-local heaps, which are system memory. */
++        for (i = 0; i < props->memoryHeapCount; i++)
++            if (!(props->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) break;
++        if (i < props->memoryHeapCount && mem_type_index != ~0u &&
++            (props->memoryTypes[mem_type_index].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
++            WARN( "no system memory type for a cross-GPU image, the compositor may fail to import it\n" );
+     }
+     if (mem_type_index == ~0u)
+-    {
+-        /* fall back to any supported type */
+-        for (i = 0; i < physical_device->memory_properties.memoryTypeCount; i++)
+-            if (req.memoryRequirements.memoryTypeBits & (1u << i)) { mem_type_index = i; break; }
+-    }
++        mem_type_index = managed_find_memory_type( device, req.memoryRequirements.memoryTypeBits, 0, FALSE );
+     if (mem_type_index == ~0u) { res = VK_ERROR_OUT_OF_DEVICE_MEMORY; goto failed; }
+ 
+     dedicated.image = image->image;
+@@ -4886,6 +4927,7 @@ static VkResult managed_swapchain_create( struct vulkan_device *device, struct s
+     managed->format = create_info->imageFormat;
+     managed->fourcc = fourcc;
+     managed->layout = layout;
++    managed->prefer_shared = !!(caps_flags & HWND_DMABUF_HOST_CAP_CROSS_DEVICE);
+     /* If the chosen fourcc is the opaque X-variant, tell the compositor to ignore
+      * alpha. Otherwise leave alpha as straight. */
+     managed->alpha_mode = (fourcc == vk_format_to_drm_fourcc( create_info->imageFormat, TRUE ))
+diff --git a/dlls/winewayland.drv/vulkan.c b/dlls/winewayland.drv/vulkan.c
+index ad8aea2bf65..ca024ce7c17 100644
+--- a/dlls/winewayland.drv/vulkan.c
++++ b/dlls/winewayland.drv/vulkan.c
+@@ -260,6 +260,9 @@ static UINT wayland_vulkan_get_hwnd_dmabuf_caps(HWND hwnd, void *caps_ptr, void
+         count++;
+ 
+     memset(caps, 0, sizeof(*caps));
++    caps->main_pci_address = process_wayland.dmabuf_main_pci_address;
++    caps->main_device_major = process_wayland.dmabuf_main_device_major;
++    caps->main_device_minor = process_wayland.dmabuf_main_device_minor;
+     wl_list_for_each(entry, &process_wayland.dmabuf_formats, link)
+     {
+         if (copied >= max_format_modifiers)
+diff --git a/dlls/winewayland.drv/wayland.c b/dlls/winewayland.drv/wayland.c
+index ef950f17534..1090ba24801 100644
+--- a/dlls/winewayland.drv/wayland.c
++++ b/dlls/winewayland.drv/wayland.c
+@@ -31,7 +31,9 @@
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <stdio.h>
+ #include <sys/mman.h>
++#include <sys/sysmacros.h>
+ #include <unistd.h>
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(waylanddrv);
+@@ -241,6 +243,9 @@ static void zwp_linux_dmabuf_feedback_v1_handle_done(void *data,
+     }
+ 
+     pthread_mutex_lock(&process_wayland.dmabuf_mutex);
++    process_wayland.dmabuf_main_pci_address = state->main_pci_address;
++    process_wayland.dmabuf_main_device_major = state->main_device_major;
++    process_wayland.dmabuf_main_device_minor = state->main_device_minor;
+     wayland_dmabuf_clear_format_list(&process_wayland.dmabuf_formats);
+     wl_list_for_each_safe(entry, next, &state->pending_formats, link)
+     {
+@@ -293,9 +298,29 @@ static void zwp_linux_dmabuf_feedback_v1_handle_format_table(void *data,
+     munmap(map, size);
+ }
+ 
++/* Remember the PCI address of the compositor's GPU, so producers rendering on
++ * another GPU can keep the buffers they share out of their VRAM. */
+ static void zwp_linux_dmabuf_feedback_v1_handle_main_device(void *data,
+         struct zwp_linux_dmabuf_feedback_v1 *feedback, struct wl_array *device)
+ {
++    struct wayland_dmabuf_feedback *state = data;
++    unsigned int domain, bus, slot, function;
++    char path[64], link[256], *name;
++    dev_t main_device;
++    ssize_t len;
++
++    state->main_pci_address = state->main_device_major = state->main_device_minor = 0;
++    if (device->size != sizeof(main_device)) return;
++    memcpy(&main_device, device->data, sizeof(main_device));
++    state->main_device_major = major(main_device);
++    state->main_device_minor = minor(main_device);
++    snprintf(path, sizeof(path), "/sys/dev/char/%u:%u/device", major(main_device), minor(main_device));
++    if ((len = readlink(path, link, sizeof(link) - 1)) <= 0) return;
++    link[len] = 0;
++    name = strrchr(link, '/') ? strrchr(link, '/') + 1 : link;
++    if (sscanf(name, "%x:%x:%x.%x", &domain, &bus, &slot, &function) != 4) return;
++    state->main_pci_address = domain << 16 | bus << 8 | slot << 3 | function;
++    TRACE("compositor GPU %u:%u, PCI %s\n", major(main_device), minor(main_device), name);
+ }
+ 
+ static void zwp_linux_dmabuf_feedback_v1_handle_tranche_done(void *data,
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 6c25021ebac..c980f8924e4 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -283,6 +283,9 @@ struct wayland_dmabuf_feedback
+     struct wl_list pending_formats;
+     uint32_t tranche_index;
+     uint32_t tranche_flags;
++    unsigned int main_pci_address;
++    unsigned int main_device_major;
++    unsigned int main_device_minor;
+     BOOL valid;
+ };
+ 
+@@ -302,6 +305,9 @@ struct wayland
+     struct zwp_linux_dmabuf_v1 *zwp_linux_dmabuf_v1;
+     struct wayland_dmabuf_feedback dmabuf_default_feedback;
+     struct wl_list dmabuf_formats;
++    unsigned int dmabuf_main_pci_address;
++    unsigned int dmabuf_main_device_major;
++    unsigned int dmabuf_main_device_minor;
+     pthread_mutex_t dmabuf_mutex;
+     struct wp_fractional_scale_manager_v1 *wp_fractional_scale_manager_v1;
+     struct zwp_pointer_constraints_v1 *zwp_pointer_constraints_v1;
+diff --git a/include/wine/hwnd_dmabuf.h b/include/wine/hwnd_dmabuf.h
+index 0d7f10a87f1..7e94e48e21e 100644
+--- a/include/wine/hwnd_dmabuf.h
++++ b/include/wine/hwnd_dmabuf.h
+@@ -14,6 +14,9 @@
+ #define HWND_DMABUF_ALPHA_MODE_IGNORE          3
+ 
+ #define HWND_DMABUF_HOST_CAP_CONSUMER_STATE    0x00000001
++/* win32u-internal: the producer renders on another GPU than the compositor.
++ * Same value as in nanomatters/wine-salkim, to avoid aliasing on backports. */
++#define HWND_DMABUF_HOST_CAP_CROSS_DEVICE      0x00000008
+ 
+ enum hwnd_dmabuf_wake_flags
+ {
+@@ -46,6 +49,9 @@ typedef struct
+ {
+     unsigned int     format_modifier_count;
+     unsigned int     flags;
++    unsigned int     main_pci_address; /* compositor GPU: domain << 16 | bus << 8 | devfn, 0 if unknown */
++    unsigned int     main_device_major; /* compositor GPU DRM node, 0:0 if unknown */
++    unsigned int     main_device_minor;
+ } hwnd_dmabuf_host_caps_t;
+ 
+ #define HWND_DMABUF_TRANCHE_FLAG_SCANOUT       0x1
+-- 
+2.43.0
+

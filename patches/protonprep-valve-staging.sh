@@ -1054,6 +1054,10 @@ apply_all_in_dir() {
     echo "WINE: -WINEWAYLAND- don't map a minimized window with a hidden owner (#1098: KWin brought Vermintide 2's launcher and Play button back over the game)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-dont-map-a-minimized-window-with-a-hidden-owner.patch"
 
+    # Hybrid GPUs (Wine-Wayland): cross-process windows handed the iGPU compositor dma-bufs in the dGPU's VRAM, which it cannot map; gnome-shell aborted
+    echo "WINE: -WINEWAYLAND- keep cross-GPU hwnd dma-bufs out of VRAM (hybrid laptops: GNOME crashed when Autodesk Fusion opened a drawing)"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-winewayland-keep-cross-gpu-hwnd-dmabufs-out-of-vram.patch"
+
     # stands in for upstream Wine 87997d30 ("opengl32: Unset current context on thread detach", Wine 11.12), drop once Valve's tree has it
     echo "WINE: -OPENGL32- release the current context of an exiting thread (#1093: Autodesk Fusion's 3D views froze after a worker thread exited with the shared context current)"
     apply_patch "../patches/wine-hotfixes/pending/opengl32-release-the-current-context-of-an-exiting-thread.patch"
