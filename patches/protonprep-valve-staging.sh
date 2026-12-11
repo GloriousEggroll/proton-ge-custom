@@ -1092,6 +1092,11 @@ apply_all_in_dir() {
     apply_patch "../patches/wine-hotfixes/pending/shell32-fix-do-new-folder-error-handling.patch"
     apply_patch "../patches/wine-hotfixes/pending/comdlg32-itemdlg-address-box-and-toolbar.patch"
 
+    # File dialogs: fix defensive helper bugs in comdlg32 and add opt-in PROTON_USE_VISTA_FILE_DIALOG=1 routing from GetOpenFileName/GetSaveFileName to IFileDialog
+    echo "WINE: -PENDING- comdlg32: fix file dialog helper crashes/leaks and add opt-in Vista file dialog routing"
+    apply_patch "../patches/wine-hotfixes/pending/comdlg32-fix-file-dialog-helper-crashes-and-leaks.patch"
+    apply_patch "../patches/wine-hotfixes/pending/comdlg32-opt-in-vista-file-dialog.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
