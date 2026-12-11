@@ -1,0 +1,86 @@
+From: Alexandre Derumier <aderumier@gmail.com>
+Subject: [PATCH] mfreadwrite: Set a new output type on the stream's video processor.
+
+SetCurrentMediaType() destroyed the stream's transforms and created new
+ones for any output type change. Attributes the application had set on
+the old transforms were lost:
+
+Unity's WindowsVideoMedia (Unity 2019.3, Master Sniper) gets the video
+processor with GetServiceForStream(), sets MF_SA_D3D11_SHARED_WITHOUT_MUTEX
+and MF_SA_D3D11_BINDFLAGS on its output stream attributes, reads a few
+frames, then sets an ARGB32 output type with a 1:1 pixel aspect ratio.
+With the recreated processor:
+
+- it reads MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT from the processor
+  attributes, which the reader only sets when the transform first
+  outputs a sample: "Get video transform output sample count / Attribute
+  is not found" (MF_E_ATTRIBUTENOTFOUND);
+- the output textures are no longer shared, IDXGIResource::GetSharedHandle
+  gives NULL and the video stays black.
+
+Like Windows, set the type on the existing video processor when it
+accepts it, and only recreate the transforms otherwise.
+
+diff --git a/dlls/mfreadwrite/reader.c b/dlls/mfreadwrite/reader.c
+--- a/dlls/mfreadwrite/reader.c
++++ b/dlls/mfreadwrite/reader.c
+@@ -2946,6 +2946,48 @@
+     return type_set ? S_OK : S_FALSE;
+ }
+ 
++/* Like Windows, an output type change the stream's video processor accepts is set on it, keeping
++ * the transforms: an application may have set attributes on them, such as the D3D11 output
++ * texture flags (MF_SA_D3D11_SHARED_WITHOUT_MUTEX on Unity's WindowsVideoMedia output stream
++ * attributes), which new transforms would not have. */
++static HRESULT source_reader_set_video_processor_output_type(struct source_reader *reader, DWORD index,
++        IMFMediaType *type)
++{
++    struct media_stream *stream = &reader->streams[index];
++    struct transform_entry *entry;
++    IMFMediaType *media_type;
++    struct list *ptr;
++    DWORD flags;
++    HRESULT hr;
++
++    if (!(ptr = list_tail(&stream->transforms)))
++        return S_FALSE;
++    entry = LIST_ENTRY(ptr, struct transform_entry, entry);
++    if (!IsEqualGUID(&entry->category, &MFT_CATEGORY_VIDEO_PROCESSOR))
++        return S_FALSE;
++
++    if (FAILED(IMFMediaType_IsEqual(type, stream->current, &flags)) || !(flags & MF_MEDIATYPE_EQUAL_MAJOR_TYPES)
++            || (flags & MF_MEDIATYPE_EQUAL_FORMAT_DATA))
++        return S_FALSE;
++
++    if (FAILED(hr = IMFTransform_SetOutputType(entry->transform, 0, type, 0)))
++    {
++        TRACE("Video processor output type not accepted, hr %#lx, recreating the transforms.\n", hr);
++        return S_FALSE;
++    }
++
++    transform_entry_release_allocator(entry);
++    if (SUCCEEDED(IMFTransform_GetOutputCurrentType(entry->transform, 0, &media_type)))
++    {
++        IMFMediaType_CopyAllItems(media_type, (IMFAttributes *)stream->current);
++        IMFMediaType_Release(media_type);
++    }
++    else
++        IMFMediaType_CopyAllItems(type, (IMFAttributes *)stream->current);
++
++    return S_OK;
++}
++
+ static BOOL source_reader_allow_video_processor(struct source_reader *reader, BOOL *advanced)
+ {
+     UINT32 value;
+@@ -3302,7 +3344,9 @@
+ 
+     EnterCriticalSection(&reader->cs);
+ 
+-    hr = source_reader_set_compatible_media_type(reader, index, output_type);
++    hr = source_reader_set_video_processor_output_type(reader, index, output_type);
++    if (hr == S_FALSE)
++        hr = source_reader_set_compatible_media_type(reader, index, output_type);
+     if (hr == S_FALSE)
+         hr = source_reader_create_decoder_for_stream(reader, index, output_type);
+ 
