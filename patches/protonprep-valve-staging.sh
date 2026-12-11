@@ -1083,6 +1083,10 @@ apply_all_in_dir() {
     echo "WINE: -X11- winex11: sync lock key toggles when a window gains focus (StarCraft II ignored control group double-taps when NumLock was on at launch)"
     apply_patch "../patches/wine-hotfixes/pending/winex11-sync-lock-toggles-on-keymapnotify.patch"
 
+    # Negative lookups in large directories on case-sensitive FS scanned readdir() twice (once for <name>, once for reparse point <name>?)
+    echo "WINE: -NTDLL- check reparse point suffix in a single find_file_in_dir pass (halves readdir scans on missing lookups in large directories)"
+    apply_patch "../patches/wine-hotfixes/pending/ntdll-single-pass-reparse-lookup.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
