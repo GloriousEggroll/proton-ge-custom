@@ -1,0 +1,1441 @@
+From 29fb0bec79cb31e5bd45a857f872c3e1608d32a0 Mon Sep 17 00:00:00 2001
+From: Vladyslav Karpenko <46854131+Vladkarok@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 10:16:26 +0100
+Subject: [PATCH 2/2] comdlg32: Route GetOpenFileName/GetSaveFileName to
+ IFileDialog when PROTON_USE_VISTA_FILE_DIALOG=1
+
+Add an opt-in path that routes standard Explorer-style GetOpenFileName and
+GetSaveFileName calls to Wine's Vista-style IFileDialog when the environment
+variable PROTON_USE_VISTA_FILE_DIALOG is set to 1.
+
+When the variable is unset or set to any value other than 1, the routing
+helper returns immediately and classic dialogs and direct IFileDialog callers
+keep their existing behavior.
+
+When enabled:
+- Standard Explorer-style Open/Save calls without hooks, custom templates, or
+  OFN_ENABLEINCLUDENOTIFY are handled by COMDLG32_CreateOFNItemDialog() in a
+  new self-contained filedlg_item.c adapter.
+- Legacy callers (non-OFN_EXPLORER, hooks, custom templates, include-notify,
+  or unsupported struct sizes) fall back automatically to the classic dialog.
+- OFN-specific behavior (filter/default extension matching, single-select
+  quoted filename handling, cross-folder multi-select rejection, read-only
+  split-button width adjustment, and balanced OleUninitialize) is gated on
+  FileDialogImpl.ofn_mode so direct IFileDialog callers remain unchanged.
+- Callers already initialized in a multithreaded COM apartment run the item
+  dialog on a dedicated STA helper thread that preserves owner window state,
+  propagates CommDlgExtendedError, and cancels cleanly on WM_QUIT.
+---
+ dlls/comdlg32/Makefile.in      |   1 +
+ dlls/comdlg32/cdlg.h           |   3 +
+ dlls/comdlg32/comdlg32.rc      |   2 +
+ dlls/comdlg32/filedlg.c        |  27 +-
+ dlls/comdlg32/filedlg_item.c   | 945 +++++++++++++++++++++++++++++++++
+ dlls/comdlg32/filedlgbrowser.h |   4 +
+ dlls/comdlg32/itemdlg.c        | 202 ++++++-
+ 7 files changed, 1147 insertions(+), 37 deletions(-)
+ create mode 100644 dlls/comdlg32/filedlg_item.c
+
+diff --git a/dlls/comdlg32/Makefile.in b/dlls/comdlg32/Makefile.in
+index 68156879..b7a8e560 100644
+--- a/dlls/comdlg32/Makefile.in
++++ b/dlls/comdlg32/Makefile.in
+@@ -12,6 +12,7 @@ SOURCES = \
+ 	filedlg.c \
+ 	filedlg31.c \
+ 	filedlg_complete.c \
++	filedlg_item.c \
+ 	filedlgbrowser.c \
+ 	finddlg.c \
+ 	fontdlg.c \
+diff --git a/dlls/comdlg32/cdlg.h b/dlls/comdlg32/cdlg.h
+index dfb5ba6e..ff9b3fc5 100644
+--- a/dlls/comdlg32/cdlg.h
++++ b/dlls/comdlg32/cdlg.h
+@@ -171,6 +171,7 @@ typedef struct {
+ /* Constructors */
+ HRESULT FileOpenDialog_Constructor(IUnknown *pUnkOuter, REFIID riid, void **ppv);
+ HRESULT FileSaveDialog_Constructor(IUnknown *pUnkOuter, REFIID riid, void **ppv);
++HRESULT COMDLG32_CreateOFNItemDialog(BOOL save, IFileDialog **dialog);
+ 
+ /* Shared helper functions */
+ BOOL COMDLG32_GetCanonicalPath(PCIDLIST_ABSOLUTE pidlAbsCurrent, LPWSTR lpstrFile, LPWSTR lpstrPathAndFile);
+@@ -178,6 +179,8 @@ int FILEDLG95_ValidatePathAction(LPWSTR lpstrPathAndFile, IShellFolder **ppsf,
+                                  HWND hwnd, DWORD flags, BOOL isSaveDlg, int defAction);
+ int COMDLG32_SplitFileNames(LPWSTR lpstrEdit, UINT nStrLen, LPWSTR *lpstrFileList, UINT *sizeUsed);
+ void FILEDLG95_OnOpenMessage(HWND hwnd, int idCaption, int idText);
++void FILEDLG95_MRU_load_filename(LPWSTR stored_path);
++void FILEDLG95_MRU_save_filename(LPCWSTR filename);
+ void COMDLG32_FileNameAutoComplete(HWND control, PCIDLIST_ABSOLUTE folder, BOOL dirs_only);
+ void COMDLG32_FileNameAutoCompleteFolder(HWND control, PCIDLIST_ABSOLUTE folder);
+ 
+diff --git a/dlls/comdlg32/comdlg32.rc b/dlls/comdlg32/comdlg32.rc
+index 2ad88234..d20e83e0 100644
+--- a/dlls/comdlg32/comdlg32.rc
++++ b/dlls/comdlg32/comdlg32.rc
+@@ -50,6 +50,8 @@ STRINGTABLE
+     IDS_VIEW_MENU        "View"
+     IDS_LARGEICONS       "Lar&ge Icons"
+     IDS_SMALLICONS       "S&mall Icons"
++    IDS_OPEN_BUTTON      "&Open"
++    IDS_OPEN_READONLY    "Open as &read-only"
+ }
+ 
+ STRINGTABLE
+diff --git a/dlls/comdlg32/filedlg.c b/dlls/comdlg32/filedlg.c
+index 48070f39..5a2e24df 100644
+--- a/dlls/comdlg32/filedlg.c
++++ b/dlls/comdlg32/filedlg.c
+@@ -187,9 +187,7 @@ static int     FILEDLG95_LOOKIN_RemoveMostExpandedItem(HWND hwnd);
+ static void    FILEDLG95_LOOKIN_Clean(HWND hwnd);
+ 
+ /* Functions for dealing with the most-recently-used registry keys */
+-static void FILEDLG95_MRU_load_filename(LPWSTR stored_path);
+ static WCHAR FILEDLG95_MRU_get_slot(LPCWSTR module_name, LPWSTR stored_path, PHKEY hkey_ret);
+-static void FILEDLG95_MRU_save_filename(LPCWSTR filename);
+ 
+ /* Miscellaneous tool functions */
+ static HRESULT GetName(LPSHELLFOLDER lpsf, LPITEMIDLIST pidl,DWORD dwFlags,LPWSTR lpstrFileName);
+@@ -574,26 +572,35 @@ static BOOL GetFileDialog95(FileOpenDlgInfos *info, UINT dlg_type)
+ {
+     WCHAR *current_dir = NULL;
+     unsigned int i;
+-    BOOL ret;
+-
+-    /* save current directory */
+-    current_dir = save_current_dir(info);
++    BOOL ret, used_item_dialog = FALSE;
+ 
+     switch (dlg_type)
+     {
+     case OPEN_DIALOG:
++        if (FILEDLG95_ShowItemDialog(info, FALSE, &ret))
++        {
++            used_item_dialog = TRUE;
++            break;
++        }
++        current_dir = save_current_dir(info);
+         ret = GetFileName95(info);
+         break;
+     case SAVE_DIALOG:
+         info->DlgInfos.dwDlgProp |= FODPROP_SAVEDLG;
++        if (FILEDLG95_ShowItemDialog(info, TRUE, &ret))
++        {
++            used_item_dialog = TRUE;
++            break;
++        }
++        current_dir = save_current_dir(info);
+         ret = GetFileName95(info);
+         break;
+     default:
+         ret = FALSE;
+     }
+ 
+-    /* set the lpstrFileTitle */
+-    if (ret && info->ofnInfos->lpstrFile && info->ofnInfos->lpstrFileTitle)
++    /* set the lpstrFileTitle (item dialog path populates lpstrFileTitle directly) */
++    if (!used_item_dialog && ret && info->ofnInfos->lpstrFile && info->ofnInfos->lpstrFileTitle)
+     {
+         if (info->unicode)
+         {
+@@ -2409,7 +2416,7 @@ static WCHAR FILEDLG95_MRU_get_slot(LPCWSTR module_name, LPWSTR stored_path, PHK
+ }
+ 
+ /* save the given filename as most-recently-used path for this module */
+-static void FILEDLG95_MRU_save_filename(LPCWSTR filename)
++void FILEDLG95_MRU_save_filename(LPCWSTR filename)
+ {
+     WCHAR module_path[MAX_PATH], *module_name, slot, slot_name[2] = {0};
+     LONG ret;
+@@ -2508,7 +2515,7 @@ static void FILEDLG95_MRU_save_filename(LPCWSTR filename)
+ }
+ 
+ /* load the most-recently-used path for this module */
+-static void FILEDLG95_MRU_load_filename(LPWSTR stored_path)
++void FILEDLG95_MRU_load_filename(LPWSTR stored_path)
+ {
+     WCHAR module_path[MAX_PATH], *module_name;
+ 
+diff --git a/dlls/comdlg32/filedlg_item.c b/dlls/comdlg32/filedlg_item.c
+new file mode 100644
+index 00000000..cf883cfa
+--- /dev/null
++++ b/dlls/comdlg32/filedlg_item.c
+@@ -0,0 +1,945 @@
++/*
++ * Opt-in GetOpenFileName and GetSaveFileName routing through IFileDialog
++ *
++ * When PROTON_USE_VISTA_FILE_DIALOG=1 is set, calls that do not customize the
++ * dialog with a hook, template, Help button, OFN_CREATEPROMPT, or Win3.1
++ * space-delimited multiselect use the Vista+ item dialog (IFileDialog).
++ * OPENFILENAME fields are mapped to the dialog and the result is written back
++ * the way the Explorer-style dialog does it.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include <limits.h>
++#include <stdarg.h>
++#include <stdlib.h>
++
++#define COBJMACROS
++
++#include "windef.h"
++#include "winbase.h"
++#include "winreg.h"
++#include "wingdi.h"
++#include "winuser.h"
++#include "objbase.h"
++#include "commdlg.h"
++#include "cderr.h"
++#include "shlobj.h"
++#include "shobjidl.h"
++#include "shlwapi.h"
++#include "wine/debug.h"
++
++#include "cdlg.h"
++#include "filedlgbrowser.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(commdlg);
++
++#define IDC_OPEN_DROPDOWN   0x100
++#define OPEN_ITEM_NORMAL    0
++#define OPEN_ITEM_READONLY  1
++
++static const WCHAR first_folder_key[] = L"Software\\Wine\\FileDialog\\FirstFolder";
++
++static BOOL vista_dialog_enabled(void)
++{
++    WCHAR val[4];
++
++    return GetEnvironmentVariableW(L"PROTON_USE_VISTA_FILE_DIALOG", val, ARRAY_SIZE(val)) == 1
++            && val[0] == '1';
++}
++
++static BOOL use_item_dialog(const FileOpenDlgInfos *info)
++{
++    DWORD flags;
++
++    if (!vista_dialog_enabled())
++        return FALSE;
++
++    flags = info->ofnInfos->Flags;
++
++    /* the item dialog cannot host custom hooks/templates, Win3.1 multiselect or FOS_CREATEPROMPT */
++    if (flags & (OFN_ENABLEHOOK | OFN_ENABLETEMPLATE | OFN_ENABLETEMPLATEHANDLE
++            | OFN_SHOWHELP | OFN_CREATEPROMPT))
++        return FALSE;
++    if ((flags & OFN_ALLOWMULTISELECT) && !(flags & OFN_EXPLORER))
++        return FALSE;
++    return TRUE;
++}
++
++static BOOL get_exe_name(WCHAR *buf, DWORD len)
++{
++    WCHAR module_path[MAX_PATH];
++    const WCHAR *name;
++    DWORD n;
++
++    n = GetModuleFileNameW(NULL, module_path, ARRAY_SIZE(module_path));
++    if (!n || n >= ARRAY_SIZE(module_path))
++        return FALSE;
++    name = (name = wcsrchr(module_path, '\\')) ? name + 1 : module_path;
++    lstrcpynW(buf, name, len);
++    return buf[0] != 0;
++}
++
++/* Resolve relative paths and strip trailing separators on non-root directories
++ * so "C:\foo", "C:\foo\" and relative equivalents compare equal. */
++static void normalize_dir_key(const WCHAR *src, WCHAR *dst, DWORD dst_len)
++{
++    WCHAR full[MAX_PATH];
++    DWORD n;
++    int len;
++
++    n = GetFullPathNameW(src, ARRAY_SIZE(full), full, NULL);
++    lstrcpynW(dst, (n > 0 && n < ARRAY_SIZE(full)) ? full : src, dst_len);
++    len = lstrlenW(dst);
++    while (len > 1 && (dst[len - 1] == '\\' || dst[len - 1] == '/') && dst[len - 2] != ':')
++        dst[--len] = 0;
++}
++
++static BOOL get_last_folder(WCHAR *folder)
++{
++    folder[0] = 0;
++    FILEDLG95_MRU_load_filename(folder);
++    /* Normalize legacy 2-char drive roots ("C:") saved by older Wine MRU writers */
++    if (folder[0] && folder[1] == ':' && !folder[2])
++    {
++        folder[2] = '\\';
++        folder[3] = 0;
++    }
++    return folder[0] && PathIsDirectoryW(folder);
++}
++
++static void save_last_folder(const WCHAR *file)
++{
++    if (!file || !wcsrchr(file, '\\')) return;
++    FILEDLG95_MRU_save_filename(file);
++}
++
++/* Open the folder used last instead of lpstrInitialDir when an application
++ * passes the same lpstrInitialDir it passed the first time, so a fixed initial
++ * folder does not force the user to browse every time. */
++static BOOL use_last_folder(const WCHAR *initdir, WCHAR *folder)
++{
++    WCHAR exe_name[MAX_PATH], first[MAX_PATH], norm_init[MAX_PATH], norm_first[MAX_PATH];
++    DWORD size = sizeof(first);
++    LSTATUS ret;
++
++    if (!initdir || !*initdir || !get_exe_name(exe_name, ARRAY_SIZE(exe_name)))
++        return FALSE;
++
++    normalize_dir_key(initdir, norm_init, ARRAY_SIZE(norm_init));
++    ret = RegGetValueW(HKEY_CURRENT_USER, first_folder_key, exe_name, RRF_RT_REG_SZ, NULL, first, &size);
++    if (ret == ERROR_FILE_NOT_FOUND)
++    {
++        RegSetKeyValueW(HKEY_CURRENT_USER, first_folder_key, exe_name, REG_SZ,
++                norm_init, (lstrlenW(norm_init) + 1) * sizeof(WCHAR));
++        return FALSE;
++    }
++    if (ret != ERROR_SUCCESS) return FALSE;
++    normalize_dir_key(first, norm_first, ARRAY_SIZE(norm_first));
++    return !lstrcmpiW(norm_first, norm_init) && get_last_folder(folder);
++}
++
++/* whether the current directory has non-directory files matching any filter pattern */
++static BOOL current_dir_has_files(const WCHAR *filter)
++{
++    WIN32_FIND_DATAW data;
++    WCHAR pattern[MAX_PATH];
++    const WCHAR *p, *semi, *start, *end;
++    HANDLE find;
++
++    for (; filter && *filter; filter += lstrlenW(filter) + 1)
++    {
++        filter += lstrlenW(filter) + 1; /* skip the description */
++        if (!*filter) break;
++        for (p = filter; *p; p = semi ? semi + 1 : end)
++        {
++            size_t len;
++
++            semi = wcschr(p, ';');
++            end = semi ? semi : p + lstrlenW(p);
++            start = p;
++            while (start < end && (*start == ' ' || *start == '\t')) start++;
++            while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
++            len = end - start;
++            if (!len || len >= ARRAY_SIZE(pattern)) continue;
++            memcpy(pattern, start, len * sizeof(WCHAR));
++            pattern[len] = 0;
++
++            if ((find = FindFirstFileW(pattern, &data)) != INVALID_HANDLE_VALUE)
++            {
++                BOOL found = FALSE;
++                do
++                {
++                    if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
++                    {
++                        found = TRUE;
++                        break;
++                    }
++                } while (FindNextFileW(find, &data));
++                FindClose(find);
++                if (found) return TRUE;
++            }
++        }
++    }
++    return FALSE;
++}
++
++/*
++ * Resolve the initial folder and filename:
++ *  1. explicit folder component of lpstrFile (prioritized over MRU so callers
++ *     that pre-populate a full path still land in that folder)
++ *  2. last used folder (when lpstrInitialDir is absent or matches FirstFolder)
++ *  3. lpstrInitialDir
++ *  4. current directory, if it contains files matching the filter
++ *  5. Documents
++ */
++static void resolve_initial_location(const WCHAR *filename, const WCHAR *initdir,
++        const WCHAR *filter, WCHAR **folder, WCHAR **name)
++{
++    WCHAR path[MAX_PATH], last[MAX_PATH], *file_part = NULL;
++    BOOL has_initdir = initdir && *initdir;
++    DWORD n;
++
++    *folder = *name = NULL;
++
++    if (filename && *filename)
++    {
++        const WCHAR *p = filename;
++
++        while (*p == ' ' || *p == '\t') p++;
++        if (*p)
++        {
++            if (wcspbrk(filename, L"\\/:"))
++            {
++                n = GetFullPathNameW(filename, MAX_PATH, path, &file_part);
++                if (n > 0 && n < MAX_PATH)
++                {
++                    if (file_part)
++                    {
++                        *name = wcsdup(file_part);
++                        *file_part = 0;
++                    }
++                    if (PathIsDirectoryW(path)) *folder = wcsdup(path);
++                }
++            }
++            else *name = wcsdup(filename);
++        }
++    }
++
++    if (*folder) return;
++
++    if (has_initdir ? use_last_folder(initdir, last) : get_last_folder(last))
++    {
++        *folder = wcsdup(last);
++        return;
++    }
++
++    if (has_initdir && (n = GetFullPathNameW(initdir, MAX_PATH, path, NULL)) > 0 && n < MAX_PATH
++            && PathFileExistsW(path))
++    {
++        if (!PathIsDirectoryW(path)) PathRemoveFileSpecW(path);
++        *folder = wcsdup(path);
++        return;
++    }
++
++    if (current_dir_has_files(filter) && (n = GetCurrentDirectoryW(MAX_PATH, path)) > 0 && n < MAX_PATH)
++        *folder = wcsdup(path);
++    else if (SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 0, path) == S_OK)
++        *folder = wcsdup(path);
++}
++
++/* Preserves NULL vs L"" distinction: NULL = never append extension,
++ * L"" = append concrete filter extension, L".png" -> L"png". */
++static const WCHAR *normalize_defext(const WCHAR *defext)
++{
++    if (!defext) return NULL;
++    if (*defext == '.') defext++;
++    return defext;
++}
++
++/* Check whether customfilter holds a complete "title\0spec\0" pair.
++ * If bounded is TRUE, scan within max_chars (0 rejects the custom filter). */
++static BOOL has_valid_custom_filter(const WCHAR *custom, BOOL bounded, DWORD max_chars)
++{
++    size_t title_len, spec_off;
++
++    if (!custom || !*custom) return FALSE;
++    if (!bounded) return custom[lstrlenW(custom) + 1] != 0;
++    if (!max_chars) return FALSE;
++
++    title_len = wcsnlen(custom, max_chars);
++    if (title_len >= max_chars) return FALSE;
++    spec_off = title_len + 1;
++    if (spec_off >= max_chars || !custom[spec_off]) return FALSE;
++    return wcsnlen(custom + spec_off, max_chars - spec_off) < max_chars - spec_off;
++}
++
++/* "name\0spec\0...\0\0" into filter specs; the specs point into the strings */
++static COMDLG_FILTERSPEC *parse_filters(const WCHAR *custom, BOOL custom_bounded, DWORD max_custom,
++        const WCHAR *filter, UINT *count, BOOL *has_custom)
++{
++    COMDLG_FILTERSPEC *specs;
++    const WCHAR *p, *spec;
++    UINT n = 0;
++
++    *count = 0;
++    *has_custom = has_valid_custom_filter(custom, custom_bounded, max_custom);
++    for (p = filter; p && *p; )
++    {
++        spec = p + lstrlenW(p) + 1;
++        if (!*spec) break; /* a name without a spec ends the list */
++        n++;
++        p = spec + lstrlenW(spec) + 1;
++    }
++    if (*has_custom) n++;
++    if (!n || !(specs = calloc(n, sizeof(*specs)))) return NULL;
++
++    if (*has_custom)
++    {
++        specs[*count].pszName = custom;
++        specs[(*count)++].pszSpec = custom + lstrlenW(custom) + 1;
++    }
++    for (p = filter; p && *p; )
++    {
++        spec = p + lstrlenW(p) + 1;
++        if (!*spec) break;
++        specs[*count].pszName = p;
++        specs[(*count)++].pszSpec = spec;
++        p = spec + lstrlenW(spec) + 1;
++    }
++    return specs;
++}
++
++static void set_initial_folder(IFileDialog *dialog, const WCHAR *folder)
++{
++    IShellItem *item;
++
++    if (folder && SUCCEEDED(SHCreateItemFromParsingName(folder, NULL, &IID_IShellItem, (void **)&item)))
++    {
++        IFileDialog_SetFolder(dialog, item);
++        IShellItem_Release(item);
++    }
++}
++
++static void add_readonly_choice(IFileDialogCustomize *custom, BOOL initial_readonly)
++{
++    WCHAR open[64], readonly[64];
++
++    LoadStringW(COMDLG32_hInstance, IDS_OPEN_BUTTON, open, ARRAY_SIZE(open));
++    LoadStringW(COMDLG32_hInstance, IDS_OPEN_READONLY, readonly, ARRAY_SIZE(readonly));
++    IFileDialogCustomize_EnableOpenDropDown(custom, IDC_OPEN_DROPDOWN);
++    if (initial_readonly)
++    {
++        IFileDialogCustomize_AddControlItem(custom, IDC_OPEN_DROPDOWN, OPEN_ITEM_READONLY, readonly);
++        IFileDialogCustomize_AddControlItem(custom, IDC_OPEN_DROPDOWN, OPEN_ITEM_NORMAL, open);
++    }
++    else
++    {
++        IFileDialogCustomize_AddControlItem(custom, IDC_OPEN_DROPDOWN, OPEN_ITEM_NORMAL, open);
++        IFileDialogCustomize_AddControlItem(custom, IDC_OPEN_DROPDOWN, OPEN_ITEM_READONLY, readonly);
++    }
++}
++
++static void free_result_paths(WCHAR **paths, UINT count)
++{
++    UINT i;
++
++    for (i = 0; i < count; i++) CoTaskMemFree(paths[i]);
++    free(paths);
++}
++
++/* File system paths of all chosen items; fails the whole result if any item
++ * cannot be resolved to a filesystem path. */
++static WCHAR **get_result_paths(IFileDialog *dialog, BOOL multi, UINT *count)
++{
++    IFileOpenDialog *open_dialog;
++    IShellItemArray *array = NULL;
++    IShellItem *item;
++    WCHAR **paths = NULL;
++    DWORD n = 0, i;
++
++    *count = 0;
++    if (multi && SUCCEEDED(IFileDialog_QueryInterface(dialog, &IID_IFileOpenDialog, (void **)&open_dialog)))
++    {
++        if (FAILED(IFileOpenDialog_GetResults(open_dialog, &array))) array = NULL;
++        IFileOpenDialog_Release(open_dialog);
++    }
++
++    if (array)
++    {
++        if (SUCCEEDED(IShellItemArray_GetCount(array, &n)) && n && (paths = calloc(n, sizeof(*paths))))
++        {
++            for (i = 0; i < n; i++)
++            {
++                if (FAILED(IShellItemArray_GetItemAt(array, i, &item)))
++                {
++                    free_result_paths(paths, *count);
++                    paths = NULL;
++                    *count = 0;
++                    break;
++                }
++                if (FAILED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &paths[*count])))
++                {
++                    IShellItem_Release(item);
++                    free_result_paths(paths, *count);
++                    paths = NULL;
++                    *count = 0;
++                    break;
++                }
++                (*count)++;
++                IShellItem_Release(item);
++            }
++        }
++        IShellItemArray_Release(array);
++    }
++    else if (SUCCEEDED(IFileDialog_GetResult(dialog, &item)))
++    {
++        if ((paths = calloc(1, sizeof(*paths))) && SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &paths[0])))
++            *count = 1;
++        else
++        {
++            free(paths);
++            paths = NULL;
++        }
++        IShellItem_Release(item);
++    }
++    return paths;
++}
++
++static UINT parent_dir_len(const WCHAR *path)
++{
++    UINT dir_len = PathFindFileNameW(path) - path;
++    if (dir_len > 1 && path[dir_len - 1] == '\\' && path[dir_len - 2] != ':')
++        dir_len--;
++    return dir_len;
++}
++
++/*
++ * The result in lpstrFile: the full path (double-NUL terminated when
++ * OFN_ALLOWMULTISELECT is set), or for several files the common folder
++ * followed by the file names, each NUL terminated, ending with an empty
++ * string. Rejects cross-folder multi-selections so callers never open the
++ * wrong file. Returns the length including terminators, and the offsets of
++ * the (first) file name and of its extension.
++ */
++static WCHAR *build_result(WCHAR **paths, UINT count, BOOL double_nul, UINT *len, UINT *name_offset, UINT *ext_offset)
++{
++    WCHAR *result, *p, *ext;
++    UINT i, dir_len, str_len;
++    size_t total;
++
++    if (count == 1)
++    {
++        str_len = lstrlenW(paths[0]);
++        *len = str_len + (double_nul ? 2 : 1);
++        if (!(result = malloc((size_t)*len * sizeof(WCHAR)))) return NULL;
++        memcpy(result, paths[0], (size_t)(str_len + 1) * sizeof(WCHAR));
++        if (double_nul) result[str_len + 1] = 0;
++        *name_offset = PathFindFileNameW(result) - result;
++        ext = PathFindExtensionW(result);
++        *ext_offset = *ext ? ext - result + 1 : 0;
++        return result;
++    }
++
++    dir_len = parent_dir_len(paths[0]);
++    total = (size_t)dir_len + 1;
++    for (i = 0; i < count; i++)
++    {
++        UINT item_dir_len = parent_dir_len(paths[i]);
++        size_t name_len;
++
++        if (item_dir_len != dir_len || wcsncmp(paths[0], paths[i], dir_len))
++        {
++            WARN("multi-select items do not share a parent folder\n");
++            return NULL;
++        }
++        name_len = (size_t)lstrlenW(PathFindFileNameW(paths[i])) + 1;
++        if (total > (size_t)INT_MAX - name_len - 1) return NULL;
++        total += name_len;
++    }
++    total++;
++    if (total > (size_t)INT_MAX) return NULL;
++
++    *len = (UINT)total;
++    if (!(result = malloc(total * sizeof(WCHAR)))) return NULL;
++
++    memcpy(result, paths[0], (size_t)dir_len * sizeof(WCHAR));
++    p = result + dir_len;
++    *p++ = 0;
++    for (i = 0; i < count; i++)
++    {
++        lstrcpyW(p, PathFindFileNameW(paths[i]));
++        p += lstrlenW(p) + 1;
++    }
++    *p = 0;
++    *name_offset = dir_len + 1;
++    *ext_offset = 0;
++    return result;
++}
++
++static void store_file_title(FileOpenDlgInfos *info, const WCHAR *path, UINT count)
++{
++    OPENFILENAMEW *ofn = info->ofnInfos;
++
++    if (!ofn->lpstrFileTitle || !ofn->nMaxFileTitle) return;
++
++    if (info->unicode)
++    {
++        if (count == 1)
++            lstrcpynW(ofn->lpstrFileTitle, PathFindFileNameW(path), ofn->nMaxFileTitle);
++        else
++            ofn->lpstrFileTitle[0] = 0;
++    }
++    else
++    {
++        OPENFILENAMEA *ofna = (OPENFILENAMEA *)ofn;
++
++        if (count == 1)
++        {
++            int cap = ofna->nMaxFileTitle > (DWORD)INT_MAX ? INT_MAX : (int)ofna->nMaxFileTitle;
++            const WCHAR *title = PathFindFileNameW(path);
++            int n = WideCharToMultiByte(CP_ACP, 0, title, -1, ofna->lpstrFileTitle, cap, NULL, NULL);
++            if (!n)
++            {
++                if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && cap > 0)
++                    ofna->lpstrFileTitle[cap - 1] = 0;
++                else
++                    ofna->lpstrFileTitle[0] = 0;
++            }
++        }
++        else
++            ofna->lpstrFileTitle[0] = 0;
++    }
++}
++
++static BOOL store_result(FileOpenDlgInfos *info, const WCHAR *result, UINT len, UINT name_offset, UINT ext_offset)
++{
++    OPENFILENAMEW *ofn = info->ofnInfos;
++
++    if (info->unicode)
++    {
++        if (ofn->lpstrFile)
++        {
++            if (len > ofn->nMaxFile)
++            {
++                if (ofn->nMaxFile >= 1)
++                {
++                    WORD req = len > 0xffff ? 0xffff : (WORD)len;
++                    memcpy(ofn->lpstrFile, &req, sizeof(req));
++                }
++                COMDLG32_SetCommDlgExtendedError(FNERR_BUFFERTOOSMALL);
++                return FALSE;
++            }
++            memcpy(ofn->lpstrFile, result, (size_t)len * sizeof(WCHAR));
++        }
++        ofn->nFileOffset = name_offset > 0xffff ? 0xffff : (WORD)name_offset;
++        ofn->nFileExtension = ext_offset > 0xffff ? 0xffff : (WORD)ext_offset;
++    }
++    else
++    {
++        OPENFILENAMEA *ofna = (OPENFILENAMEA *)ofn;
++        int size = WideCharToMultiByte(CP_ACP, 0, result, len, NULL, 0, NULL, NULL);
++        int off, ext;
++
++        if (size <= 0)
++        {
++            COMDLG32_SetCommDlgExtendedError(CDERR_DIALOGFAILURE);
++            return FALSE;
++        }
++        if (ofna->lpstrFile)
++        {
++            int cap = ofna->nMaxFile > (DWORD)INT_MAX ? INT_MAX : (int)ofna->nMaxFile;
++
++            if ((DWORD)size > ofna->nMaxFile)
++            {
++                if (ofna->nMaxFile >= 2)
++                {
++                    WORD req = size > 0xffff ? 0xffff : (WORD)size;
++                    memcpy(ofna->lpstrFile, &req, sizeof(req));
++                }
++                COMDLG32_SetCommDlgExtendedError(FNERR_BUFFERTOOSMALL);
++                return FALSE;
++            }
++            if (!WideCharToMultiByte(CP_ACP, 0, result, len, ofna->lpstrFile, cap, NULL, NULL))
++            {
++                COMDLG32_SetCommDlgExtendedError(CDERR_DIALOGFAILURE);
++                return FALSE;
++            }
++        }
++        /* the offsets count bytes */
++        off = name_offset ? WideCharToMultiByte(CP_ACP, 0, result, name_offset, NULL, 0, NULL, NULL) : 0;
++        ext = ext_offset ? WideCharToMultiByte(CP_ACP, 0, result, ext_offset, NULL, 0, NULL, NULL) : 0;
++        ofna->nFileOffset = off > 0xffff ? 0xffff : (WORD)off;
++        ofna->nFileExtension = ext > 0xffff ? 0xffff : (WORD)ext;
++    }
++    return TRUE;
++}
++
++/* Copy the selected filter pattern into lpstrCustomFilter after its first NUL, like filedlg.c. */
++static void update_custom_filter(const FileOpenDlgInfos *info, const COMDLG_FILTERSPEC *specs,
++        UINT spec_count, UINT chosen_index, BOOL has_custom_filter)
++{
++    OPENFILENAMEW *ofn = info->ofnInfos;
++    const WCHAR *spec;
++
++    if (!specs || !chosen_index || chosen_index > spec_count) return;
++    /* custom filter is already at index 1 in the caller's own buffer */
++    if (has_custom_filter && chosen_index == 1) return;
++    spec = specs[chosen_index - 1].pszSpec;
++    if (!spec) return;
++
++    if (info->unicode)
++    {
++        size_t first_len;
++
++        if (!ofn->lpstrCustomFilter || !ofn->nMaxCustFilter) return;
++        first_len = wcsnlen(ofn->lpstrCustomFilter, ofn->nMaxCustFilter);
++        if (first_len < ofn->nMaxCustFilter && ofn->nMaxCustFilter - first_len > 1)
++            lstrcpynW(ofn->lpstrCustomFilter + first_len + 1, spec,
++                    ofn->nMaxCustFilter - first_len - 1);
++    }
++    else
++    {
++        OPENFILENAMEA *ofna = (OPENFILENAMEA *)ofn;
++        size_t first_len;
++
++        if (!ofna->lpstrCustomFilter || !ofna->nMaxCustFilter) return;
++        first_len = strnlen(ofna->lpstrCustomFilter, ofna->nMaxCustFilter);
++        if (first_len < ofna->nMaxCustFilter && ofna->nMaxCustFilter - first_len > 1)
++        {
++            DWORD avail = ofna->nMaxCustFilter - first_len - 1;
++            int cap = avail > (DWORD)INT_MAX ? INT_MAX : (int)avail;
++            int need = WideCharToMultiByte(CP_ACP, 0, spec, -1, NULL, 0, NULL, NULL);
++            if (need > 0 && need <= cap)
++                WideCharToMultiByte(CP_ACP, 0, spec, -1,
++                        ofna->lpstrCustomFilter + first_len + 1, cap, NULL, NULL);
++        }
++    }
++}
++
++static BOOL get_result(FileOpenDlgInfos *info, IFileDialog *dialog, BOOL save, IFileDialogCustomize *custom,
++        const COMDLG_FILTERSPEC *specs, UINT spec_count, BOOL has_custom_filter)
++{
++    OPENFILENAMEW *ofn = info->ofnInfos;
++    BOOL allow_multi = !!(ofn->Flags & OFN_ALLOWMULTISELECT);
++    BOOL fetch_multi = !save && allow_multi;
++    UINT count, len, name_offset, ext_offset, index;
++    const WCHAR *defext = normalize_defext(info->defext);
++    WCHAR **paths, *result, *ext;
++    DWORD item;
++    BOOL ret;
++
++    paths = get_result_paths(dialog, fetch_multi, &count);
++    if (!count || !(result = build_result(paths, count, allow_multi, &len, &name_offset, &ext_offset)))
++    {
++        free_result_paths(paths, count);
++        COMDLG32_SetCommDlgExtendedError(CDERR_DIALOGFAILURE);
++        return FALSE;
++    }
++
++    if ((ret = store_result(info, result, len, name_offset, ext_offset)))
++    {
++        store_file_title(info, paths[0], count);
++
++        if (SUCCEEDED(IFileDialog_GetFileTypeIndex(dialog, &index)))
++        {
++            ofn->nFilterIndex = has_custom_filter ? (index ? index - 1 : 0) : index;
++            update_custom_filter(info, specs, spec_count, index, has_custom_filter);
++        }
++
++        ofn->Flags &= ~OFN_EXTENSIONDIFFERENT;
++        ext = PathFindExtensionW(paths[0]);
++        if (count == 1 && defext && *defext && (!*ext || lstrcmpiW(ext + 1, defext)))
++            ofn->Flags |= OFN_EXTENSIONDIFFERENT;
++
++        if (!save)
++        {
++            if (custom)
++            {
++                ofn->Flags &= ~OFN_READONLY;
++                if (SUCCEEDED(IFileDialogCustomize_GetSelectedControlItem(custom, IDC_OPEN_DROPDOWN, &item))
++                        && item == OPEN_ITEM_READONLY)
++                    ofn->Flags |= OFN_READONLY;
++            }
++            else if (ofn->Flags & OFN_NOREADONLYRETURN)
++                ofn->Flags &= ~OFN_READONLY;
++        }
++
++        save_last_folder(paths[0]);
++        if (!(ofn->Flags & OFN_NOCHANGEDIR))
++        {
++            PathRemoveFileSpecW(paths[0]);
++            SetCurrentDirectoryW(paths[0]);
++        }
++    }
++
++    free(result);
++    free_result_paths(paths, count);
++    return ret;
++}
++
++static DWORD get_dialog_options(DWORD flags, BOOL save)
++{
++    static const struct { DWORD ofn, fos; } map[] =
++    {
++        { OFN_FILEMUSTEXIST,      FOS_FILEMUSTEXIST },
++        { OFN_PATHMUSTEXIST,      FOS_PATHMUSTEXIST },
++        { OFN_OVERWRITEPROMPT,    FOS_OVERWRITEPROMPT },
++        { OFN_NODEREFERENCELINKS, FOS_NODEREFERENCELINKS },
++        { OFN_NOVALIDATE,         FOS_NOVALIDATE },
++        { OFN_NOREADONLYRETURN,   FOS_NOREADONLYRETURN },
++        { OFN_NOTESTFILECREATE,   FOS_NOTESTFILECREATE },
++        { OFN_DONTADDTORECENT,    FOS_DONTADDTORECENT },
++        { OFN_FORCESHOWHIDDEN,    FOS_FORCESHOWHIDDEN },
++        { OFN_SHAREAWARE,         FOS_SHAREAWARE },
++    };
++    /* the current directory is handled here, as GetOpenFileName does */
++    DWORD fos = FOS_NOCHANGEDIR | FOS_FORCEFILESYSTEM;
++    UINT i;
++
++    for (i = 0; i < ARRAY_SIZE(map); i++)
++        if (flags & map[i].ofn) fos |= map[i].fos;
++    if (!save && (flags & OFN_ALLOWMULTISELECT)) fos |= FOS_ALLOWMULTISELECT;
++    return fos;
++}
++
++static BOOL show_item_dialog_sta(FileOpenDlgInfos *info, BOOL save, BOOL *ret,
++        volatile LONG *cancel_requested)
++{
++    OPENFILENAMEW *ofn = info->ofnInfos;
++    const WCHAR *defext = normalize_defext(info->defext);
++    IFileDialogCustomize *custom = NULL;
++    COMDLG_FILTERSPEC *specs;
++    IFileDialog *dialog;
++    WCHAR *folder = NULL, *name = NULL;
++    BOOL has_custom_filter = FALSE;
++    UINT spec_count = 0;
++    HRESULT hr;
++
++    if (ofn->hwndOwner && !IsWindow(ofn->hwndOwner))
++    {
++        COMDLG32_SetCommDlgExtendedError(CDERR_DIALOGFAILURE);
++        *ret = FALSE;
++        return TRUE;
++    }
++
++    hr = COMDLG32_CreateOFNItemDialog(save, &dialog);
++    if (FAILED(hr))
++    {
++        ERR("failed to create the item dialog, hr %#lx\n", hr);
++        return FALSE;
++    }
++
++    TRACE("flags %#lx, filter index %lu, initial dir %s, file %s\n", ofn->Flags, ofn->nFilterIndex,
++            debugstr_w(info->initdir), debugstr_w(info->filename));
++
++    hr = IFileDialog_SetOptions(dialog, get_dialog_options(ofn->Flags, save));
++    if (FAILED(hr))
++    {
++        IFileDialog_Release(dialog);
++        return FALSE;
++    }
++    if (info->title) IFileDialog_SetTitle(dialog, info->title);
++    if (defext) IFileDialog_SetDefaultExtension(dialog, defext);
++
++    if ((specs = parse_filters(ofn->nMaxCustFilter ? info->customfilter : NULL, info->unicode,
++            ofn->nMaxCustFilter, info->filter, &spec_count, &has_custom_filter)))
++    {
++        UINT target_index;
++
++        if (FAILED(IFileDialog_SetFileTypes(dialog, spec_count, specs)))
++        {
++            IFileDialog_Release(dialog);
++            free(specs);
++            return FALSE;
++        }
++        if (has_custom_filter)
++            target_index = ofn->nFilterIndex < spec_count ? ofn->nFilterIndex + 1 : 1;
++        else
++            target_index = (ofn->nFilterIndex >= 1 && ofn->nFilterIndex <= spec_count) ? ofn->nFilterIndex : 1;
++        IFileDialog_SetFileTypeIndex(dialog, target_index);
++    }
++
++    resolve_initial_location(ofn->nMaxFile ? info->filename : NULL, info->initdir, info->filter, &folder, &name);
++    TRACE("opening %s, file name %s\n", debugstr_w(folder), debugstr_w(name));
++    set_initial_folder(dialog, folder);
++    if (name && *name) IFileDialog_SetFileName(dialog, name);
++
++    if (!save && !(ofn->Flags & (OFN_HIDEREADONLY | OFN_NOREADONLYRETURN))
++            && SUCCEEDED(IFileDialog_QueryInterface(dialog, &IID_IFileDialogCustomize, (void **)&custom)))
++        add_readonly_choice(custom, !!(ofn->Flags & OFN_READONLY));
++
++    if (cancel_requested && InterlockedCompareExchange(cancel_requested, 0, 0))
++        hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
++    else
++        hr = IFileDialog_Show(dialog, ofn->hwndOwner);
++    if (hr == S_OK)
++        *ret = get_result(info, dialog, save, custom, specs, spec_count, has_custom_filter);
++    else
++    {
++        if (hr != HRESULT_FROM_WIN32(ERROR_CANCELLED))
++        {
++            ERR("dialog failed, hr %#lx\n", hr);
++            COMDLG32_SetCommDlgExtendedError(CDERR_DIALOGFAILURE);
++        }
++        *ret = FALSE;
++    }
++
++    if (custom) IFileDialogCustomize_Release(custom);
++    IFileDialog_Release(dialog);
++    free(specs);
++    free(folder);
++    free(name);
++    return TRUE;
++}
++
++struct sta_dialog_args
++{
++    FileOpenDlgInfos *info;
++    BOOL save;
++    BOOL shown;
++    BOOL ret;
++    DWORD ext_err;
++    volatile LONG cancel_requested;
++};
++
++static BOOL CALLBACK cancel_dialog_cb(HWND hwnd, LPARAM lparam)
++{
++    PostMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), 0);
++    return TRUE;
++}
++
++static DWORD WINAPI sta_dialog_thread(void *param)
++{
++    struct sta_dialog_args *args = param;
++    HRESULT init;
++
++    init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
++    if (SUCCEEDED(init))
++    {
++        COMDLG32_SetCommDlgExtendedError(0);
++        args->shown = show_item_dialog_sta(args->info, args->save, &args->ret, &args->cancel_requested);
++        args->ext_err = CommDlgExtendedError();
++        CoUninitialize();
++    }
++    return 0;
++}
++
++static BOOL show_item_dialog_from_mta(FileOpenDlgInfos *info, BOOL save, BOOL *ret)
++{
++    HWND owner = info->ofnInfos->hwndOwner;
++    BOOL owner_was_enabled = FALSE;
++    struct sta_dialog_args args = { info, save, FALSE, FALSE, 0, 0 };
++    BOOL got_quit = FALSE;
++    WPARAM quit_code = 0;
++    DWORD tid = 0;
++    HANDLE thread;
++
++    TRACE("caller is in a multithreaded apartment, running item dialog on an STA thread\n");
++    if (owner && IsWindow(owner))
++    {
++        owner_was_enabled = IsWindowEnabled(owner);
++        if (owner_was_enabled) EnableWindow(owner, FALSE);
++    }
++
++    if (!(thread = CreateThread(NULL, 0, sta_dialog_thread, &args, 0, &tid)))
++    {
++        WARN("failed to create STA thread, err %lu\n", GetLastError());
++        if (owner_was_enabled && IsWindow(owner)) EnableWindow(owner, TRUE);
++        return FALSE;
++    }
++
++    for (;;)
++    {
++        DWORD timeout = got_quit ? 25 : INFINITE;
++        DWORD wait = MsgWaitForMultipleObjectsEx(1, &thread, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
++
++        if (wait == WAIT_OBJECT_0) break;
++        if (wait == WAIT_TIMEOUT)
++        {
++            if (got_quit && tid)
++                EnumThreadWindows(tid, cancel_dialog_cb, 0);
++            continue;
++        }
++        if (wait == WAIT_OBJECT_0 + 1)
++        {
++            MSG msg;
++
++            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE))
++            {
++                if (msg.message == WM_QUIT)
++                {
++                    if (!got_quit)
++                    {
++                        got_quit = TRUE;
++                        quit_code = msg.wParam;
++                        InterlockedExchange(&args.cancel_requested, 1);
++                        if (tid) EnumThreadWindows(tid, cancel_dialog_cb, 0);
++                    }
++                    continue;
++                }
++                TranslateMessage(&msg);
++                DispatchMessageW(&msg);
++                if (WaitForSingleObject(thread, 0) == WAIT_OBJECT_0) goto done;
++            }
++            if (got_quit && tid)
++                EnumThreadWindows(tid, cancel_dialog_cb, 0);
++        }
++        else
++        {
++            WaitForSingleObject(thread, INFINITE);
++            break;
++        }
++    }
++done:
++
++    CloseHandle(thread);
++    if (owner && IsWindow(owner))
++    {
++        EnableWindow(owner, owner_was_enabled);
++        if (owner_was_enabled) SetForegroundWindow(owner);
++    }
++    if (got_quit) PostQuitMessage(quit_code);
++    if (args.shown)
++    {
++        COMDLG32_SetCommDlgExtendedError(args.ext_err);
++        *ret = args.ret;
++    }
++    return args.shown;
++}
++
++/*
++ * Shows the item dialog for GetOpenFileName/GetSaveFileName when opted in.
++ * Returns FALSE if the Explorer-style dialog should be used instead;
++ * otherwise *ret is the result of the call.
++ */
++BOOL FILEDLG95_ShowItemDialog(FileOpenDlgInfos *info, BOOL save, BOOL *ret)
++{
++    HRESULT init;
++    BOOL shown;
++
++    if (!use_item_dialog(info)) return FALSE;
++
++    /* the dialog needs a single threaded apartment */
++    init = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
++    if (init == RPC_E_CHANGED_MODE)
++        return show_item_dialog_from_mta(info, save, ret);
++    if (FAILED(init))
++        return FALSE;
++
++    shown = show_item_dialog_sta(info, save, ret, NULL);
++    CoUninitialize();
++    return shown;
++}
+diff --git a/dlls/comdlg32/filedlgbrowser.h b/dlls/comdlg32/filedlgbrowser.h
+index 19695ab3..cc6b8e2a 100644
+--- a/dlls/comdlg32/filedlgbrowser.h
++++ b/dlls/comdlg32/filedlgbrowser.h
+@@ -96,6 +96,8 @@ typedef struct
+     LPITEMIDLIST places[5];
+ } FileOpenDlgInfos;
+ 
++BOOL FILEDLG95_ShowItemDialog(FileOpenDlgInfos *info, BOOL save, BOOL *ret);
++
+ /***********************************************************************
+  * Control IDs
+  */
+@@ -119,6 +121,8 @@ typedef struct
+ #define IDS_VIEW_MENU                   155
+ #define IDS_LARGEICONS                  156
+ #define IDS_SMALLICONS                  157
++#define IDS_OPEN_BUTTON                 158
++#define IDS_OPEN_READONLY               159
+ 
+ #define IDC_OPENREADONLY                chx1
+ 
+diff --git a/dlls/comdlg32/itemdlg.c b/dlls/comdlg32/itemdlg.c
+index f6176cfc..bcf1ab57 100644
+--- a/dlls/comdlg32/itemdlg.c
++++ b/dlls/comdlg32/itemdlg.c
+@@ -153,6 +153,9 @@ typedef struct FileDialogImpl {
+ 
+     GUID client_guid;
+ 
++    BOOL ole_initialized;
++    BOOL ofn_mode;
++
+     HANDLE user_actctx;
+ } FileDialogImpl;
+ 
+@@ -584,6 +587,33 @@ static LPWSTR get_first_ext_from_spec(LPWSTR buf, LPCWSTR spec)
+     return ext;
+ }
+ 
++/* OFN filter extension parser matching filedlg.c / tests/filedlg.c:
++ * uses the first dot in the first pattern, rejects wildcards after it,
++ * and sets *suppress_defext for "*." so lpstrDefExt is not substituted. */
++static LPWSTR ofn_get_first_ext_from_spec(LPWSTR buf, size_t buf_len, LPCWSTR spec, BOOL *suppress_defext)
++{
++    const WCHAR *semi, *dot;
++    size_t len;
++
++    *suppress_defext = FALSE;
++    if (!spec || !*spec) return NULL;
++    semi = wcschr(spec, ';');
++    len = semi ? (size_t)(semi - spec) : (size_t)lstrlenW(spec);
++    if (len >= buf_len) return NULL;
++    memcpy(buf, spec, len * sizeof(WCHAR));
++    buf[len] = 0;
++
++    dot = wcschr(buf, '.');
++    if (!dot) return NULL;
++    if (!dot[1])
++    {
++        *suppress_defext = TRUE;
++        return NULL;
++    }
++    if (wcspbrk(dot + 1, L"*?")) return NULL;
++    return (LPWSTR)dot;
++}
++
+ static BOOL shell_item_exists(IShellItem* shellitem)
+ {
+     LPWSTR filename;
+@@ -606,12 +636,29 @@ static BOOL shell_item_exists(IShellItem* shellitem)
+     return result;
+ }
+ 
++static BOOL is_existing_file(const WCHAR *path)
++{
++    DWORD attrs = GetFileAttributesW(path);
++    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
++}
++
++static size_t ofn_parent_dir_len(const WCHAR *path)
++{
++    const WCHAR *slash = wcsrchr(path, '\\');
++
++    if (!slash) return 0;
++    if (slash == path + 2 && path[1] == ':') return 3;
++    return (size_t)(slash - path);
++}
++
+ static HRESULT on_default_action(FileDialogImpl *This)
+ {
+     IShellFolder *psf_parent = NULL, *psf_desktop;
+     LPITEMIDLIST *pidla;
+     LPITEMIDLIST current_folder;
+     LPWSTR fn_iter, files = NULL, tmp_files, filter = NULL;
++    WCHAR first_parent[MAX_PATH] = {0};
++    size_t first_parent_len = 0;
+     UINT file_count = 0, len, i;
+     int open_action;
+     HRESULT hr, ret = E_FAIL;
+@@ -628,6 +675,12 @@ static HRESULT on_default_action(FileDialogImpl *This)
+         free(files);
+         return E_FAIL;
+     }
++    if (This->ofn_mode && !(This->options & FOS_ALLOWMULTISELECT) && file_count > 1)
++    {
++        FILEDLG95_OnOpenMessage(This->dlg_hwnd, IDS_INVALID_FILENAME_TITLE, IDS_INVALID_FILENAME);
++        free(files);
++        return E_FAIL;
++    }
+ 
+     hr = SHGetIDListFromObject((IUnknown*)This->psi_folder, &current_folder);
+     if(FAILED(hr))
+@@ -676,47 +729,106 @@ static HRESULT on_default_action(FileDialogImpl *This)
+         {
+             WCHAR extbuf[MAX_PATH], *newext = NULL;
+ 
+-            if(This->current_filter)
++            if(This->ofn_mode)
+             {
+-                newext = get_first_ext_from_spec(extbuf, This->current_filter);
+-            }
++                if(This->default_ext)
++                {
++                    BOOL suppress_defext = FALSE;
+ 
+-            if(!newext && This->default_ext)
+-            {
+-                extbuf[0] = '.';
+-                lstrcpynW(extbuf + 1, This->default_ext, ARRAY_SIZE(extbuf) - 1);
+-                newext = extbuf;
+-            }
++                    if(This->current_filter)
++                        newext = ofn_get_first_ext_from_spec(extbuf, ARRAY_SIZE(extbuf),
++                                This->current_filter, &suppress_defext);
++                    if(!newext && !suppress_defext && This->default_ext[0])
++                    {
++                        extbuf[0] = '.';
++                        lstrcpynW(extbuf + 1, This->default_ext, ARRAY_SIZE(extbuf) - 1);
++                        newext = extbuf;
++                    }
++                }
+ 
+-            if(This->dlg_type == ITEMDLG_TYPE_SAVE)
+-            {
+-                if(newext && lstrlenW(canon_filename) + lstrlenW(newext) < ARRAY_SIZE(canon_filename))
++                if(This->dlg_type == ITEMDLG_TYPE_SAVE)
+                 {
+-                    WCHAR *ext = PathFindExtensionW(canon_filename);
+-                    if(lstrcmpiW(ext, newext))
++                    if(newext && !*PathFindExtensionW(canon_filename)
++                            && lstrlenW(canon_filename) + lstrlenW(newext) < ARRAY_SIZE(canon_filename))
+                         lstrcatW(canon_filename, newext);
+                 }
++                else
++                {
++                    if(newext && !*PathFindExtensionW(canon_filename)
++                            && lstrlenW(canon_filename) + lstrlenW(newext) < ARRAY_SIZE(canon_filename))
++                    {
++                        int orig_len = lstrlenW(canon_filename);
++
++                        lstrcatW(canon_filename, newext);
++                        if(!is_existing_file(canon_filename))
++                            canon_filename[orig_len] = 0;
++                    }
++                    if((This->options & FOS_FILEMUSTEXIST) && !is_existing_file(canon_filename))
++                    {
++                        FILEDLG95_OnOpenMessage(This->dlg_hwnd, 0, IDS_FILENOTEXISTING);
++                        open_action = 0;
++                    }
++                }
++
++                if (open_action == ONOPEN_OPEN && file_count > 1)
++                {
++                    size_t parent_len = ofn_parent_dir_len(canon_filename);
++
++                    if (i == 0)
++                    {
++                        first_parent_len = parent_len;
++                        memcpy(first_parent, canon_filename, parent_len * sizeof(WCHAR));
++                        first_parent[parent_len] = 0;
++                    }
++                    else if (parent_len != first_parent_len || wcsncmp(canon_filename, first_parent, parent_len))
++                    {
++                        FILEDLG95_OnOpenMessage(This->dlg_hwnd, IDS_INVALID_FILENAME_TITLE, IDS_INVALID_FILENAME);
++                        open_action = 0;
++                    }
++                }
+             }
+             else
+             {
+-                if( !(This->options & FOS_NOVALIDATE) && (This->options & FOS_FILEMUSTEXIST) &&
+-                    !PathFileExistsW(canon_filename))
++                if(This->current_filter)
++                    newext = get_first_ext_from_spec(extbuf, This->current_filter);
++
++                if(!newext && This->default_ext)
++                {
++                    extbuf[0] = '.';
++                    lstrcpynW(extbuf + 1, This->default_ext, ARRAY_SIZE(extbuf) - 1);
++                    newext = extbuf;
++                }
++
++                if(This->dlg_type == ITEMDLG_TYPE_SAVE)
+                 {
+                     if(newext && lstrlenW(canon_filename) + lstrlenW(newext) < ARRAY_SIZE(canon_filename))
+                     {
+-                        lstrcatW(canon_filename, newext);
++                        WCHAR *ext = PathFindExtensionW(canon_filename);
++                        if(lstrcmpiW(ext, newext))
++                            lstrcatW(canon_filename, newext);
++                    }
++                }
++                else
++                {
++                    if( !(This->options & FOS_NOVALIDATE) && (This->options & FOS_FILEMUSTEXIST) &&
++                        !PathFileExistsW(canon_filename))
++                    {
++                        if(newext && lstrlenW(canon_filename) + lstrlenW(newext) < ARRAY_SIZE(canon_filename))
++                        {
++                            lstrcatW(canon_filename, newext);
+ 
+-                        if(!PathFileExistsW(canon_filename))
++                            if(!PathFileExistsW(canon_filename))
++                            {
++                                FILEDLG95_OnOpenMessage(This->dlg_hwnd, 0, IDS_FILENOTEXISTING);
++                                open_action = ONOPEN_BROWSE;
++                            }
++                        }
++                        else
+                         {
+                             FILEDLG95_OnOpenMessage(This->dlg_hwnd, 0, IDS_FILENOTEXISTING);
+                             open_action = ONOPEN_BROWSE;
+                         }
+                     }
+-                    else
+-                    {
+-                        FILEDLG95_OnOpenMessage(This->dlg_hwnd, 0, IDS_FILENOTEXISTING);
+-                        open_action = ONOPEN_BROWSE;
+-                    }
+                 }
+             }
+         } else if (open_action == ONOPEN_SEARCH) {
+@@ -2004,7 +2116,7 @@ static HRESULT init_explorerbrowser(FileDialogImpl *This)
+     HRESULT hr;
+ 
+     /* Create ExplorerBrowser instance */
+-    OleInitialize(NULL);
++    This->ole_initialized = SUCCEEDED(OleInitialize(NULL));
+ 
+     hr = CoCreateInstance(&CLSID_ExplorerBrowser, NULL, CLSCTX_INPROC_SERVER,
+                           &IID_IExplorerBrowser, (void**)&This->peb);
+@@ -2551,6 +2663,19 @@ static void update_control_text(FileDialogImpl *This)
+     {
+         SetWindowTextW(hitem, custom_okbutton);
+         ctrl_resize(hitem, min_width, max_width, FALSE);
++        if (This->ofn_mode && This->hmenu_opendropdown)
++        {
++            HWND dropdown_hwnd = GetDlgItem(This->dlg_hwnd, psh1);
++            if (dropdown_hwnd && !(GetWindowLongPtrW(dropdown_hwnd, GWL_STYLE) & WS_VISIBLE))
++            {
++                RECT open_rc, dropdown_rc;
++                GetWindowRect(hitem, &open_rc);
++                GetWindowRect(dropdown_hwnd, &dropdown_rc);
++                SetWindowPos(hitem, NULL, 0, 0,
++                        (open_rc.right - open_rc.left) + (dropdown_rc.right - dropdown_rc.left),
++                        open_rc.bottom - open_rc.top, SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE);
++            }
++        }
+     }
+ 
+     if(This->custom_cancelbutton &&
+@@ -2722,6 +2847,12 @@ static LRESULT on_wm_destroy(FileDialogImpl *This)
+     DeleteObject(This->hfont_opendropdown);
+     This->hfont_opendropdown = NULL;
+ 
++    if (This->ofn_mode && This->ole_initialized)
++    {
++        OleUninitialize();
++        This->ole_initialized = FALSE;
++    }
++
+     return TRUE;
+ }
+ 
+@@ -2805,19 +2936,26 @@ static LRESULT on_command_filetype(FileDialogImpl *This, WPARAM wparam, LPARAM l
+         {
+             set_file_name(This, L"");
+         }
+-        else if(filename && This->dlg_type == ITEMDLG_TYPE_SAVE)
++        else if(filename && This->dlg_type == ITEMDLG_TYPE_SAVE
++                && (!This->ofn_mode || (*filename && This->default_ext)))
+         {
+             WCHAR buf[MAX_PATH], extbuf[MAX_PATH], *ext;
++            BOOL suppress_defext = FALSE;
+ 
+-            ext = get_first_ext_from_spec(extbuf, This->filterspecs[This->filetypeindex].pszSpec);
++            ext = This->ofn_mode
++                    ? ofn_get_first_ext_from_spec(extbuf, ARRAY_SIZE(extbuf),
++                            This->filterspecs[This->filetypeindex].pszSpec, &suppress_defext)
++                    : get_first_ext_from_spec(extbuf, This->filterspecs[This->filetypeindex].pszSpec);
+             if(ext && lstrlenW(filename) < ARRAY_SIZE(buf))
+             {
+                 lstrcpyW(buf, filename);
+ 
+                 if(PathMatchSpecW(buf, This->filterspecs[prev_index].pszSpec))
+                     PathRemoveExtensionW(buf);
++                else if(This->ofn_mode && *PathFindExtensionW(buf))
++                    ext = NULL;
+ 
+-                if(lstrlenW(buf) + lstrlenW(ext) < ARRAY_SIZE(buf))
++                if(ext && lstrlenW(buf) + lstrlenW(ext) < ARRAY_SIZE(buf))
+                 {
+                     lstrcatW(buf, ext);
+                     set_file_name(This, buf);
+@@ -5359,3 +5497,13 @@ HRESULT FileSaveDialog_Constructor(IUnknown *pUnkOuter, REFIID riid, void **ppv)
+ {
+     return FileDialog_constructor(pUnkOuter, riid, ppv, ITEMDLG_TYPE_SAVE);
+ }
++
++HRESULT COMDLG32_CreateOFNItemDialog(BOOL save, IFileDialog **dialog)
++{
++    HRESULT hr = FileDialog_constructor(NULL, &IID_IFileDialog, (void **)dialog,
++            save ? ITEMDLG_TYPE_SAVE : ITEMDLG_TYPE_OPEN);
++
++    if (SUCCEEDED(hr))
++        impl_from_IFileDialog2((IFileDialog2 *)*dialog)->ofn_mode = TRUE;
++    return hr;
++}
+-- 
+2.56.1
+
