@@ -1103,6 +1103,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- winex11: don't take the window from another client window on updates"
     apply_patch "../patches/wine-hotfixes/pending/winex11-keep-the-attached-client-window-on-updates.patch"
 
+    # Wine-Wayland: the Steam overlay was scaled along with games in lower resolutions (Gabriel Knight 3 at 640x480)
+    echo "WINE: -PENDING- win32u: use the Vulkan fullscreen hack on Wayland"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-fshack-scale-vulkan-swapchains-on-wayland.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests

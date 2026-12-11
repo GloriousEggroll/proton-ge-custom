@@ -1,0 +1,250 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Fri, 11 Dec 2026 18:00:00 -0500
+Subject: [PATCH] win32u: Use the Vulkan fullscreen hack on Wayland.
+
+On X11, the fullscreen hack creates the host swapchain of a window in a
+lower display mode at the window's size on screen and scales the game's
+images into it, so host layers such as the Steam overlay and MangoHud
+draw at the screen's resolution. Proton disables the hack on
+winewayland: the host swapchain has the game's resolution and the
+compositor scales it, overlay included, which makes the overlay huge in
+low resolutions (Gabriel Knight 3 at 640x480).
+
+- A Wayland surface has no size of its own (currentExtent is 0xFFFFFFFF,
+  minImageExtent 1x1). Size the host swapchain from the window's client
+  rect at the raw DPI, which is what an X11 window reports.
+- Wayland offers 16-bit swapchain formats, which X11 and Windows drivers
+  don't. The hack samples the game's images through a 32-bit view and
+  read R5G6B5 images out of bounds (GPU page fault, device lost). Leave
+  them out of the surface formats while the hack is enabled, D3D9 and
+  DDraw games in 16-bit modes then use a 32-bit swapchain as on X11.
+- Wayland offers R8G8B8A8 formats, which the hack sampled as B8G8R8A8,
+  swapping red and blue. Keep the channel order of the game's format.
+- On Wayland, leave swapchains the hack can't scale (HDR formats and
+  color spaces) to the compositor, as before, and don't return
+  VK_SUBOPTIMAL_KHR for them.
+- Read WINE_DISABLE_VULKAN_FULLSCREEN_HACK before
+  WINE_DISABLE_FULLSCREEN_HACK, so Proton can enable the Vulkan hack on
+  winewayland while the OpenGL one, which isn't supported there yet,
+  stays disabled.
+---
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -466,6 +466,7 @@
+ 
+     /* fs hack data below */
+     UINT fshack_dpi;
++    BOOL fshack_unsupported;        /* the compositor scales this swapchain */
+     VkExtent2D host_extents;
+     VkCommandPool *cmd_pools; /* VkCommandPool[device->queue_count] */
+     VkDeviceMemory user_image_memory, fsr_image_memory;
+@@ -3064,6 +3065,86 @@
+     formats[0] = format;
+ }
+ 
++/* The fullscreen hack samples the application's images through a 32-bit
++ * B8G8R8A8_SRGB view. X11 and Windows drivers don't offer 16-bit swapchain
++ * formats, Wayland does: a D3D9 or DDraw game in a 16-bit mode then gets a
++ * R5G6B5 swapchain, which the hack reads out of bounds. */
++static BOOL is_fs_hack_16bit_format( VkFormat format )
++{
++    switch (format)
++    {
++    case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
++    case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
++    case VK_FORMAT_A4R4G4B4_UNORM_PACK16:
++    case VK_FORMAT_A4B4G4R4_UNORM_PACK16:
++    case VK_FORMAT_R5G6B5_UNORM_PACK16:
++    case VK_FORMAT_B5G6R5_UNORM_PACK16:
++    case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
++    case VK_FORMAT_B5G5R5A1_UNORM_PACK16:
++    case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
++    case VK_FORMAT_A1B5G5R5_UNORM_PACK16:
++        return TRUE;
++    default:
++        return FALSE;
++    }
++}
++
++/* An X11 window has the size of the window on screen and the hack is needed for
++ * a smaller swapchain. A Wayland surface takes the size of its swapchain, the
++ * compositor scales whatever the hack can't, like HDR formats. */
++static BOOL fs_hack_can_scale( const VkSurfaceCapabilitiesKHR *capabilities, const VkSwapchainCreateInfoKHR *create_info )
++{
++    if (capabilities->currentExtent.width != UINT32_MAX) return TRUE;
++    if (create_info->imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) return FALSE;
++
++    switch (create_info->imageFormat)
++    {
++    case VK_FORMAT_B8G8R8A8_UNORM:
++    case VK_FORMAT_B8G8R8A8_SRGB:
++    case VK_FORMAT_R8G8B8A8_UNORM:
++    case VK_FORMAT_R8G8B8A8_SRGB:
++    case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
++    case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
++        return TRUE;
++    default:
++        return FALSE;
++    }
++}
++
++static VkResult get_fs_hack_surface_formats( struct vulkan_physical_device *physical_device, VkSurfaceKHR host_surface,
++                                             uint32_t *format_count, VkSurfaceFormatKHR *formats )
++{
++    struct vulkan_instance *instance = physical_device->instance;
++    VkSurfaceFormatKHR *host_formats;
++    uint32_t i, count, host_count;
++    VkResult res;
++
++    if ((res = instance->p_vkGetPhysicalDeviceSurfaceFormatsKHR( physical_device->host.physical_device, host_surface,
++                                                                 &host_count, NULL )))
++        return res;
++    if (!(host_formats = calloc( host_count, sizeof(*host_formats) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
++    if ((res = instance->p_vkGetPhysicalDeviceSurfaceFormatsKHR( physical_device->host.physical_device, host_surface,
++                                                                 &host_count, host_formats )) < 0)
++    {
++        free( host_formats );
++        return res;
++    }
++
++    for (i = count = 0; i < host_count; i++)
++        if (!is_fs_hack_16bit_format( host_formats[i].format )) host_formats[count++] = host_formats[i];
++
++    if (!formats) *format_count = count;
++    else
++    {
++        res = *format_count < count ? VK_INCOMPLETE : VK_SUCCESS;
++        if (*format_count > count) *format_count = count;
++        memcpy( formats, host_formats, *format_count * sizeof(*formats) );
++    }
++
++    free( host_formats );
++    return res;
++}
++
+ static VkResult win32u_vkGetPhysicalDeviceSurfaceFormatsKHR( VkPhysicalDevice client_physical_device, VkSurfaceKHR client_surface,
+                                                              uint32_t *format_count, VkSurfaceFormatKHR *formats )
+ {
+@@ -3072,12 +3153,26 @@
+     struct vulkan_instance *instance = physical_device->instance;
+     VkResult res;
+ 
+-    res = instance->p_vkGetPhysicalDeviceSurfaceFormatsKHR( physical_device->host.physical_device,
+-                                                            surface->obj.host.surface, format_count, formats );
++    if (fshack_enabled)
++        res = get_fs_hack_surface_formats( physical_device, surface->obj.host.surface, format_count, formats );
++    else
++        res = instance->p_vkGetPhysicalDeviceSurfaceFormatsKHR( physical_device->host.physical_device,
++                                                                surface->obj.host.surface, format_count, formats );
+     if (res == VK_SUCCESS && formats) sort_surface_formats( formats, *format_count );
+     return res;
+ }
+ 
++static void filter_fs_hack_surface_formats2( VkSurfaceFormat2KHR *formats, uint32_t *count )
++{
++    uint32_t i, j;
++
++    /* extension structs are filled per entry, keep them in place if any are chained */
++    for (i = 0; i < *count; i++) if (formats[i].pNext) return;
++    for (i = j = 0; i < *count; i++)
++        if (!is_fs_hack_16bit_format( formats[i].surfaceFormat.format )) formats[j++] = formats[i];
++    *count = j;
++}
++
+ static VkResult win32u_vkGetPhysicalDeviceSurfaceFormats2KHR( VkPhysicalDevice client_physical_device, const VkPhysicalDeviceSurfaceInfo2KHR *surface_info,
+                                                               uint32_t *format_count, VkSurfaceFormat2KHR *formats )
+ {
+@@ -3110,6 +3205,7 @@
+ 
+     res = instance->p_vkGetPhysicalDeviceSurfaceFormats2KHR( physical_device->host.physical_device,
+                                                              &surface_info_host, format_count, formats );
++    if (fshack_enabled && res >= 0 && formats) filter_fs_hack_surface_formats2( formats, format_count );
+     if (res == VK_SUCCESS && formats) sort_surface_formats2( formats, *format_count );
+     return res;
+ }
+@@ -3378,6 +3474,20 @@
+     }
+ }
+ 
++/* The blit samples the application's images through an _SRGB view, keep their
++ * channel order: Wayland offers R8G8B8A8 formats, which applications may pick. */
++static VkFormat fs_hack_blit_view_format(VkFormat format)
++{
++    switch (format)
++    {
++        case VK_FORMAT_R8G8B8A8_UNORM:
++        case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_SRGB;
++        case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
++        case VK_FORMAT_A8B8G8R8_SRGB_PACK32: return VK_FORMAT_A8B8G8R8_SRGB_PACK32;
++        default: return VK_FORMAT_B8G8R8A8_SRGB;
++    }
++}
++
+ static BOOL is_srgb(VkFormat format)
+ {
+     return format != srgb_to_unorm(format);
+@@ -3807,7 +3917,7 @@
+         viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+         viewInfo.image = swapchain->fs_hack_images[i].user_image;
+         viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+-        viewInfo.format = swapchain->upscaler.is_fsr ? srgb_to_unorm(createinfo->imageFormat) : VK_FORMAT_B8G8R8A8_SRGB;
++        viewInfo.format = swapchain->upscaler.is_fsr ? srgb_to_unorm(createinfo->imageFormat) : fs_hack_blit_view_format(createinfo->imageFormat);
+         viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+         viewInfo.subresourceRange.baseMipLevel = 0;
+         viewInfo.subresourceRange.levelCount = 1;
+@@ -5536,7 +5646,8 @@
+ 
+     if (!(swapchain = calloc( 1, sizeof(*swapchain) ))) return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+-    if (presentation_owner &&
++    swapchain->fshack_unsupported = !fs_hack_can_scale( &capabilities, create_info );
++    if (presentation_owner && !swapchain->fshack_unsupported &&
+         (swapchain->fshack_dpi = surface_get_fshack_dpi( surface )))
+     {
+         if (!(capabilities.supportedUsageFlags & VK_IMAGE_USAGE_STORAGE_BIT))
+@@ -5546,7 +5657,15 @@
+         swapchain->upscaler.fsr.lite = lite;
+         swapchain->upscaler.fsr.sharpness = sharpness;
+         swapchain->host_extents = capabilities.minImageExtent;
+-        create_info_host.imageExtent = capabilities.minImageExtent;
++        /* A Wayland surface has no size of its own, the swapchain sets it: use
++         * the size of the window on screen, as an X11 window reports it. */
++        if (capabilities.currentExtent.width == UINT32_MAX &&
++            get_swapchain_surface_rect( surface->hwnd, &client_rect, swapchain->fshack_dpi ))
++        {
++            swapchain->host_extents.width = client_rect.right - client_rect.left;
++            swapchain->host_extents.height = client_rect.bottom - client_rect.top;
++        }
++        create_info_host.imageExtent = swapchain->host_extents;
+         create_info_host.imageFormat = swapchain->upscaler.is_fsr ? VK_FORMAT_B8G8R8A8_SRGB: VK_FORMAT_B8G8R8A8_UNORM;
+         create_info_host.imageUsage = VK_IMAGE_USAGE_STORAGE_BIT;
+ 
+@@ -5918,7 +6037,7 @@
+     acquire_info_host.fence = fence ? fence->host.fence : 0;
+     res = acquire_host_image2( device, swapchain, &acquire_info_host, image_index );
+ 
+-    if (!res && swapchain->fshack_dpi != surface_get_fshack_dpi( surface ))
++    if (!res && !swapchain->fshack_unsupported && swapchain->fshack_dpi != surface_get_fshack_dpi( surface ))
+     {
+         WARN( "window %p swapchain %p needs fullscreen hack VK_SUBOPTIMAL_KHR\n", surface->hwnd, swapchain );
+         return VK_SUBOPTIMAL_KHR;
+@@ -5958,7 +6077,7 @@
+                               semaphore ? semaphore->host.semaphore : 0,
+                               fence ? fence->host.fence : 0, image_index );
+ 
+-    if (!res && swapchain->fshack_dpi != surface_get_fshack_dpi( surface ))
++    if (!res && !swapchain->fshack_unsupported && swapchain->fshack_dpi != surface_get_fshack_dpi( surface ))
+     {
+         WARN( "window %p swapchain %p needs fullscreen hack VK_SUBOPTIMAL_KHR\n", surface->hwnd, swapchain );
+         return VK_SUBOPTIMAL_KHR;
+@@ -8465,7 +8584,9 @@
+     uint32_t count = 0;
+     VkResult res;
+ 
+-    const char *env = getenv( "WINE_DISABLE_FULLSCREEN_HACK" );
++    const char *env = getenv( "WINE_DISABLE_VULKAN_FULLSCREEN_HACK" );
++
++    if (!env) env = getenv( "WINE_DISABLE_FULLSCREEN_HACK" );
+     fshack_enabled = !env || !atoi( env );
+ 
+ #ifdef SONAME_LIBVULKAN
