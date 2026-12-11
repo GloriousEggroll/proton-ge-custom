@@ -48,6 +48,8 @@ apply_all_in_dir() {
     git clean -xdf
     # Peggle Deluxe on widescreen monitors: top left 800x600 of the screen shown enlarged (#1056).
     apply_patch "../patches/d7vk/d3d7-use-the-flip-chain-for-the-back-buffer-with-an-off-screen-render-target.patch"
+    # Gabriel Knight 3: the software cursor leaves trails in the main menu (Flip didn't swap the buffers).
+    apply_patch "../patches/d7vk/ddraw-swap-the-buffers-on-flip-with-an-emulated-front-buffer.patch"
     popd
 
     pushd openvr

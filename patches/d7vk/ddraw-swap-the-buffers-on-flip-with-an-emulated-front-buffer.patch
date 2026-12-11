@@ -1,0 +1,135 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] ddraw: Swap the front and back buffer contents on Flip with an
+ emulated front buffer.
+
+Gabriel Knight 3 draws a software cursor in its menu: each frame it
+restores the background it saved two frames earlier, saves the
+background at the new cursor position, draws the cursor and flips. On
+Windows, and with Wine's ddraw, the back buffer after a flip holds the
+previous front buffer, so the restore erases the cursor of two frames
+ago. D7VK presents the DirectDraw back buffer without swapping it with
+the front buffer, so the game always draws into the same surface, the
+cursor of the previous frame is never erased, and moving the mouse
+leaves a trail of cursors.
+
+Add an option, ddraw.flipSwapsBuffers, off by default. With
+ddraw.emulateFrontBuffer and a primary shadow surface, Flip swaps the
+contents of the front buffer shadow and the back buffer after
+presenting, instead of copying the back buffer into the shadow. Enable
+it in the built-in Gabriel Knight 3 profile, which already uses both
+other options. Only IDirectDrawSurface::Flip (the interface the game
+uses) is changed.
+---
+diff -ruN a/src/ddraw/ddraw/ddraw_surface.cpp b/src/ddraw/ddraw/ddraw_surface.cpp
+--- a/src/ddraw/ddraw/ddraw_surface.cpp
++++ b/src/ddraw/ddraw/ddraw_surface.cpp
+@@ -13,6 +13,41 @@
+ 
+ namespace dxvk {
+ 
++  // Swaps the contents of two surfaces of the same size and format, as a
++  // flip does with the buffers of a flip chain.
++  static void SwapSurfaceContents(IDirectDrawSurface* surface1, IDirectDrawSurface* surface2) {
++    DDSURFACEDESC desc1 = { };
++    DDSURFACEDESC desc2 = { };
++    desc1.dwSize = sizeof(DDSURFACEDESC);
++    desc2.dwSize = sizeof(DDSURFACEDESC);
++
++    if (FAILED(surface1->Lock(nullptr, &desc1, DDLOCK_WAIT, nullptr)))
++      return;
++
++    if (FAILED(surface2->Lock(nullptr, &desc2, DDLOCK_WAIT, nullptr))) {
++      surface1->Unlock(nullptr);
++      return;
++    }
++
++    if (likely(desc1.dwWidth == desc2.dwWidth && desc1.dwHeight == desc2.dwHeight
++            && desc1.ddpfPixelFormat.dwRGBBitCount == desc2.ddpfPixelFormat.dwRGBBitCount)) {
++      const size_t rowSize = size_t(desc1.dwWidth) * (desc1.ddpfPixelFormat.dwRGBBitCount / 8);
++      uint8_t* row1 = static_cast<uint8_t*>(desc1.lpSurface);
++      uint8_t* row2 = static_cast<uint8_t*>(desc2.lpSurface);
++
++      for (uint32_t y = 0; y < desc1.dwHeight; y++) {
++        std::swap_ranges(row1, row1 + rowSize, row2);
++        row1 += desc1.lPitch;
++        row2 += desc2.lPitch;
++      }
++    } else {
++      Logger::warn("SwapSurfaceContents: Surface size or format mismatch");
++    }
++
++    surface2->Unlock(nullptr);
++    surface1->Unlock(nullptr);
++  }
++
+   DDrawSurface::DDrawSurface(
+         DDrawCommonSurface* commonSurf,
+         Com<IDirectDrawSurface>&& surfProxy,
+@@ -686,7 +721,8 @@
+         if (d3dOptions->emulateFrontBuffer) {
+           InitializeOrUploadD3D9();
+           // Workaround for primary surface image retention issues
+-          if (m_shadowSurf != nullptr && m_nextFlippable->GetCommonSurface()->IsDDrawSurfaceDirty())
++          if (m_shadowSurf != nullptr && !d3dOptions->flipSwapsBuffers
++           && m_nextFlippable->GetCommonSurface()->IsDDrawSurfaceDirty())
+             GetProxiedOrShadow()->BltFast(0, 0, m_nextFlippable->GetProxiedOrShadow(), nullptr, DDBLTFAST_NOCOLORKEY);
+         }
+         m_nextFlippable->InitializeOrUploadD3D9();
+@@ -700,6 +736,16 @@
+       const RECT* presentRect = commonD3DDevice->GetPresentRect();
+       d3d9Device->Present(NULL, presentRect, NULL, NULL);
+ 
++      // After a flip the back buffer holds the previous front buffer. Games that
++      // restore what they drew two frames ago rely on it, e.g. Gabriel Knight 3
++      // for its software cursor, which otherwise leaves trails.
++      if (unlikely(d3dOptions->emulateFrontBuffer && d3dOptions->flipSwapsBuffers
++                && m_shadowSurf != nullptr && m_nextFlippable != nullptr)) {
++        SwapSurfaceContents(GetProxiedOrShadow(), m_nextFlippable->GetProxiedOrShadow());
++        m_commonSurf->DirtyDDrawSurface();
++        m_nextFlippable->GetCommonSurface()->DirtyDDrawSurface();
++      }
++
+     } else {
+       HRESULT hr = m_proxy->Flip(overrideSurf != nullptr ? overrideSurf->GetProxied() : nullptr, dwFlags);
+       if (unlikely(FAILED(hr)))
+diff -ruN a/src/ddraw/ddraw_options.cpp b/src/ddraw/ddraw_options.cpp
+--- a/src/ddraw/ddraw_options.cpp
++++ b/src/ddraw/ddraw_options.cpp
+@@ -32,6 +32,7 @@
+     this->forceRTFlip             = config.getOption<bool>("ddraw.forceRTFlip",             false);
+     this->forceDCForwarding       = config.getOption<bool>("ddraw.forceDCForwarding",       false);
+     this->emulateFrontBuffer      = config.getOption<bool>("ddraw.emulateFrontBuffer",      false);
++    this->flipSwapsBuffers        = config.getOption<bool>("ddraw.flipSwapsBuffers",        false);
+     this->ignoreGammaRamp         = config.getOption<bool>("ddraw.ignoreGammaRamp",         false);
+     this->forceProxiedGammaRamp   = config.getOption<bool>("ddraw.forceProxiedGammaRamp",   false);
+     this->autoGenMipMaps          = config.getOption<bool>("ddraw.autoGenMipMaps",          false);
+diff -ruN a/src/ddraw/ddraw_options.h b/src/ddraw/ddraw_options.h
+--- a/src/ddraw/ddraw_options.h
++++ b/src/ddraw/ddraw_options.h
+@@ -118,6 +118,9 @@
+     /// Emulate an explicit D3D9 front buffer by uploading its content from DDraw
+     bool emulateFrontBuffer;
+ 
++    /// With an emulated front buffer, swap the front and back buffer contents on Flip
++    bool flipSwapsBuffers;
++
+     /// Ignore any application set gamma ramp
+     bool ignoreGammaRamp;
+ 
+diff -ruN a/src/util/config/config.cpp b/src/util/config/config.cpp
+--- a/src/util/config/config.cpp
++++ b/src/util/config/config.cpp
+@@ -2023,10 +2023,12 @@
+     { R"(\\Earth 2150.*\\Setup.exe$)", {{
+       { "ddraw.forceLegacyAspectRatio",     "True" },
+     }} },
+-    /* Gabriel Knight 3                           */
++    /* Gabriel Knight 3                           *
++     * Software cursor leaves trails in the menu  */
+     { R"(\\GK3\.exe$)", {{
+       { "ddraw.forceLegacyPresent",         "True" },
+       { "ddraw.emulateFrontBuffer",         "True" },
++      { "ddraw.flipSwapsBuffers",           "True" },
+     }} },
+ 
+     /**********************************************/
