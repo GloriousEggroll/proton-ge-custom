@@ -1097,6 +1097,10 @@ apply_all_in_dir() {
     apply_patch "../patches/wine-hotfixes/pending/comdlg32-fix-file-dialog-helper-crashes-and-leaks.patch"
     apply_patch "../patches/wine-hotfixes/pending/comdlg32-opt-in-vista-file-dialog.patch"
 
+    # Gabriel Knight 3 with D7VK: window updates swapped the shown client window with the Wine ddraw's unused GL surface, black/flickering videos and menu
+    echo "WINE: -PENDING- winex11: don't take the window from another client window on updates"
+    apply_patch "../patches/wine-hotfixes/pending/winex11-keep-the-attached-client-window-on-updates.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
