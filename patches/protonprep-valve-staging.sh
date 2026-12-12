@@ -773,6 +773,9 @@ apply_all_in_dir() {
     # Assetto Corsa + Custom Shaders Patch: CSP checks its signed dwrite.dll with CryptSIPVerifyIndirectData;
     # the stub made online servers (No Hesi scores, Setup Exchange) reject Linux clients
     apply_patch "../patches/wine-hotfixes/pending/wintrust-implement-cryptsipverifyindirectdata.patch"
+    # Assetto Corsa: the No Hesi Launcher updater requires a timestamped Authenticode signature; Wine did not
+    # record RFC 3161 timestamps as counter signers, so every update failed "publisher verification"
+    apply_patch "../patches/wine-hotfixes/pending/wintrust-record-rfc3161-timestamps.patch"
     # WritePrivateProfileStringA: values over 32766 characters failed and freed an uninitialized buffer
     apply_patch "../patches/wine-hotfixes/pending/kernel32-write-profile-string-a-allow-values-over-32k.patch"
     # Layered overlay DIRECT mode: input shape never updated for windows reaching past the screen (#752)
