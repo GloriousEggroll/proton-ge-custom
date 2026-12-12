@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vladyslav Karpenko <46854131+Vladkarok@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 18:03:08 +0100
+Subject: [PATCH] comdlg32: Remember the file dialog view mode.
+
+Keep the folder view mode the user last picked (Large Icons, Small Icons,
+List or Details) in HKCU\Software\Wine\FileDialog and open with it next
+time. The two dialogs have different defaults, so each gets its own
+REG_DWORD value: "ItemDialogViewMode" for the Vista-style item dialog
+(default Details, next to "ItemDialogSize") and "ClassicViewMode" for the
+Explorer-style dialog (default List). A value of the wrong size or with an
+unknown mode is ignored.
+
+The view mode is read when the dialog closes and stored only if it differs
+from the one the dialog had once initialization finished. That snapshot is
+taken at the end of WM_INITDIALOG, after CDN_INITDONE/CDN_FOLDERCHANGE/
+CDN_SELCHANGE and the item dialog's OnFolderChange/OnTypeChange events, so
+a mode set synchronously by the application or its hook during
+initialization (as in test_create_view_window2) is not mistaken for the
+user's choice. (An application changing the mode later via a posted message
+or timer cannot be distinguished from the user and is stored only for that
+dialog type.) A dialog whose mode was left alone writes nothing, so it
+cannot overwrite a newer choice saved by another dialog in the meantime.
+FILEDLG95_SHELL_Clean() clears FOIShellView after releasing it so a hook
+that synchronously cancels during init cannot leave a dangling pointer for
+the post-init snapshot.
+
+The item dialog now passes its folder settings to
+IExplorerBrowser_Initialize() instead of setting them afterwards through
+IExplorerBrowser_SetFolderSettings(), which, with no view created yet,
+only stored them and returned E_INVALIDARG. Initialize() adds
+FWF_NOCLIENTEDGE, which the old path dropped, but create_new_shellview()
+adds it again before every view is created, so the view gets the same
+flags.
+---
+ dlls/comdlg32/cdlg.h           |  2 +
+ dlls/comdlg32/filedlg.c        | 17 ++++++++-
+ dlls/comdlg32/filedlgbrowser.h |  1 +
+ dlls/comdlg32/itemdlg.c        | 69 ++++++++++++++++++++++++++++++----
+ 4 files changed, 80 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/comdlg32/cdlg.h b/dlls/comdlg32/cdlg.h
+index ff9b3fc5..34e9027d 100644
+--- a/dlls/comdlg32/cdlg.h
++++ b/dlls/comdlg32/cdlg.h
+@@ -181,6 +181,8 @@ int COMDLG32_SplitFileNames(LPWSTR lpstrEdit, UINT nStrLen, LPWSTR *lpstrFileLis
+ void FILEDLG95_OnOpenMessage(HWND hwnd, int idCaption, int idText);
+ void FILEDLG95_MRU_load_filename(LPWSTR stored_path);
+ void FILEDLG95_MRU_save_filename(LPCWSTR filename);
++UINT COMDLG32_GetSavedViewMode(const WCHAR *value_name, UINT default_mode);
++void COMDLG32_SaveViewMode(const WCHAR *value_name, UINT mode, UINT initial_mode);
+ void COMDLG32_FileNameAutoComplete(HWND control, PCIDLIST_ABSOLUTE folder, BOOL dirs_only);
+ void COMDLG32_FileNameAutoCompleteFolder(HWND control, PCIDLIST_ABSOLUTE folder);
+ 
+diff --git a/dlls/comdlg32/filedlg.c b/dlls/comdlg32/filedlg.c
+index 5a2e24df..86a4ea88 100644
+--- a/dlls/comdlg32/filedlg.c
++++ b/dlls/comdlg32/filedlg.c
+@@ -1484,6 +1484,16 @@ INT_PTR CALLBACK FileOpenDlgProc95(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM l
+          if(fodInfos->ofnInfos->Flags & OFN_EXPLORER)
+              SendCustomDlgNotificationMessage(hwnd,CDN_SELCHANGE);
+ 
++         /* taken at the end of WM_INITDIALOG after all hook notifications have
++          * run, so a view mode set by the hook is not saved as the user's choice */
++         if (fodInfos->Shell.FOIShellView)
++         {
++             FOLDERSETTINGS settings;
++
++             if (SUCCEEDED(IShellView_GetCurrentInfo(fodInfos->Shell.FOIShellView, &settings)))
++                 fodInfos->initial_view_mode = settings.ViewMode;
++         }
++
+          return 0;
+        }
+     case WM_SIZE:
+@@ -3068,7 +3078,7 @@ static LRESULT FILEDLG95_SHELL_Init(HWND hwnd)
+      fodInfos->ShellInfos.folderSettings.fFlags |= FWF_SINGLESEL;
+   }
+   fodInfos->ShellInfos.folderSettings.fFlags |= FWF_AUTOARRANGE | FWF_ALIGNLEFT;
+-  fodInfos->ShellInfos.folderSettings.ViewMode = FVM_LIST;
++  fodInfos->ShellInfos.folderSettings.ViewMode = COMDLG32_GetSavedViewMode(L"ClassicViewMode", FVM_LIST);
+ 
+   /* Construct the IShellBrowser interface */
+   fodInfos->Shell.FOIShellBrowser = IShellBrowserImpl_Construct(hwnd);
+@@ -3145,8 +3155,13 @@ static void FILEDLG95_SHELL_Clean(HWND hwnd)
+     /* clean Shell interfaces */
+     if (fodInfos->Shell.FOIShellView)
+     {
++      FOLDERSETTINGS settings;
++
++      if (SUCCEEDED(IShellView_GetCurrentInfo(fodInfos->Shell.FOIShellView, &settings)))
++        COMDLG32_SaveViewMode(L"ClassicViewMode", settings.ViewMode, fodInfos->initial_view_mode);
+       IShellView_DestroyViewWindow(fodInfos->Shell.FOIShellView);
+       IShellView_Release(fodInfos->Shell.FOIShellView);
++      fodInfos->Shell.FOIShellView = NULL;
+     }
+     if (fodInfos->Shell.FOIShellFolder)
+       IShellFolder_Release(fodInfos->Shell.FOIShellFolder);
+diff --git a/dlls/comdlg32/filedlgbrowser.h b/dlls/comdlg32/filedlgbrowser.h
+index cc6b8e2a..77b8c2fa 100644
+--- a/dlls/comdlg32/filedlgbrowser.h
++++ b/dlls/comdlg32/filedlgbrowser.h
+@@ -94,6 +94,7 @@ typedef struct
+ 
+     BOOL ole_initialized;
+     LPITEMIDLIST places[5];
++    UINT initial_view_mode;
+ } FileOpenDlgInfos;
+ 
+ BOOL FILEDLG95_ShowItemDialog(FileOpenDlgInfos *info, BOOL save, BOOL *ret);
+diff --git a/dlls/comdlg32/itemdlg.c b/dlls/comdlg32/itemdlg.c
+index bcf1ab57..3f0ab6bf 100644
+--- a/dlls/comdlg32/itemdlg.c
++++ b/dlls/comdlg32/itemdlg.c
+@@ -155,6 +155,7 @@ typedef struct FileDialogImpl {
+ 
+     BOOL ole_initialized;
+     BOOL ofn_mode;
++    UINT initial_view_mode;
+ 
+     HANDLE user_actctx;
+ } FileDialogImpl;
+@@ -2128,7 +2129,12 @@ static HRESULT init_explorerbrowser(FileDialogImpl *This)
+ 
+     IExplorerBrowser_SetOptions(This->peb, EBO_SHOWFRAMES | EBO_NOBORDER);
+ 
+-    hr = IExplorerBrowser_Initialize(This->peb, This->dlg_hwnd, &rc, NULL);
++    fos.ViewMode = COMDLG32_GetSavedViewMode(L"ItemDialogViewMode", FVM_DETAILS);
++    fos.fFlags = 0;
++    if(!(This->options & FOS_ALLOWMULTISELECT))
++        fos.fFlags |= FWF_SINGLESEL;
++
++    hr = IExplorerBrowser_Initialize(This->peb, This->dlg_hwnd, &rc, &fos);
+     if(FAILED(hr))
+     {
+         ERR("Failed to initialize the ExplorerBrowser control.\n");
+@@ -2140,13 +2146,6 @@ static HRESULT init_explorerbrowser(FileDialogImpl *This)
+     if(FAILED(hr))
+         ERR("Advise (ExplorerBrowser) failed.\n");
+ 
+-    /* Get previous options? */
+-    fos.ViewMode = fos.fFlags = 0;
+-    if(!(This->options & FOS_ALLOWMULTISELECT))
+-        fos.fFlags |= FWF_SINGLESEL;
+-
+-    IExplorerBrowser_SetFolderSettings(This->peb, &fos);
+-
+     hr = IExplorerBrowser_QueryInterface(This->peb, &IID_IObjectWithSite, (void**)&client);
+     if (hr == S_OK)
+     {
+@@ -2229,6 +2228,36 @@ static void save_dialog_size(HWND hwnd, UINT dpi_x, UINT dpi_y)
+     RegSetKeyValueW(HKEY_CURRENT_USER, filedlg_settings_key, L"ItemDialogSize", REG_BINARY, size, sizeof(size));
+ }
+ 
++/* The folder view mode the user last picked, kept apart for the item dialog
++ * ("ItemDialogViewMode") and the Explorer-style dialog ("ClassicViewMode"). */
++static BOOL is_remembered_view_mode(DWORD mode)
++{
++    return mode == FVM_ICON || mode == FVM_SMALLICON || mode == FVM_LIST || mode == FVM_DETAILS;
++}
++
++UINT COMDLG32_GetSavedViewMode(const WCHAR *value_name, UINT default_mode)
++{
++    DWORD mode, size = sizeof(mode);
++    LSTATUS status;
++
++    status = RegGetValueW(HKEY_CURRENT_USER, filedlg_settings_key, value_name, RRF_RT_REG_DWORD,
++            NULL, &mode, &size);
++    if (!status && size == sizeof(mode) && is_remembered_view_mode(mode))
++        return mode;
++    return default_mode;
++}
++
++/* Only store a mode the user switched to while the dialog was open, so a
++ * dialog left alone never overwrites what another dialog saved meanwhile. */
++void COMDLG32_SaveViewMode(const WCHAR *value_name, UINT mode, UINT initial_mode)
++{
++    DWORD value = mode;
++
++    if (!is_remembered_view_mode(mode) || !initial_mode || mode == initial_mode)
++        return;
++    RegSetKeyValueW(HKEY_CURRENT_USER, filedlg_settings_key, value_name, REG_DWORD, &value, sizeof(value));
++}
++
+ /* size a toolbar to its buttons */
+ static void fit_toolbar(HWND toolbar)
+ {
+@@ -2792,6 +2821,7 @@ static LRESULT on_wm_initdialog(HWND hwnd, LPARAM lParam)
+             (HANDLE)SetWindowLongPtrW(dropdown_hwnd, GWLP_WNDPROC, (LONG_PTR)dropdown_subclass_proc));
+     }
+ 
++    This->initial_view_mode = 0;
+     ctrl_container_reparent(This, This->dlg_hwnd);
+     init_explorerbrowser(This);
+     init_filename_autocomplete(This);
+@@ -2807,6 +2837,20 @@ static LRESULT on_wm_initdialog(HWND hwnd, LPARAM lParam)
+     if ((hitem = GetDlgItem(This->dlg_hwnd, IDC_FILENAME)))
+         SetFocus(hitem);
+ 
++    /* Taken last, so a view mode set by the application while the dialog
++     * initializes counts as the initial one and is not remembered. */
++    if (This->peb)
++    {
++        IFolderView *view;
++
++        if (SUCCEEDED(IExplorerBrowser_GetCurrentView(This->peb, &IID_IFolderView, (void **)&view)))
++        {
++            if (FAILED(IFolderView_GetCurrentViewMode(view, &This->initial_view_mode)))
++                This->initial_view_mode = 0;
++            IFolderView_Release(view);
++        }
++    }
++
+     return FALSE;
+ }
+ 
+@@ -2836,6 +2880,15 @@ static LRESULT on_wm_destroy(FileDialogImpl *This)
+ 
+     if(This->peb)
+     {
++        IFolderView *view;
++        UINT mode;
++
++        if (SUCCEEDED(IExplorerBrowser_GetCurrentView(This->peb, &IID_IFolderView, (void **)&view)))
++        {
++            if (SUCCEEDED(IFolderView_GetCurrentViewMode(view, &mode)))
++                COMDLG32_SaveViewMode(L"ItemDialogViewMode", mode, This->initial_view_mode);
++            IFolderView_Release(view);
++        }
+         IExplorerBrowser_Destroy(This->peb);
+         IExplorerBrowser_Release(This->peb);
+         This->peb = NULL;
+-- 
+2.56.1
+
