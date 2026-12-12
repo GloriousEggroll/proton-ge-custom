@@ -1108,6 +1108,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- win32u: use the Vulkan fullscreen hack on Wayland"
     apply_patch "../patches/wine-hotfixes/pending/win32u-fshack-scale-vulkan-swapchains-on-wayland.patch"
 
+    # Wine-Wayland: vsynced Vulkan games stopped while their window was on another workspace, The Finals crashed after a minute (#1120)
+    echo "WINE: -PENDING- win32u, winewayland: discard FIFO frames the compositor does not show"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-winewayland-discard-fifo-frames-the-compositor-does-not-show.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests

@@ -1,0 +1,342 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Sat, 12 Dec 2026 14:30:00 -0500
+Subject: [PATCH] win32u, winewayland: Discard FIFO frames the compositor does
+ not show.
+
+A FIFO present waits in host WSI until the compositor took the previous
+frame. Without wp_fifo_v1, Mesa learns that from a wl_surface.frame
+callback and waits for it without a timeout, also before the first
+frame in another present mode that follows a FIFO frame. Compositors
+send no frame callbacks for a surface they don't show, such as a window
+on another workspace, so a game that presents vsynced frames, or only
+some of them, stops in vkQueuePresentKHR for as long as its window stays
+there. The Finals takes that for a hang and crashes after 60 seconds in
+the background on Sway.
+
+win32u already discards the frames of a hidden window instead of
+presenting them (the image is released, the present fence signaled). Do
+the same for a window the compositor stopped showing:
+
+- win32u tracks the present mode of a host swapchain, and asks the
+  driver before it queues a frame the host would wait with, when it is
+  able to discard it.
+- winewayland requests a frame callback of its own with every FIFO
+  frame, which the frame's commit in host WSI carries along, and waits
+  up to 100 ms for the callback of the previous frame. If it doesn't
+  arrive the frame is discarded, and so is every later one after the
+  same wait, until the compositor shows the surface again.
+
+The game keeps running at about 10 frames per second while it is off
+screen, and goes back to its usual rate when it is shown again. Nothing
+changes for a visible window, for swapchains that only present in modes
+that don't wait (vsync off), for compositors with wp_fifo_v1, which
+keep a hidden surface going themselves, or for the other drivers.
+
+Link: https://github.com/GloriousEggroll/proton-ge-custom/issues/1120
+---
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -269,6 +269,14 @@
+     /* the present that prepare_present was called for is over, whether or not the frame was presented
+      * and whether or not the surface is still attached to a window, called from render thread */
+     void (*finish_present)( struct client_surface *surface );
++    /* a swapchain is about to queue a frame to the surface through host WSI, where the host waits for
++     * the compositor to take the previous frame: that one, this one (wait is set then) or both have a
++     * present mode that waits, called from render thread without locks; returning FALSE discards the
++     * frame instead, which the caller made sure is possible */
++    BOOL (*throttle_present)( struct client_surface *surface, BOOL wait );
++    /* the present that throttle_present returned TRUE for is over, queued when the host took the
++     * frame, called from render thread without locks */
++    void (*throttle_present_done)( struct client_surface *surface, BOOL queued );
+ };
+ 
+ struct client_surface
+@@ -300,6 +308,8 @@
+ W32KAPI void client_surface_present( struct client_surface *surface );
+ W32KAPI BOOL client_surface_prepare_present( struct client_surface *surface, BOOL superseded, BOOL discardable );
+ W32KAPI void client_surface_finish_present( struct client_surface *surface );
++W32KAPI BOOL client_surface_throttle_present( struct client_surface *surface, BOOL wait );
++W32KAPI void client_surface_throttle_present_done( struct client_surface *surface, BOOL queued );
+ W32KAPI void client_surface_update( struct client_surface *surface );
+ W32KAPI void update_client_surfaces( HWND hwnd );
+ W32KAPI void detach_client_surfaces( HWND hwnd );
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -463,6 +463,7 @@
+     BOOL client_active;             /* client-surface activation was committed */
+     BOOL native_presenter;          /* swapchain presents through host WSI */
+     LONG frame_discarded;           /* the driver had the last frame discarded instead of presented */
++    VkPresentModeKHR present_mode;  /* mode of the host swapchain, as of its last present */
+ 
+     /* fs hack data below */
+     UINT fshack_dpi;
+@@ -5893,6 +5894,7 @@
+ 
+     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
+     swapchain->surface = surface;
++    swapchain->present_mode = create_info_host.presentMode;
+     swapchain->presentation_generation =
+         ReadAcquire( &surface->client->presentation_generation );
+     surface->swapchain = swapchain;
+@@ -6943,6 +6945,12 @@
+     return FALSE;
+ }
+ 
++/* Whether a present in this mode waits in the host for the compositor to take the previous frame. */
++static BOOL present_mode_waits_for_compositor( VkPresentModeKHR mode )
++{
++    return mode == VK_PRESENT_MODE_FIFO_KHR || mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
++}
++
+ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentInfoKHR *client_present_info )
+ {
+     VkPresentInfoKHR present_info_data = *client_present_info;
+@@ -6956,6 +6964,7 @@
+     uint32_t hidden_indices_buffer[16], *hidden_indices = hidden_indices_buffer;
+     VkSemaphore *host_wait_semaphores = NULL;
+     const VkSwapchainPresentFenceInfoKHR *present_fence_info = NULL;
++    const VkSwapchainPresentModeInfoKHR *present_mode_info;
+     struct wine_managed_swapchain *first_managed = NULL;
+     uint32_t host_count = 0, hidden_count = 0;
+     BOOL skip_managed = FALSE;
+@@ -6964,6 +6973,7 @@
+     BOOL can_release = !!release_images;
+     struct client_surface **prepared;
+     uint32_t prepared_count = 0;
++    BOOL *throttled = NULL;
+     VkCommandBuffer *blit_cmds;
+     struct mempool pool = {0};
+     uint32_t blit_count = 0;
+@@ -6978,6 +6988,9 @@
+     if (present_info->swapchainCount > ARRAY_SIZE(hidden_indices_buffer) &&
+         !(hidden_indices = mem_alloc( &pool, present_info->swapchainCount * sizeof(*hidden_indices) ))) goto failed;
+     if (!(prepared = mem_alloc( &pool, present_info->swapchainCount * sizeof(*prepared) ))) goto failed;
++    if (!(throttled = mem_alloc( &pool, present_info->swapchainCount * sizeof(*throttled) ))) goto failed;
++    memset( throttled, 0, present_info->swapchainCount * sizeof(*throttled) );
++    present_mode_info = find_next_struct( present_info->pNext, VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR );
+ 
+     for (uint32_t i = 0; i < present_info->swapchainCount; ++i)
+     {
+@@ -7023,12 +7036,17 @@
+     for (uint32_t i = 0; i < present_info->swapchainCount; i++)
+     {
+         struct swapchain *swapchain = swapchain_from_handle( present_info->pSwapchains[i] );
++        VkPresentModeKHR present_mode;
++
+         if (swapchain->managed)
+         {
+             if (!first_managed) first_managed = swapchain->managed;
+             continue;
+         }
+         WriteRelease( &swapchain->frame_discarded, FALSE );
++        present_mode = swapchain->present_mode;
++        if (present_mode_info && i < present_mode_info->swapchainCount && present_mode_info->pPresentModes)
++            present_mode = present_mode_info->pPresentModes[i];
+         /* A hidden window is never shown, and on Wayland its client surface has no
+          * role, so the compositor never sends the frame callbacks a FIFO present
+          * waits for (NVIDIA blocks forever). Release the image instead, like the
+@@ -7051,6 +7069,24 @@
+                                                         present_is_superseded( present_info, i ), can_release );
+ 
+             prepared[prepared_count++] = swapchain->surface->client;
++            /* Neither is a window shown that the compositor keeps off screen, on
++             * another workspace for example, and the host waits for as long as it
++             * stays there: with a FIFO present, and with the first present in another
++             * mode that follows one. The driver knows when the compositor stopped
++             * taking the frames of the surface. */
++            if (show && can_release && (present_mode_waits_for_compositor( swapchain->present_mode ) ||
++                                        present_mode_waits_for_compositor( present_mode )))
++            {
++                if (client_surface_throttle_present( swapchain->surface->client,
++                                                     present_mode_waits_for_compositor( present_mode ) ))
++                    throttled[i] = TRUE;
++                else
++                {
++                    TRACE( "window %p is not on screen, discarding the frame of swapchain %p\n",
++                           swapchain->surface->hwnd, swapchain );
++                    show = FALSE;
++                }
++            }
+             if (!show && can_release)
+             {
+                 WriteRelease( &swapchain->frame_discarded, TRUE );
+@@ -7058,6 +7094,8 @@
+                 continue;
+             }
+         }
++        /* The mode given with a present is that of the host swapchain from then on. */
++        swapchain->present_mode = present_mode;
+         swapchains[host_count] = swapchain->obj.host.swapchain;
+         host_indices[host_count] = i;
+         host_count++;
+@@ -7262,6 +7300,11 @@
+         if (!ReadAcquire( &swapchain->frame_discarded ) &&
+             (!swapchain->managed || !swapchain->managed->discard || swapchain_res >= VK_SUCCESS))
+             client_surface_present( surface->client );
++        if (throttled[i])
++        {
++            client_surface_throttle_present_done( surface->client, swapchain_res >= VK_SUCCESS );
++            throttled[i] = FALSE;
++        }
+ 
+         if (swapchain->managed) continue; /* managed already set its own result */
+         if (swapchain_res < VK_SUCCESS) continue;
+@@ -7305,6 +7348,13 @@
+     }
+ 
+ failed:
++    /* presents that never got to the host */
++    for (uint32_t i = 0; throttled && i < client_present_info->swapchainCount; i++)
++    {
++        if (!throttled[i]) continue;
++        client_surface_throttle_present_done( swapchain_from_handle( client_present_info->pSwapchains[i] )->surface->client,
++                                              FALSE );
++    }
+     for (uint32_t i = 0; i < prepared_count; i++) client_surface_finish_present( prepared[i] );
+     mem_free( &pool );
+     return res;
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -424,6 +424,23 @@
+     pthread_mutex_unlock( &surfaces_lock );
+ }
+ 
++/* Asks the driver whether a frame that is about to be queued to the surface through host WSI should
++ * be discarded instead. The host waits for the compositor to take the previous frame when that one
++ * had a present mode that waits, and will wait for this one when wait is set, for as long as the
++ * compositor does not show the surface. The driver may wait for the previous frame itself, so this is
++ * called without the surfaces lock, by a caller that holds a reference to the surface. */
++BOOL client_surface_throttle_present( struct client_surface *surface, BOOL wait )
++{
++    if (!surface->funcs->throttle_present) return TRUE;
++    return surface->funcs->throttle_present( surface, wait );
++}
++
++/* Tells the driver whether the host took the frame that client_surface_throttle_present() let through. */
++void client_surface_throttle_present_done( struct client_surface *surface, BOOL queued )
++{
++    if (surface->funcs->throttle_present_done) surface->funcs->throttle_present_done( surface, queued );
++}
++
+ void client_surface_update( struct client_surface *surface )
+ {
+     pthread_mutex_lock( &surfaces_lock );
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -5818,6 +5818,107 @@
+     surface->host_present = FALSE;
+ }
+ 
++/* How long a frame may wait for the compositor to take the previous one before
++ * the surface counts as off screen, see wayland_client_surface_throttle_present(). */
++#define PRESENT_FRAME_TIMEOUT_MS 100
++
++/* Held while a frame callback is requested, until it is stored in the surface:
++ * its event must not find the surface without it. */
++static pthread_mutex_t present_frame_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++static void present_frame_done(void *data, struct wl_callback *wl_callback, uint32_t time)
++{
++    struct wayland_client_surface *surface = impl_from_client_surface(data);
++    void *current;
++
++    pthread_mutex_lock(&present_frame_mutex);
++    current = InterlockedCompareExchangePointer((void **)&surface->wl_callback, NULL, wl_callback);
++    pthread_mutex_unlock(&present_frame_mutex);
++
++    /* a callback that was cancelled is destroyed already */
++    if (current != wl_callback) return;
++    wl_callback_destroy(wl_callback);
++    if (surface->throttle) NtSetEvent(surface->throttle, NULL);
++}
++
++static const struct wl_callback_listener present_frame_listener =
++{
++    present_frame_done,
++};
++
++/* A FIFO present waits in host WSI until the compositor took the previous
++ * frame. A compositor without wp_fifo_v1 tells that with frame callbacks, and
++ * sends none for a surface that it does not show, such as one on another
++ * workspace. The present, the queue thread of the application and soon the
++ * application itself then wait for as long as the window stays there. A game
++ * that watches its threads takes that for a hang (The Finals crashes after a
++ * minute in the background).
++ *
++ * The host waits the same way with the first frame in another present mode
++ * that follows a FIFO frame.
++ *
++ * Wait for the previous frame here instead, with a frame callback of our own
++ * that the frame's commit in host WSI carries along. It arrives together with
++ * the one the host waits for, so nothing changes while the surface is shown.
++ * When it does not arrive in time the frame is discarded instead of queued,
++ * and so is every later one, each after the same wait, until the compositor
++ * shows the surface again and sends the callback of the last frame it got: the
++ * application keeps running, at a low rate, as it does behind an OpenGL
++ * drawable (see wayland_drawable_swap()).
++ *
++ * With wp_fifo_v1 the compositor keeps a hidden surface going itself. */
++static BOOL wayland_client_surface_throttle_present(struct client_surface *client, BOOL wait)
++{
++    static const LARGE_INTEGER timeout = {.QuadPart = PRESENT_FRAME_TIMEOUT_MS * -10000};
++    struct wayland_client_surface *surface = impl_from_client_surface(client);
++    struct wl_callback *callback;
++    HANDLE event;
++
++    if (process_wayland.wp_fifo_manager_v1_id) return TRUE;
++    if (!ReadAcquire(&client->native_ref) || surface->hwnd_dmabuf_producer) return TRUE;
++
++    if (ReadPointerAcquire((void **)&surface->wl_callback))
++    {
++        if (surface->throttle) NtWaitForSingleObject(surface->throttle, FALSE, &timeout);
++        if (ReadPointerAcquire((void **)&surface->wl_callback))
++        {
++            TRACE("hwnd=%p the compositor does not show %s, discarding the frame\n",
++                  client->hwnd, debugstr_client_surface(client));
++            return FALSE;
++        }
++    }
++
++    /* the host does not wait for a frame in another mode */
++    if (!wait) return TRUE;
++
++    if (!surface->throttle)
++    {
++        if (NtCreateEvent(&event, EVENT_ALL_ACCESS, NULL, SynchronizationEvent, TRUE)) return TRUE;
++        if (InterlockedCompareExchangePointer(&surface->throttle, event, NULL)) NtClose(event);
++    }
++    NtResetEvent(surface->throttle, NULL);
++    pthread_mutex_lock(&present_frame_mutex);
++    callback = wl_surface_frame(surface->wl_surface);
++    wl_callback_add_listener(callback, &present_frame_listener, client);
++    if ((callback = InterlockedExchangePointer((void **)&surface->wl_callback, callback)))
++        wl_callback_destroy(callback); /* of a present on another thread */
++    pthread_mutex_unlock(&present_frame_mutex);
++    return TRUE;
++}
++
++/* A frame that the host did not take was not committed either: its callback
++ * would stay outstanding, and hide every later frame. */
++static void wayland_client_surface_throttle_present_done(struct client_surface *client, BOOL queued)
++{
++    struct wayland_client_surface *surface = impl_from_client_surface(client);
++    struct wl_callback *callback;
++
++    if (queued) return;
++    if ((callback = InterlockedExchangePointer((void **)&surface->wl_callback, NULL)))
++        wl_callback_destroy(callback);
++    if (surface->throttle) NtSetEvent(surface->throttle, NULL);
++}
++
+ void set_client_surface(HWND hwnd, struct wayland_client_surface *new_client)
+ {
+     struct wayland_client_surface *owner;
+@@ -5901,6 +6002,8 @@
+     .present = wayland_client_surface_present,
+     .prepare_present = wayland_client_surface_prepare_present,
+     .finish_present = wayland_client_surface_finish_present,
++    .throttle_present = wayland_client_surface_throttle_present,
++    .throttle_present_done = wayland_client_surface_throttle_present_done,
+ };
+ 
+ static void client_dmabuf_feedback_handle_done(void *data, struct zwp_linux_dmabuf_feedback_v1 *feedback)
