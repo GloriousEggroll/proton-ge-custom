@@ -1,0 +1,157 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] winedmo: Play RTMP streams.
+
+Register the winedmo scheme handler for rtmp: and rtmps: and open such
+URLs through FFmpeg, the way RTSP URLs are opened. The source is not
+seekable, and without a duration it is reported as live
+(MFMEDIASOURCE_IS_LIVE), like RTSP.
+
+This is a deliberate difference from Windows. RTMP is not among the
+protocols Microsoft documents for Media Foundation
+(https://learn.microsoft.com/en-us/windows/win32/medfound/supported-protocols),
+so such a URL is expected to be rejected there, as it was in Wine so far:
+IMFMediaEngine::SetSource() returned MF_E_UNSUPPORTED_SCHEME. With this
+patch SetSource() succeeds and the stream plays, so an application that
+relies on RTMP being rejected behaves differently here. The Windows side
+was not checked on a Windows machine.
+
+The reason for the extension: Windows applications that also run on
+other platforms hand RTMP links to the media engine. VRChat video
+players accept rtmp:// and rtmps:// links for their AVPro player, and
+AVPro logs "Failed to open" for them (GE issue 1119).
+
+FFmpeg has to be built with the rtmp and rtmps protocols
+(--enable-protocol=rtmp --enable-protocol=rtmps, added to Proton's
+Makefile.in together with this patch). Without them the URL fails with
+"Protocol not found" and the media engine reports an error event.
+rtmpe and the HTTP tunnelled variants are not enabled.
+
+IMFMediaEngine in frame server mode, FFmpeg built with both protocols:
+a public RTMP live stream and a local FFmpeg RTMP server play with video
+and audio, the live characteristic is set and Play() sends PLAY and
+PLAYING. RTMPS plays through a local TLS proxy. A refused connection and
+an unknown stream name give MF_MEDIA_ENGINE_EVENT_ERROR, and ENDED
+arrives when the server ends the stream. Live HLS, MPEG-TS over HTTP,
+RTSP and MP4 over HTTP behave as before. In VRChat, iwaSync3 and
+YamaPlayer play a public rtmp:// live stream with this patch and an
+FFmpeg built with both protocols.
+
+Link: https://github.com/GloriousEggroll/proton-ge-custom/issues/1119
+---
+--- a/dlls/winedmo/media_source.c
++++ b/dlls/winedmo/media_source.c
+@@ -353,6 +353,7 @@
+     bool has_duration;
+     bool is_network;
+     bool is_rtsp;
++    bool is_rtmp;
+     bool is_http_stream;
+ 
+     struct winedmo_demuxer demuxer;
+@@ -2047,9 +2048,9 @@
+     {
+         *characteristics = MFMEDIASOURCE_CAN_PAUSE;
+         if (source->has_duration) *characteristics |= MFMEDIASOURCE_CAN_SEEK;
+-        /* A network stream without a duration is live: RTSP, or an endless HTTP stream such
++        /* A network stream without a duration is live: RTSP, RTMP, or an endless HTTP stream such
+          * as MPEG-TS. Live HLS is left out, the media engine reports it with a zero duration. */
+-        if ((source->is_rtsp || source->is_http_stream) && !source->has_duration)
++        if ((source->is_rtsp || source->is_rtmp || source->is_http_stream) && !source->has_duration)
+             *characteristics |= MFMEDIASOURCE_IS_LIVE;
+     }
+ 
+@@ -2311,12 +2312,19 @@
+             || !wcsnicmp(context->url, L"https://", 8)
+             || !wcsnicmp(context->url, L"rtsp://", 7)
+             || !wcsnicmp(context->url, L"rtspt://", 8)
+-            || !wcsnicmp(context->url, L"rtspu://", 8));
++            || !wcsnicmp(context->url, L"rtspu://", 8)
++            || !wcsnicmp(context->url, L"rtmp://", 7)
++            || !wcsnicmp(context->url, L"rtmps://", 8));
+     object->is_rtsp = context->url &&
+         (!wcsnicmp(context->url, L"rtsp://", 7)
+         || !wcsnicmp(context->url, L"rtspt://", 8)
+         || !wcsnicmp(context->url, L"rtspu://", 8));
+-    object->is_http_stream = object->is_network && !object->is_rtsp && !wcsstr(context->url, L".m3u8");
++    /* Not a Media Foundation protocol, see is_rtmp_url() in unix_demuxer.c. */
++    object->is_rtmp = context->url &&
++        (!wcsnicmp(context->url, L"rtmp://", 7)
++        || !wcsnicmp(context->url, L"rtmps://", 8));
++    object->is_http_stream = object->is_network && !object->is_rtsp && !object->is_rtmp
++            && !wcsstr(context->url, L".m3u8");
+     object->rate = 1.0f;
+     InitializeCriticalSectionEx(&object->cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
+     object->cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": cs");
+--- a/dlls/winedmo/unix_demuxer.c
++++ b/dlls/winedmo/unix_demuxer.c
+@@ -833,6 +833,15 @@
+             || av_stristart( url, "rtspu://", NULL ));
+ }
+ 
++/* RTMP is not a Media Foundation protocol: Microsoft's documentation does not list it, and
++ * such a URL is expected to fail on Windows with MF_E_UNSUPPORTED_SCHEME, as it did here
++ * before. It is supported as an extension because FFmpeg plays it and applications that
++ * also run on other platforms hand such URLs to the media engine (VRChat video players). */
++static BOOL is_rtmp_url( const char *url )
++{
++    return url && (av_stristart( url, "rtmp://", NULL ) || av_stristart( url, "rtmps://", NULL ));
++}
++
+ static void demuxer_free_context( struct demuxer *demuxer )
+ {
+     if (!demuxer->ctx) return;
+@@ -868,9 +877,10 @@
+     demuxer->timestamp_base = AV_NOPTS_VALUE;
+ 
+     if (!(demuxer->ctx = avformat_alloc_context())) goto failed;
+-    if (is_http_url( params->url ) || is_rtsp_url( params->url ))
++    if (is_http_url( params->url ) || is_rtsp_url( params->url ) || is_rtmp_url( params->url ))
+     {
+         BOOL hls = is_http_hls_url( params->url ), rtsp = is_rtsp_url( params->url );
++        BOOL rtmp = is_rtmp_url( params->url );
+         BOOL progressive = is_http_progressive_url( params->url );
+         AVDictionary *options = NULL;
+         const AVInputFormat *input_format = hls ? av_find_input_format( "hls" ) : NULL;
+@@ -887,13 +897,15 @@
+             /* FFmpeg accepts rtsp:// plus an explicit transport option. */
+             memmove( url + 4, url + 5, strlen( url + 5 ) + 1 );
+         }
+-        if (!rtsp)
++        if (rtmp) av_dict_set( &options, "protocol_whitelist", "rtmp,rtmps,tcp,tls", 0 );
++        else if (!rtsp)
+         {
+             /* HTTP HLS segments need not have media filename extensions. Probe
+              * their contents, but never allow remote playlists to open local files. */
+             av_dict_set( &options, "protocol_whitelist", "http,https,tls,rtp,tcp,udp,crypto,httpproxy,data", 0 );
+             av_dict_set( &options, "extension_picky", "0", 0 );
+         }
++        /* The timeout option of the rtmp protocol makes it listen for a connection instead. */
+         if (rtsp) av_dict_set( &options, "timeout", "15000000", 0 );
+         else if (!hls) av_dict_set( &options, "rw_timeout", "15000000", 0 );
+         if (progressive)
+@@ -928,7 +940,7 @@
+                 !(demuxer->ctx->pb->seekable & AVIO_SEEKABLE_NORMAL) ||
+                 avio_size( demuxer->ctx->pb ) < 0 || get_context_duration( demuxer->ctx ) <= 0))
+             demuxer->nonseekable = TRUE;
+-        else if (!hls && get_context_duration( demuxer->ctx ) == AV_NOPTS_VALUE && (rtsp ||
++        else if (!hls && get_context_duration( demuxer->ctx ) == AV_NOPTS_VALUE && (rtsp || rtmp ||
+                 (demuxer->ctx->pb && !(demuxer->ctx->pb->seekable & AVIO_SEEKABLE_NORMAL)
+                 && avio_size( demuxer->ctx->pb ) < 0)))
+             demuxer->nonseekable = TRUE;
+--- a/dlls/winedmo/winedmo.rgs
++++ b/dlls/winedmo/winedmo.rgs
+@@ -70,6 +70,14 @@
+                     {
+                         val '{587eeb6a-7336-4ebd-a4f2-91c948de622c}' = s 'winedmo Scheme Handler'
+                     }
++                    'rtmp:'
++                    {
++                        val '{587eeb6a-7336-4ebd-a4f2-91c948de622c}' = s 'winedmo Scheme Handler'
++                    }
++                    'rtmps:'
++                    {
++                        val '{587eeb6a-7336-4ebd-a4f2-91c948de622c}' = s 'winedmo Scheme Handler'
++                    }
+                 }
+             }
+         }
