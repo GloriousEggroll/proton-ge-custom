@@ -1123,6 +1123,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- winewayland: keep the constant alpha of a window when its surface gets a role"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-keep-the-constant-alpha-of-a-window-when-its-surface-gets-a-role.patch"
 
+    # From ulrieg (#1129): Autodesk Fusion's New Design dialog opened behind a black window. Qt's dimming overlay was an xdg_popup above the dialog, and mutter has no wp_alpha_modifier_v1
+    echo "WINE: -PENDING- winewayland: keep a popup covering its owner below the owner's dialogs"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-keep-a-popup-covering-its-owner-below-the-owners-dialogs.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests

@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ulrieg <ulriegdt@gmail.com>
+Date: Sun, 13 Dec 2026 10:51:55 +0200
+Subject: [PATCH 2/2] winewayland: Keep a popup covering its owner below the
+ owner's dialogs.
+
+Autodesk Fusion's New Design dialog opened behind a black window. Qt dims
+a window under a modal dialog with a popup covering it, owned by it and
+layered with a constant alpha (LWA_ALPHA 76). On Windows it is drawn over
+the owner and below the dialog.
+
+- As an unmanaged owned popup it became an xdg_popup of the owner, which
+  compositors keep above the owner's other toplevels, the dialog among
+  them. Attach a popup covering its owner's client area to the owner like
+  an owned window without WS_POPUP, which keeps it in the owner's surface
+  tree, below the dialog. Menus, tooltips and the like don't cover their
+  owner and are popups as before.
+- The constant alpha was only applied with wp_alpha_modifier_v1, which
+  mutter doesn't offer: the overlay was opaque, black. Where it is
+  missing, put the alpha in the pixels of an ARGB buffer instead.
+
+Link: https://github.com/GloriousEggroll/proton-ge-custom/issues/1129
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/winewayland.drv/window.c         | 32 +++++++++++++++++++
+ dlls/winewayland.drv/window_surface.c | 46 ++++++++++++++++++++++++++-
+ 2 files changed, 77 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index ce64bcc..927f536 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -1569,6 +1569,28 @@ static void retry_suppressed_popup(struct wayland_win_data *data, void *context)
+     NtUserPostMessage(data->hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0);
+ }
+ 
++/* Whether a window covers the client area of its owner, a window of this
++ * process, and stays within the owner: it is drawn over the owner like a
++ * part of it, as the overlay Qt dims a window with while one of its modal
++ * dialogs is open. A larger window, such as a fullscreen one, is not. */
++static BOOL covers_owner_client_area(HWND owner, const struct window_rects *rects)
++{
++    const RECT *rect = &rects->window;
++    struct wayland_win_data *data;
++    RECT client, window;
++
++    if (!(data = wayland_win_data_get(owner))) return FALSE;
++    client = data->rects.client;
++    window = data->rects.window;
++    wayland_win_data_release(data);
++
++    return !IsRectEmpty(&client) &&
++           rect->left <= client.left && rect->top <= client.top &&
++           rect->right >= client.right && rect->bottom >= client.bottom &&
++           rect->left >= window.left && rect->top >= window.top &&
++           rect->right <= window.right && rect->bottom <= window.bottom;
++}
++
+ /***********************************************************************
+  *           WAYLAND_WindowPosChanged
+  */
+@@ -1631,6 +1653,16 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+             owner = win32_owner;
+             attach_to_owner = TRUE;
+         }
++        /* So is a popup covering its owner, such as the overlay Qt dims a
++         * window with under a modal dialog. As an xdg_popup it went above the
++         * dialog, a toplevel, which Windows keeps above it (Autodesk Fusion's
++         * New Design dialog hidden behind a black window). */
++        else if ((win32_owner = NtUserGetWindowRelative(hwnd, GW_OWNER)) &&
++                 covers_owner_client_area(win32_owner, new_rects))
++        {
++            owner = win32_owner;
++            attach_to_owner = TRUE;
++        }
+     }
+ 
+     TRACE("hwnd %p toplevel %p owner %p owner_hint %p menu_owner %p new_rects %s after %p flags %08x\n",
+diff --git a/dlls/winewayland.drv/window_surface.c b/dlls/winewayland.drv/window_surface.c
+index 93af79a..70d3741 100644
+--- a/dlls/winewayland.drv/window_surface.c
++++ b/dlls/winewayland.drv/window_surface.c
+@@ -1044,6 +1044,42 @@ static void clear_pixel_region(struct wayland_shm_buffer *buffer, HRGN region)
+     free(rgndata);
+ }
+ 
++/* Give the pixels of a region the constant alpha of a layered window,
++ * premultiplied as wl_shm wants them. The window's own alpha bits are not
++ * used: it isn't drawn with per-pixel alpha. */
++static void apply_global_alpha(struct wayland_shm_buffer *buffer, HRGN region, BYTE alpha)
++{
++    RGNDATA *rgndata = get_region_data(region);
++    RECT buffer_rect = {0, 0, buffer->width, buffer->height};
++    RECT *rgn_rect, *rgn_rect_end;
++
++    if (!rgndata) return;
++
++    rgn_rect = (RECT *)rgndata->Buffer;
++    rgn_rect_end = rgn_rect + rgndata->rdh.nCount;
++
++    for (; rgn_rect < rgn_rect_end; rgn_rect++)
++    {
++        RECT rect;
++        int x, y;
++
++        if (!intersect_rect(&rect, rgn_rect, &buffer_rect)) continue;
++
++        for (y = rect.top; y < rect.bottom; y++)
++        {
++            UINT32 *pixel = (UINT32 *)buffer->map_data + (size_t)y * buffer->width;
++
++            for (x = rect.left; x < rect.right; x++)
++                pixel[x] = (UINT32)alpha << 24 |
++                           ((pixel[x] >> 16 & 0xff) * alpha / 255) << 16 |
++                           ((pixel[x] >> 8 & 0xff) * alpha / 255) << 8 |
++                           (pixel[x] & 0xff) * alpha / 255;
++        }
++    }
++
++    free(rgndata);
++}
++
+ static void wayland_shm_buffer_clear_outside_clip(struct wayland_shm_buffer *buffer,
+                                                   const RECT *dirty, HRGN clip_region)
+ {
+@@ -1177,6 +1213,7 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface,
+     HRGN copy_from_window_region = NULL;
+     HRGN self_paint_clip = NULL, clip_region = window_surface->clip_region;
+     uint32_t buffer_format;
++    BYTE global_alpha = 0xff;
+ 
+     if (!window_surface->app_painted_full && !window_surface->app_painted_region)
+     {
+@@ -1215,7 +1252,13 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface,
+         clip_region = self_paint_clip;
+     }
+ 
+-    buffer_format = (shape_bits || wws->occlusion_clipped || wws->layered) ?
++    /* The constant alpha of a layered window, such as the overlay Qt dims a
++     * window with under a modal dialog, goes in the pixels where the
++     * compositor can't apply it (mutter): the window was opaque, black. */
++    if (!wws->layered && !process_wayland.wp_alpha_modifier_v1 && window_surface->alpha_bits != ~0u)
++        global_alpha = window_surface->alpha_bits >> 24;
++
++    buffer_format = (shape_bits || wws->occlusion_clipped || wws->layered || global_alpha != 0xff) ?
+                     WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888;
+     if (wws->wayland_buffer_queue->format != buffer_format)
+     {
+@@ -1272,6 +1315,7 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface,
+ 
+     wayland_shm_buffer_copy_data(shm_buffer, color_bits, &surface_rect, copy_from_window_region,
+                                  (shape_bits || wws->occlusion_clipped) && !wws->layered);
++    if (global_alpha != 0xff) apply_global_alpha(shm_buffer, copy_from_window_region, global_alpha);
+     if (shape_bits) wayland_shm_buffer_copy_shape(shm_buffer, rect, shape_info, shape_bits);
+ 
+     gdi_over_region = window_surface->gdi_over_producer_region;
