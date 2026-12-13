@@ -1,0 +1,252 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] wineopenxr: Use vrclient's runtime information when SteamVR is not running.
+
+Valve's "vrclient, wineopenxr: Use IVRRuntimeInformation to initialize VR
+registry when compositor is not running" lets vrclient get SteamVR's
+Vulkan extension lists without the compositor. It stores them in
+HKCU\Software\Wine\VR (best_guess_vr_device, unmapped_PCIID:...,
+unmapped_openvr_vulkan_instance_extensions), and get_extensions() takes
+them from there instead of creating a test instance, which would start
+SteamVR.
+
+Our wineopenxr keeps its cache in HKCU\Software\Wine\XR and passed that
+key to get_extensions(), so the branch never matched. vrclient also
+writes is_hmd_present in both cases now, so the probe guard let every
+background query create a test instance: SteamVR's server was started by
+every game launch.
+
+Decide from vrclient's values instead:
+- best_guess_vr_device present: SteamVR is not running, use the lists
+  from the VR key. DXVK, vkd3d-proton and the OpenXR loader negotiation
+  get them without SteamVR being started, and the game's own
+  xrCreateInstance starts it.
+- is_hmd_present without best_guess_vr_device: SteamVR is running, create
+  the test instance as before.
+- vrclient's check failed: no probe, as before.
+
+vrclient writes is_hmd_present first and the lists later, so other
+callers wait for the final state; vrclient's own call, which comes before
+it sets the final state, does not wait. The wait for a state that never
+becomes final is done once per process. Runtimes other than SteamVR and
+the application's xrCreateInstance are probed as before.
+
+Goes with wineopenxr_steamvr_registration.patch: with that call gone the
+wineopenxr_init_registry export is only called by vrclient.
+
+Checked with a scratch build of wineopenxr.dll and a manifest marked as
+SteamVR plus hand-written VR key values, stock DLL against patched, in a
+container without a runtime. Not run against a real SteamVR, no headset
+session.
+---
+--- a/openxr_loader.c
++++ b/openxr_loader.c
+@@ -8,7 +8,14 @@
+ /* openxr_loader.c calls this from get_vulkan_extensions() when the XR registry cache
+  * hasn't been initialised yet. */
+ BOOL CDECL wineopenxr_init_registry(void);
+-static BOOL init_registry(BOOL from_application);
++/* Who asks for the registry initialization. */
++enum init_source
++{
++    INIT_FROM_VRCLIENT,    /* vrclient's initialization thread, after its own check is done */
++    INIT_FROM_QUERY,       /* DXVK, vkd3d-proton or the OpenXR loader asking for the extension lists */
++    INIT_FROM_APPLICATION, /* the application's own xrCreateInstance */
++};
++static BOOL init_registry(enum init_source source);
+ 
+ #include "wine/unixlib.h"
+ #include "wine/vulkan_driver.h"
+@@ -307,7 +314,7 @@
+   if (value == 1) {
+     if ((status = RegQueryValueExA(vr_key, "openxr_vulkan_instance_extensions", NULL, &type, NULL, &size))) {
+       RegCloseKey(vr_key);
+-      wineopenxr_init_registry();
++      init_registry(INIT_FROM_QUERY);
+       if ((status = RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Wine\\XR", 0, KEY_READ, &vr_key))) {
+         ERR("Could not open key, status %#lx.\n", status);
+         return FALSE;
+@@ -380,7 +387,7 @@
+     return XR_SUCCESS;
+   }
+ 
+-  wineopenxr_init_registry();
++  init_registry(INIT_FROM_QUERY);
+ 
+   if (!wine_openxr_unix_init_once()) {
+     return XR_ERROR_INITIALIZATION_FAILED;
+@@ -473,7 +480,7 @@
+   }
+ 
+   size = sizeof(str);
+-  if (!(status = RegQueryValueExA(vr_key, "best_guess_vr_device", NULL, NULL, (BYTE *)str, &size)))
++  if (vr_key && !(status = RegQueryValueExA(vr_key, "best_guess_vr_device", NULL, NULL, (BYTE *)str, &size)))
+   {
+     /* OpenVR was initialized without compositor running, use OpenVR registry info and don't attempt to initialize XR
+      * (avoid forcefully bringing compositor up). */
+@@ -664,7 +671,7 @@
+   };
+   /* Non-Steam launch paths do not run steam_helper, so populate the Wine XR
+    * registry cache when the OpenXR runtime is actually used. */
+-  init_registry(TRUE);
++  init_registry(INIT_FROM_APPLICATION);
+ 
+   UNIX_CALL_CHECKED(xrCreateInstance, &params);
+ 
+@@ -2188,23 +2195,35 @@
+ }
+ 
+ /* GE: SteamVR's xrCreateInstance launches SteamVR when it isn't running.
+- * DXVK, vkd3d-proton and wineboot query wineopenxr in every process,
+- * including Steam's d3ddriverquery64 probe at Steam startup, so probing
+- * SteamVR there starts it with Steam and with every non-VR game.
++ * DXVK and vkd3d-proton query wineopenxr in every process, including Steam's
++ * d3ddriverquery64 probe at Steam startup, so probing SteamVR there starts it
++ * with Steam and with every non-VR game.
+  *
+- * Like Valve's Proton, only probe SteamVR once vrclient's background check
+- * has found it running; vrclient sets is_hmd_present only then. Other
+- * runtimes are probed as before. A game's own xrCreateInstance still
+- * probes, since that game wants VR. */
+-static BOOL steamvr_probe_allowed(void)
++ * vrclient's background check tells the cases apart. With SteamVR running it
++ * leaves is_hmd_present and a test instance is safe. With SteamVR not running
++ * it gets the extension lists from the runtime without the compositor and
++ * leaves best_guess_vr_device; like Valve's Proton, take the lists from the
++ * VR key then. Other runtimes are probed as before. A game's own
++ * xrCreateInstance still probes, since that game wants VR. */
++enum steamvr_probe
++{
++    STEAMVR_PROBE_INSTANCE, /* create a test instance */
++    STEAMVR_PROBE_REGISTRY, /* use the lists vrclient left in the returned key */
++    STEAMVR_PROBE_NONE,
++};
++
++static enum steamvr_probe steamvr_probe_mode(BOOL from_vrclient, HKEY *ret_key)
+ {
+-    DWORD type, size, value;
++    enum steamvr_probe ret = STEAMVR_PROBE_NONE;
++    DWORD type, size, value, state;
++    static BOOL waited;
+     unsigned int i;
+-    BOOL ret = FALSE;
+     HKEY vr_key;
+ 
++    *ret_key = NULL;
++
+     if (!wine_openxr_unix_init_once() || !g_runtime_is_steamvr)
+-        return TRUE;
++        return STEAMVR_PROBE_INSTANCE;
+ 
+     if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Wine\\VR", 0, KEY_READ, &vr_key))
+     {
+@@ -2213,25 +2232,37 @@
+             goto done;
+     }
+ 
+-    /* vrclient's check runs on a thread; wait while it is still in progress. */
+-    for (i = 0; i < 200; ++i) /* 200 * 50ms = 10s */
+-    {
+-        size = sizeof(value);
+-        if (!RegQueryValueExA(vr_key, "is_hmd_present", NULL, &type, (BYTE *)&value, &size))
++    /* vrclient's check runs on a thread and writes is_hmd_present first. Its
++     * values are complete when vrclient calls us, which it does before it
++     * sets the final state, and for everyone else once the state is final.
++     * Wait for that once per process. */
++    for (i = 0; i < (waited ? 1 : 200); ++i) /* 200 * 50ms = 10s */
++    {
++        size = sizeof(state);
++        if (RegQueryValueExA(vr_key, "state", NULL, &type, (BYTE *)&state, &size) ||
++            type != REG_DWORD || state == ~0u)
++            break;
++        if (state || from_vrclient)
+         {
+-            ret = TRUE;
++            size = sizeof(value);
++            if (RegQueryValueExA(vr_key, "is_hmd_present", NULL, &type, (BYTE *)&value, &size))
++                break;
++            if (RegQueryValueExA(vr_key, "best_guess_vr_device", NULL, NULL, NULL, NULL))
++                ret = STEAMVR_PROBE_INSTANCE;
++            else
++                ret = STEAMVR_PROBE_REGISTRY;
+             break;
+         }
+-        size = sizeof(value);
+-        if (RegQueryValueExA(vr_key, "state", NULL, &type, (BYTE *)&value, &size) ||
+-            type != REG_DWORD || value)
+-            break;
+         Sleep(50);
+     }
+-    RegCloseKey(vr_key);
++    if (i == 200) waited = TRUE;
++
++    if (ret == STEAMVR_PROBE_REGISTRY) *ret_key = vr_key;
++    else RegCloseKey(vr_key);
+ 
+ done:
+-    if (!ret) TRACE("SteamVR is not running, not probing it.\n");
++    if (ret == STEAMVR_PROBE_NONE) TRACE("SteamVR is not running, not probing it.\n");
++    else if (ret == STEAMVR_PROBE_REGISTRY) TRACE("SteamVR is not running, using vrclient's runtime information.\n");
+     return ret;
+ }
+ 
+@@ -2252,17 +2283,18 @@
+     RegCloseKey(vr_key);
+ }
+ 
+-static BOOL init_registry(BOOL from_application)
++static BOOL init_registry(enum init_source source)
+ {
+     char *xr_inst_ext, *xr_dev_ext;
++    HKEY vr_key, steamvr_key = NULL;
+     uint32_t vid, pid;
+     LSTATUS status;
+-    HKEY vr_key;
+     DWORD state;
+ 
+     static void *init;
+ 
+-    if (!from_application && !steamvr_probe_allowed())
++    if (source != INIT_FROM_APPLICATION &&
++        steamvr_probe_mode(source == INIT_FROM_VRCLIENT, &steamvr_key) == STEAMVR_PROBE_NONE)
+     {
+         /* Don't wait for the XR cache in get_vulkan_extensions(). */
+         set_xr_unavailable();
+@@ -2270,16 +2302,20 @@
+     }
+ 
+     if (InterlockedCompareExchangePointer(&init, (void *)1, NULL))
++    {
++        if (steamvr_key) RegCloseKey(steamvr_key);
+         return TRUE;
++    }
+ 
+     if ((status = RegCreateKeyExW( HKEY_CURRENT_USER, L"Software\\Wine\\XR", 0, NULL,
+                                    REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &vr_key, NULL )))
+     {
+         WARN( "Could not open key, status %#lx.\n", status );
++        if (steamvr_key) RegCloseKey(steamvr_key);
+         return FALSE;
+     }
+ 
+-    if (!get_extensions( vr_key, &xr_inst_ext, &xr_dev_ext, &vid, &pid ))
++    if (!get_extensions( steamvr_key, &xr_inst_ext, &xr_dev_ext, &vid, &pid ))
+     {
+         TRACE( "Got XR extensions.\n" );
+         if ((status = RegSetValueExA( vr_key, "openxr_vulkan_instance_extensions", 0, REG_SZ,
+@@ -2304,13 +2340,15 @@
+     }
+ 
+     TRACE( "Initialized OpenXR registry entries\n" );
++    if (steamvr_key) RegCloseKey( steamvr_key );
+     RegCloseKey( vr_key );
+     return TRUE;
+ }
+ 
++/* Only vrclient's initialization thread calls this export. */
+ BOOL CDECL wineopenxr_init_registry(void)
+ {
+-    return init_registry(FALSE);
++    return init_registry(INIT_FROM_VRCLIENT);
+ }
+ 
+ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, void *reserved)
