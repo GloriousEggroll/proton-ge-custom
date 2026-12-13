@@ -1119,6 +1119,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- win32u, winewayland: discard FIFO frames the compositor does not show"
     apply_patch "../patches/wine-hotfixes/pending/win32u-winewayland-discard-fifo-frames-the-compositor-does-not-show.patch"
 
+    # The constant alpha of a layered window (LWA_ALPHA) was dropped when its surface got a role: such windows were opaque on compositors with wp_alpha_modifier_v1 (#1129)
+    echo "WINE: -PENDING- winewayland: keep the constant alpha of a window when its surface gets a role"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-keep-the-constant-alpha-of-a-window-when-its-surface-gets-a-role.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests

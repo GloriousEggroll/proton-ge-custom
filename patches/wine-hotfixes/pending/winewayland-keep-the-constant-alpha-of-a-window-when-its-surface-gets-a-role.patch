@@ -1,0 +1,151 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Sun, 13 Dec 2026 15:00:00 -0500
+Subject: [PATCH 1/2] winewayland: Keep the constant alpha of a window when its
+ surface gets a role.
+
+A window with a constant alpha (SetLayeredWindowAttributes() with
+LWA_ALPHA, or the constant alpha of UpdateLayeredWindow()) was drawn
+opaque on compositors that have wp_alpha_modifier_v1, such as wlroots
+ones.
+
+The multiplier was sent once, when the surface was created. Since the
+child rendering patches, wayland_surface_sync_alpha() runs when a surface
+gets its role and applies surface->alpha_multiplier. Nothing ever set
+that, so the sync destroyed the alpha modifier object of the surface, and
+wayland_surface_set_opacity() did nothing from then on.
+
+Keep the multiplier in the surface, and in the window data the flush path
+compares it with, so that the sync applies it instead of removing it. A
+call that does not change the multiplier sends nothing.
+
+Seen with the test program of the issue below on labwc 0.20: an owned
+overlay with LWA_ALPHA 76 was opaque black instead of dimming its owner,
+and a layered top-level window stayed opaque while its alpha went from 0
+to 255.
+
+Link: https://github.com/GloriousEggroll/proton-ge-custom/issues/1129
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ dlls/winewayland.drv/wayland_surface.c | 22 ++++++++++++++--------
+ dlls/winewayland.drv/waylanddrv.h      |  1 +
+ dlls/winewayland.drv/window.c          |  9 ++++++++-
+ 3 files changed, 23 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 796b062..74b2436 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -1511,15 +1511,13 @@ struct wayland_surface *wayland_surface_create(HWND hwnd)
+         ERR("Failed to create wp_viewport Wayland surface\n");
+         goto err;
+     }
++    surface->alpha_multiplier = UINT32_MAX;
+     if (process_wayland.wp_alpha_modifier_v1)
+     {
+         COLORREF key;
+         DWORD flags;
+         BYTE alpha;
+ 
+-        surface->wp_alpha_modifier_surface_v1 =
+-            wp_alpha_modifier_v1_get_surface(process_wayland.wp_alpha_modifier_v1, surface->wl_surface);
+-
+         if (!NtUserGetLayeredWindowAttributes(hwnd, &key, &alpha, &flags)) flags = 0;
+         wayland_surface_set_opacity(surface, alpha, flags);
+     }
+@@ -1527,7 +1525,6 @@ struct wayland_surface *wayland_surface_create(HWND hwnd)
+     surface->window.scale = 1.0;
+     surface->comitted.scale = 0.0;
+     surface->ensured_contents = WAYLAND_SURFACE_NOT_ENSURED;
+-    surface->alpha_multiplier = UINT32_MAX;
+ 
+     return surface;
+ 
+@@ -6545,14 +6542,23 @@ void wayland_surface_assign_icon(struct wayland_surface *surface)
+     }
+ }
+ 
++UINT32 wayland_alpha_multiplier(BYTE alpha, UINT flags)
++{
++    return (flags & LWA_ALPHA) ? (UINT32_MAX / 0xff) * alpha : UINT32_MAX;
++}
++
+ void wayland_surface_set_opacity(struct wayland_surface *surface, BYTE alpha, UINT flags)
+ {
+-    uint32_t opacity;
++    UINT32 multiplier = wayland_alpha_multiplier(alpha, flags);
++
++    if (multiplier == surface->alpha_multiplier) return;
+ 
+-    if (!surface->wp_alpha_modifier_surface_v1) return;
++    /* Kept in the surface: wayland_surface_sync_alpha() applies it again
++     * when the surface gets its role. */
++    surface->alpha_multiplier = multiplier;
++    if (!process_wayland.wp_alpha_modifier_v1) return;
+ 
+-    opacity = (flags & LWA_ALPHA) ? (UINT32_MAX / 0xff) * alpha : UINT32_MAX;
+-    wp_alpha_modifier_surface_v1_set_multiplier(surface->wp_alpha_modifier_surface_v1, opacity);
++    wayland_surface_sync_alpha(surface);
+     wl_surface_commit(surface->wl_surface);
+     wl_display_flush(process_wayland.wl_display);
+ }
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 811adce..41dfc20 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -703,6 +703,7 @@ void wayland_surface_ensure_contents(struct wayland_surface *surface,
+ void wayland_surface_set_title(struct wayland_surface *surface, LPCWSTR title);
+ void wayland_surface_assign_icon(struct wayland_surface *surface);
+ void wayland_surface_set_icon_buffer(struct wayland_surface *surface, UINT type, const ICONINFO *ii);
++UINT32 wayland_alpha_multiplier(BYTE alpha, UINT flags);
+ void wayland_surface_set_opacity(struct wayland_surface *surface, BYTE alpha, UINT flags);
+ void wayland_surface_flash_window(struct wayland_surface *surface);
+ void wayland_surface_activate(struct wayland_surface *surface);
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 795e0b8..ce64bcc 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -76,6 +76,9 @@ static struct wayland_win_data *wayland_win_data_create(HWND hwnd, const struct
+ {
+     struct wayland_win_data *data;
+     struct rb_entry *rb_entry;
++    COLORREF key;
++    DWORD flags;
++    BYTE alpha;
+     HWND parent;
+ 
+     /* Don't create win data for desktop or HWND_MESSAGE windows. */
+@@ -89,7 +92,8 @@ static struct wayland_win_data *wayland_win_data_create(HWND hwnd, const struct
+     data->rects = *rects;
+     data->ime_enabled = FALSE;
+     data->num_ime_children = 0;
+-    data->alpha_multiplier = UINT32_MAX;
++    if (!NtUserGetLayeredWindowAttributes(hwnd, &key, &alpha, &flags)) flags = 0;
++    data->alpha_multiplier = wayland_alpha_multiplier(alpha, flags);
+     list_init(&data->client_surfaces);
+ 
+     pthread_mutex_lock(&win_data_mutex);
+@@ -2159,6 +2163,7 @@ void WAYLAND_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWO
+ 
+     if (!(data = wayland_win_data_get(hwnd))) return;
+ 
++    data->alpha_multiplier = wayland_alpha_multiplier(alpha, flags);
+     if ((surface = data->wayland_surface))
+         wayland_surface_set_opacity(surface, alpha, flags);
+     data->layered_attribs_set = TRUE;
+@@ -2223,6 +2228,7 @@ void WAYLAND_SetWindowStyle(HWND hwnd, INT offset, STYLESTRUCT *style)
+     /* Changing WS_EX_LAYERED resets attributes */
+     if (offset == GWL_EXSTYLE && (changed & WS_EX_LAYERED))
+     {
++        data->alpha_multiplier = UINT32_MAX;
+         if ((surface = data->wayland_surface))
+             wayland_surface_set_opacity(surface, 0, 0);
+         data->layered_attribs_set = FALSE;
+@@ -2313,6 +2319,7 @@ void WAYLAND_UpdateLayeredWindow(HWND hwnd, BYTE alpha, UINT flags)
+ 
+     if (!(data = wayland_win_data_get(hwnd))) return;
+ 
++    data->alpha_multiplier = wayland_alpha_multiplier(alpha, flags);
+     if ((surface = data->wayland_surface))
+         wayland_surface_set_opacity(surface, alpha, flags);
+ 
