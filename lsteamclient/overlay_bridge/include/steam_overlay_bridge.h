@@ -70,7 +70,10 @@ GE_OVERLAY_API struct ge_overlay_wayland_surface *ge_overlay_wayland_surface_cre
 GE_OVERLAY_API void ge_overlay_wayland_surface_destroy(struct ge_overlay_wayland_surface *surface);
 GE_OVERLAY_API void ge_overlay_wayland_surface_dispatch(struct ge_overlay_wayland_surface *surface);
 void ge_overlay_wayland_set_cursor_shape(uint32_t shape);
-void ge_overlay_wayland_set_cursor_position(int32_t x, int32_t y);
+/* x,y: the pointer in the surface that has it; frame_x,frame_y: where the
+ * frame with the overlay starts in that surface. */
+void ge_overlay_wayland_set_cursor_position(int32_t x, int32_t y,
+                                            int32_t frame_x, int32_t frame_y);
 void ge_overlay_wayland_set_overlay_active(int active);
 void ge_overlay_wayland_set_x11_cursor(int in_use);
 /* Set on bridge threads Wine didn't create: they can't call into Wine. */
@@ -83,6 +86,30 @@ GE_OVERLAY_API void ge_overlay_external_wayland_attach(
     uint32_t width, uint32_t height);
 GE_OVERLAY_API void ge_overlay_external_wayland_dispatch(
     int32_t x, int32_t y, uint32_t width, uint32_t height);
+/* Lets Steam draw the overlay into the frame of an OpenGL game, where the
+ * bridge does that instead of showing an overlay window. Called on the game's
+ * thread with its context current, its back buffer finished and a viewport
+ * covering it, before the frame is swapped. context identifies the game's
+ * context. The drawable is raw_width x raw_height pixels on screen at x,y in
+ * the game's toplevel surface, its buffer is width x height. Returns whether
+ * Steam drew. */
+GE_OVERLAY_API int ge_overlay_external_wayland_present(
+    void *context, int32_t x, int32_t y,
+    uint32_t raw_width, uint32_t raw_height,
+    uint32_t width, uint32_t height);
+/* Whether ge_overlay_external_wayland_present() is going to be used rather
+ * than an overlay window. Can be asked before the first frame, and the answer
+ * holds for the process: Wine takes the EGL hooks of other preloaded libraries
+ * (MangoHud) only then, as they draw on the overlay window otherwise. */
+GE_OVERLAY_API int ge_overlay_external_wayland_inline_opengl(void);
+/* The surface that shows the frames ge_overlay_external_wayland_present()
+ * draws into, told before a frame is committed to it: the pointer cursor of
+ * the open overlay is a child of it. ..._destroyed() has to be called before
+ * a surface that was told here is destroyed. */
+GE_OVERLAY_API void ge_overlay_external_wayland_opengl_surface(
+    struct wl_surface *surface);
+GE_OVERLAY_API void ge_overlay_external_wayland_opengl_surface_destroyed(
+    struct wl_surface *surface);
 /* Maps a rect in raw monitor pixels onto the X11 output showing that monitor. */
 GE_OVERLAY_API int ge_overlay_external_wayland_map_rect(
     int32_t monitor_x, int32_t monitor_y,
@@ -96,6 +123,12 @@ void ge_overlay_bridge_enable_opengl_presenter(int32_t x, int32_t y,
                                                uint32_t height);
 void ge_overlay_bridge_present_opengl(int32_t x, int32_t y,
                                       uint32_t width, uint32_t height);
+int ge_overlay_bridge_enable_inline_opengl(void);
+int ge_overlay_bridge_inline_opengl_supported(void);
+int ge_overlay_bridge_inline_opengl_requested(void);
+int ge_overlay_bridge_present_inline(void *context, int32_t offset_x, int32_t offset_y,
+                                     uint32_t raw_width, uint32_t raw_height,
+                                     uint32_t width, uint32_t height);
 void ge_overlay_bridge_focus(int focused);
 void ge_overlay_bridge_pump(void);
 int ge_overlay_bridge_filter_key(uint32_t time, uint32_t key, int pressed,

@@ -45,6 +45,8 @@ struct ge_overlay_wayland_surface
     struct wl_surface *overlay_cursor_root_surface;
     struct wl_subsurface *overlay_cursor_root_subsurface;
     struct wl_buffer *overlay_cursor_root_buffer;
+    /* The surface the cursor was put above, see ensure_overlay_cursor(). */
+    struct wl_surface *overlay_cursor_parent;
     struct xkb_context *xkb_context;
     struct xkb_keymap *xkb_keymap;
     struct xkb_state *xkb_state;
@@ -79,6 +81,12 @@ struct ge_overlay_wayland_surface
 static pthread_mutex_t input_surface_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* The GLX overlay draws the cursor in an X11 window above it. */
 static int x11_cursor_in_use;
+/* The surface that shows the frames Steam draws its overlay into, where Wine
+ * tells (OpenGL), and where it starts in the surface that has the pointer.
+ * Under focused_pointer_mutex. */
+static struct wl_surface *external_frame_surface;
+static int external_frame_x;
+static int external_frame_y;
 static struct ge_overlay_wayland_surface *process_input_surface;
 static pthread_mutex_t external_surface_mutex = PTHREAD_MUTEX_INITIALIZER;
 static struct ge_overlay_wayland_surface *external_input_surface;
@@ -199,6 +207,7 @@ static void destroy_overlay_cursor(struct ge_overlay_wayland_surface *surface)
         wl_buffer_destroy(surface->overlay_cursor_root_buffer);
         surface->overlay_cursor_root_buffer = NULL;
     }
+    surface->overlay_cursor_parent = NULL;
 }
 
 /* A 1x1 transparent buffer, to map the cursor's parent surface. */
@@ -267,9 +276,25 @@ static const struct wp_fractional_scale_v1_listener fractional_scale_listener =
     .preferred_scale = fractional_scale_preferred,
 };
 
+/* The pointer position is relative to the surface that has the pointer. */
+static void set_overlay_cursor_position(struct ge_overlay_wayland_surface *surface)
+{
+    int x = surface->pointer_x - surface->cursor_hotspot_x;
+    int y = surface->pointer_y - surface->cursor_hotspot_y;
+
+    if (!surface->target_surface && external_frame_surface &&
+        surface->overlay_cursor_parent == external_frame_surface)
+    {
+        x -= external_frame_x;
+        y -= external_frame_y;
+    }
+    wl_subsurface_set_position(surface->overlay_cursor_subsurface, x, y);
+}
+
 static int ensure_overlay_cursor(struct ge_overlay_wayland_surface *surface)
 {
     struct wl_region *empty_region;
+    struct wl_surface *parent;
 
     if (surface->overlay_cursor_surface &&
         surface->overlay_cursor_subsurface)
@@ -279,6 +304,16 @@ static int ensure_overlay_cursor(struct ge_overlay_wayland_surface *surface)
         !surface->pointer_serial || !surface->compositor ||
         !surface->subcompositor)
         return 0;
+
+    /* The cursor has to be a child of the surface that shows the game's
+     * frames: that one is above the surface with the pointer (Wine's toplevel
+     * surface), and a new sub-surface is only added when its parent is
+     * committed, which Wine doesn't do with every frame of the game. Without
+     * such a surface the cursor is added to the toplevel surface as before,
+     * where an OpenGL or Vulkan picture hides it. */
+    parent = surface->target_surface ? surface->target_surface :
+             external_frame_surface ? external_frame_surface :
+                                      surface->pointer_surface;
 
     surface->overlay_cursor_surface =
         wl_compositor_create_surface(surface->compositor);
@@ -314,21 +349,17 @@ static int ensure_overlay_cursor(struct ge_overlay_wayland_surface *surface)
     wl_proxy_set_queue((struct wl_proxy *)surface->overlay_cursor_root_surface,
                        surface->queue);
     surface->overlay_cursor_root_subsurface = wl_subcompositor_get_subsurface(
-        surface->subcompositor, surface->overlay_cursor_root_surface,
-        surface->target_surface ? surface->target_surface :
-                                  surface->pointer_surface);
+        surface->subcompositor, surface->overlay_cursor_root_surface, parent);
     if (!surface->overlay_cursor_root_subsurface)
     {
         destroy_overlay_cursor(surface);
         return 0;
     }
+    surface->overlay_cursor_parent = parent;
     wl_proxy_set_queue((struct wl_proxy *)surface->overlay_cursor_root_subsurface,
                        surface->queue);
     wl_subsurface_set_desync(surface->overlay_cursor_root_subsurface);
-    wl_subsurface_place_above(
-        surface->overlay_cursor_root_subsurface,
-        surface->target_surface ? surface->target_surface :
-                                  surface->pointer_surface);
+    wl_subsurface_place_above(surface->overlay_cursor_root_subsurface, parent);
     if ((empty_region = wl_compositor_create_region(surface->compositor)))
     {
         wl_surface_set_input_region(surface->overlay_cursor_root_surface,
@@ -386,10 +417,7 @@ static void apply_overlay_cursor_shape(
 
     surface->cursor_hotspot_x = (int)image->hotspot_x;
     surface->cursor_hotspot_y = (int)image->hotspot_y;
-    wl_subsurface_set_position(
-        surface->overlay_cursor_subsurface,
-        surface->pointer_x - surface->cursor_hotspot_x,
-        surface->pointer_y - surface->cursor_hotspot_y);
+    set_overlay_cursor_position(surface);
     wl_surface_attach(surface->overlay_cursor_surface,
                       wl_cursor_image_get_buffer(image), 0, 0);
     wl_surface_damage(surface->overlay_cursor_surface, 0, 0,
@@ -417,19 +445,19 @@ void ge_overlay_wayland_set_cursor_shape(uint32_t shape)
     pthread_mutex_unlock(&focused_pointer_mutex);
 }
 
-void ge_overlay_wayland_set_cursor_position(int32_t x, int32_t y)
+void ge_overlay_wayland_set_cursor_position(int32_t x, int32_t y,
+                                            int32_t frame_x, int32_t frame_y)
 {
     pthread_mutex_lock(&focused_pointer_mutex);
+    external_frame_x = frame_x;
+    external_frame_y = frame_y;
     if (focused_pointer)
     {
         focused_pointer->pointer_x = x;
         focused_pointer->pointer_y = y;
         if (focused_pointer->overlay_cursor_subsurface)
         {
-            wl_subsurface_set_position(
-                focused_pointer->overlay_cursor_subsurface,
-                x - focused_pointer->cursor_hotspot_x,
-                y - focused_pointer->cursor_hotspot_y);
+            set_overlay_cursor_position(focused_pointer);
             commit_overlay_cursor_position(focused_pointer);
             wl_display_flush(focused_pointer->display);
         }
@@ -1284,7 +1312,10 @@ void ge_overlay_external_wayland_attach(struct wl_display *display,
     pthread_mutex_lock(&external_surface_mutex);
     if (!external_input_surface && display)
     {
-        ge_overlay_bridge_enable_opengl_presenter(x, y, width, height);
+        /* Steam draws into the game's own frame where it can; the overlay
+         * window is for where it can't. */
+        if (!ge_overlay_bridge_enable_inline_opengl())
+            ge_overlay_bridge_enable_opengl_presenter(x, y, width, height);
         external_input_surface =
             ge_overlay_wayland_surface_create(display, NULL);
         if (external_input_surface)
@@ -1297,6 +1328,61 @@ void ge_overlay_external_wayland_attach(struct wl_display *display,
         }
     }
     pthread_mutex_unlock(&external_surface_mutex);
+}
+
+int ge_overlay_external_wayland_inline_opengl(void)
+{
+    return ge_overlay_bridge_inline_opengl_supported();
+}
+
+void ge_overlay_external_wayland_opengl_surface(struct wl_surface *wl_surface)
+{
+    int changed;
+
+    if (!wl_surface) return;
+
+    pthread_mutex_lock(&focused_pointer_mutex);
+    changed = wl_surface != external_frame_surface;
+    pthread_mutex_unlock(&focused_pointer_mutex);
+    /* The overlay window, where that is used, has a cursor window above it. */
+    if (!changed || !ge_overlay_bridge_inline_opengl_requested()) return;
+
+    pthread_mutex_lock(&focused_pointer_mutex);
+    external_frame_surface = wl_surface;
+    if (focused_pointer && !focused_pointer->target_surface)
+    {
+        if (focused_pointer->overlay_cursor_surface &&
+            focused_pointer->overlay_cursor_parent != wl_surface)
+            destroy_overlay_cursor(focused_pointer);
+        if (focused_pointer->overlay_cursor_active)
+            apply_overlay_cursor_shape(focused_pointer, requested_cursor_shape);
+        wl_display_flush(focused_pointer->display);
+    }
+    pthread_mutex_unlock(&focused_pointer_mutex);
+    overlay_trace("the overlay cursor goes above the surface of the game's OpenGL frame");
+}
+
+void ge_overlay_external_wayland_opengl_surface_destroyed(struct wl_surface *wl_surface)
+{
+    if (!wl_surface) return;
+
+    pthread_mutex_lock(&focused_pointer_mutex);
+    if (external_frame_surface == wl_surface) external_frame_surface = NULL;
+    if (focused_pointer && !focused_pointer->target_surface &&
+        focused_pointer->overlay_cursor_parent == wl_surface)
+    {
+        destroy_overlay_cursor(focused_pointer);
+        wl_display_flush(focused_pointer->display);
+    }
+    pthread_mutex_unlock(&focused_pointer_mutex);
+}
+
+int ge_overlay_external_wayland_present(void *context, int32_t x, int32_t y,
+                                        uint32_t raw_width, uint32_t raw_height,
+                                        uint32_t width, uint32_t height)
+{
+    return ge_overlay_bridge_present_inline(context, x, y, raw_width, raw_height,
+                                            width, height);
 }
 
 void ge_overlay_external_wayland_dispatch(int32_t x, int32_t y,

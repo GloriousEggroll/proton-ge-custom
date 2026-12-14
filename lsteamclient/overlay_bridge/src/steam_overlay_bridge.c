@@ -9,6 +9,7 @@
 #include "x11_focus.h"
 
 #include <dlfcn.h>
+#include <link.h>
 #include <linux/input.h>
 #include <math.h>
 #include <pthread.h>
@@ -28,6 +29,7 @@
 #include <X11/Xcursor/Xcursor.h>
 #include <X11/extensions/shape.h>
 #include <X11/Xlib.h>
+#include <X11/Xlibint.h>
 #include <X11/Xutil.h>
 
 #define GE_WHEEL_DELTA 120
@@ -252,6 +254,62 @@ static int overlay_glx_thread_running;
 static int overlay_glx_thread_ready;
 static int overlay_glx_thread_failed;
 static int overlay_glx_stop;
+
+/* Steam draws the overlay into the frame of the OpenGL game itself, see
+ * ge_overlay_bridge_present_inline(). No GLX window then: the bridge keeps its
+ * InputOnly proxy, as for Vulkan, and the game's drawable takes the place of
+ * the overlay window for the pointer. */
+#define OVERLAY_INLINE_CONTEXTS 16
+
+typedef int (*glx_standin_begin_fn)(Display *, GLXDrawable, GLXContext);
+typedef void (*glx_standin_end_fn)(unsigned int *, unsigned int *, unsigned int *);
+
+struct overlay_inline_context
+{
+    void *context;
+    GLXContext token;
+    uint64_t used;
+};
+
+static int overlay_inline_requested;
+static glx_standin_begin_fn glx_standin_begin;
+static glx_standin_end_fn glx_standin_end;
+/* Offset of the drawable in the game's toplevel surface and its buffer size
+ * over its size on screen, both in buffer pixels (overlay_mutex). */
+static int overlay_inline_offset_x;
+static int overlay_inline_offset_y;
+static double overlay_inline_ratio_x = 1.0;
+static double overlay_inline_ratio_y = 1.0;
+static int overlay_inline_width;
+static int overlay_inline_height;
+/* Used on the presenting thread only (overlay_inline_mutex). */
+static pthread_mutex_t overlay_inline_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct overlay_inline_context overlay_inline_contexts[OVERLAY_INLINE_CONTEXTS];
+static XVisualInfo *overlay_inline_visual;
+static uint64_t overlay_inline_clock;
+static int overlay_inline_window_width;
+static int overlay_inline_window_height;
+static int overlay_inline_window_shaped;
+static int overlay_inline_reported;
+static int overlay_inline_errors_ignored;
+/* Steam's hook left the frame alone but swapped past the stand-in, or no GLX
+ * context could be made: the game's frames are no longer touched. */
+static int overlay_inline_failed;
+/* Guarded by overlay_mutex: -1 until worked out, see inline_opengl_supported(). */
+static int overlay_inline_supported = -1;
+static char overlay_inline_refusal[160];
+static struct overlay_prime
+{
+    enum overlay_prime_state
+    {
+        OVERLAY_PRIME_FIRST_SWAP,
+        OVERLAY_PRIME_WAIT_FOCUS,
+        OVERLAY_PRIME_WAIT_ENABLE,
+        OVERLAY_PRIME_WAIT_DISABLE,
+        OVERLAY_PRIME_COMPLETE,
+    } state;
+    uint64_t deadline;
+} overlay_inline_prime;
 
 static int request_overlay_control_state(int closed);
 
@@ -691,17 +749,66 @@ static XVisualInfo *choose_overlay_glx_visual(Display *display, int screen)
     return best;
 }
 
+/* Steam's GLX overlay is opened and closed once, out of sight, when the game
+ * first has focus. Returns whether Steam's swap hook may run for this frame:
+ * GLX tracking starts with one swap, and Steam's temporary active frame is
+ * not shown during the activation/closure handshake. */
+static int overlay_prime_step(struct overlay_prime *prime)
+{
+    if (prime->state == OVERLAY_PRIME_WAIT_FOCUS)
+    {
+        int focused;
+
+        pthread_mutex_lock(&overlay_mutex);
+        focused = overlay_requested_focus && overlay_focus_owner;
+        pthread_mutex_unlock(&overlay_mutex);
+
+        if (focused && request_overlay_control_state(0))
+        {
+            prime->state = OVERLAY_PRIME_WAIT_ENABLE;
+            prime->deadline = monotonic_msec() + 1000;
+            overlay_trace("requested hidden OpenGL overlay initialization\n");
+        }
+    }
+    else if (prime->state == OVERLAY_PRIME_WAIT_ENABLE)
+    {
+        if ((overlay_is_enabled && overlay_is_enabled()) ||
+            monotonic_msec() >= prime->deadline)
+        {
+            if (request_overlay_control_state(1))
+            {
+                prime->state = OVERLAY_PRIME_WAIT_DISABLE;
+                prime->deadline = monotonic_msec() + 1000;
+                overlay_trace("requested initial OpenGL overlay closure\n");
+            }
+        }
+    }
+    else if (prime->state == OVERLAY_PRIME_WAIT_DISABLE)
+    {
+        if (!overlay_is_enabled || !overlay_is_enabled())
+        {
+            prime->state = OVERLAY_PRIME_COMPLETE;
+            overlay_trace("completed hidden OpenGL overlay initialization\n");
+        }
+        else if (monotonic_msec() >= prime->deadline)
+        {
+            request_overlay_control_state(1);
+            prime->deadline = monotonic_msec() + 1000;
+        }
+    }
+
+    if (prime->state == OVERLAY_PRIME_FIRST_SWAP)
+    {
+        prime->state = OVERLAY_PRIME_WAIT_FOCUS;
+        return 1;
+    }
+    return prime->state == OVERLAY_PRIME_WAIT_FOCUS ||
+           prime->state == OVERLAY_PRIME_COMPLETE;
+}
+
 static void *run_opengl_presenter(void *arg)
 {
-    enum
-    {
-        OVERLAY_PRIME_FIRST_SWAP,
-        OVERLAY_PRIME_WAIT_FOCUS,
-        OVERLAY_PRIME_WAIT_ENABLE,
-        OVERLAY_PRIME_WAIT_DISABLE,
-        OVERLAY_PRIME_COMPLETE,
-    } prime_state = OVERLAY_PRIME_FIRST_SWAP;
-    uint64_t prime_deadline = 0;
+    struct overlay_prime prime = {OVERLAY_PRIME_FIRST_SWAP, 0};
     unsigned long frame = 0;
     int window_width = 1, window_height = 1; /* created at 1x1, see init_overlay_bridge */
     int context_current;
@@ -731,6 +838,7 @@ static void *run_opengl_presenter(void *arg)
         int geometry_dirty;
         int x, y, width, height;
         int stop;
+        int swap;
 
         pthread_mutex_lock(&overlay_glx_mutex);
         while (!overlay_glx_stop && frame == overlay_glx_frame)
@@ -762,65 +870,13 @@ static void *run_opengl_presenter(void *arg)
         glViewport(0, 0, width, height);
         glClear(GL_COLOR_BUFFER_BIT);
 
-        if (prime_state == OVERLAY_PRIME_WAIT_FOCUS)
-        {
-            int focused;
-
-            pthread_mutex_lock(&overlay_mutex);
-            focused = overlay_requested_focus && overlay_focus_owner;
-            pthread_mutex_unlock(&overlay_mutex);
-
-            if (focused && request_overlay_control_state(0))
-            {
-                prime_state = OVERLAY_PRIME_WAIT_ENABLE;
-                prime_deadline = monotonic_msec() + 1000;
-                overlay_trace("requested hidden OpenGL overlay initialization\n");
-            }
-        }
-        else if (prime_state == OVERLAY_PRIME_WAIT_ENABLE)
-        {
-            if ((overlay_is_enabled && overlay_is_enabled()) ||
-                monotonic_msec() >= prime_deadline)
-            {
-                if (request_overlay_control_state(1))
-                {
-                    prime_state = OVERLAY_PRIME_WAIT_DISABLE;
-                    prime_deadline = monotonic_msec() + 1000;
-                    overlay_trace("requested initial OpenGL overlay closure\n");
-                }
-            }
-        }
-        else if (prime_state == OVERLAY_PRIME_WAIT_DISABLE)
-        {
-            if (!overlay_is_enabled || !overlay_is_enabled())
-            {
-                prime_state = OVERLAY_PRIME_COMPLETE;
-                overlay_trace("completed hidden OpenGL overlay initialization\n");
-            }
-            else if (monotonic_msec() >= prime_deadline)
-            {
-                request_overlay_control_state(1);
-                prime_deadline = monotonic_msec() + 1000;
-            }
-        }
+        swap = overlay_prime_step(&prime);
 
         /* This resolves to gameoverlayrenderer.so's GLX hook. It operates on
          * this private drawable and never sees Wine's EGL context or surface. */
         if (overlay_needs_present) overlay_needs_present();
 
-        /* Initialize GLX tracking with one transparent swap. During the
-         * activation/closure handshake, do not present Steam's temporary
-         * active frame to the user. */
-        if (prime_state == OVERLAY_PRIME_FIRST_SWAP)
-        {
-            glXSwapBuffers(overlay_display, overlay_window);
-            prime_state = OVERLAY_PRIME_WAIT_FOCUS;
-        }
-        else if (prime_state == OVERLAY_PRIME_WAIT_FOCUS ||
-                 prime_state == OVERLAY_PRIME_COMPLETE)
-        {
-            glXSwapBuffers(overlay_display, overlay_window);
-        }
+        if (swap) glXSwapBuffers(overlay_display, overlay_window);
     }
 
     glXMakeCurrent(overlay_display, None, NULL);
@@ -1493,11 +1549,13 @@ static int overlay_x11_after_request(Display *display)
 /* Offset of the GLX overlay window in the game's toplevel surface. */
 static int overlay_offset_x(void)
 {
+    if (overlay_inline_requested) return overlay_inline_offset_x;
     return overlay_opengl_requested ? overlay_surface_offset_x : 0;
 }
 
 static int overlay_offset_y(void)
 {
+    if (overlay_inline_requested) return overlay_inline_offset_y;
     return overlay_opengl_requested ? overlay_surface_offset_y : 0;
 }
 
@@ -2083,6 +2141,502 @@ disabled:
     return 0;
 }
 
+/* Whether a loaded object has a definition of its own for a dynamic symbol:
+ * 1 if it has, 0 if not, -1 if its symbol table cannot be read. */
+static int object_defines_symbol(const struct dl_phdr_info *info,
+                                 const char *name)
+{
+    const ElfW(Dyn) *dyn = NULL;
+    const ElfW(Sym) *symtab = NULL;
+    const ElfW(Sym) *sym;
+    const uint32_t *gnu_hash = NULL;
+    const uint32_t *sysv_hash = NULL;
+    const unsigned char *c;
+    const char *strtab = NULL;
+    uintptr_t base = (uintptr_t)info->dlpi_addr;
+    size_t strsz = 0;
+    uint32_t hash, index, steps;
+    int i;
+
+    for (i = 0; i < info->dlpi_phnum; ++i)
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC)
+            dyn = (const ElfW(Dyn) *)(base + info->dlpi_phdr[i].p_vaddr);
+    if (!dyn) return 0;
+
+    for (; dyn->d_tag != DT_NULL; ++dyn)
+    {
+        /* The loader has turned these into addresses where it could write
+         * to the dynamic section; where it could not they are offsets. */
+        uintptr_t ptr = (uintptr_t)dyn->d_un.d_ptr;
+
+        if (ptr < base) ptr += base;
+        if (dyn->d_tag == DT_SYMTAB) symtab = (const ElfW(Sym) *)ptr;
+        else if (dyn->d_tag == DT_STRTAB) strtab = (const char *)ptr;
+        else if (dyn->d_tag == DT_GNU_HASH) gnu_hash = (const uint32_t *)ptr;
+        else if (dyn->d_tag == DT_HASH) sysv_hash = (const uint32_t *)ptr;
+        else if (dyn->d_tag == DT_STRSZ) strsz = (size_t)dyn->d_un.d_val;
+    }
+    if (!symtab || !strtab || !strsz) return -1;
+
+    if (gnu_hash)
+    {
+        uint32_t nbuckets = gnu_hash[0];
+        uint32_t first = gnu_hash[1];
+        const uint32_t *buckets = (const uint32_t *)
+            ((const ElfW(Addr) *)&gnu_hash[4] + gnu_hash[2]);
+        const uint32_t *chain = buckets + nbuckets;
+
+        if (!nbuckets) return 0;
+        for (hash = 5381, c = (const unsigned char *)name; *c; ++c)
+            hash = hash * 33 + *c;
+        if ((index = buckets[hash % nbuckets]) < first) return 0;
+        for (;; ++index)
+        {
+            uint32_t entry = chain[index - first];
+
+            sym = &symtab[index];
+            if (!((entry ^ hash) >> 1) && sym->st_shndx != SHN_UNDEF &&
+                sym->st_name < strsz && !strcmp(strtab + sym->st_name, name))
+                return 1;
+            if (entry & 1) return 0;
+        }
+    }
+
+    if (sysv_hash)
+    {
+        uint32_t nbucket = sysv_hash[0];
+        uint32_t nchain = sysv_hash[1];
+        const uint32_t *bucket = &sysv_hash[2];
+        const uint32_t *chain = bucket + nbucket;
+
+        if (!nbucket) return 0;
+        for (hash = 0, c = (const unsigned char *)name; *c; ++c)
+        {
+            uint32_t high;
+
+            hash = (hash << 4) + *c;
+            if ((high = hash & 0xf0000000)) hash ^= high >> 24;
+            hash &= ~high;
+        }
+        for (index = bucket[hash % nbucket], steps = 0;
+             index && index < nchain && steps < nchain;
+             index = chain[index], ++steps)
+        {
+            sym = &symtab[index];
+            if (sym->st_shndx != SHN_UNDEF && sym->st_name < strsz &&
+                !strcmp(strtab + sym->st_name, name))
+                return 1;
+        }
+        return 0;
+    }
+    return -1;
+}
+
+struct object_order
+{
+    const void *renderer;
+    const void *standin;
+    int index;
+    int renderer_index;
+    int standin_index;
+    /* a library loaded between the two with GLX functions of its own */
+    char between[64];
+};
+
+static int object_order_callback(struct dl_phdr_info *info, size_t size, void *data)
+{
+    /* what gameoverlayrenderer.so has to get from the stand-in */
+    static const char *const standin_functions[] =
+    {
+        "glXSwapBuffers", "glXGetCurrentContext", "glXMakeCurrent",
+    };
+    struct object_order *order = data;
+    int is_renderer = 0;
+    int is_standin = 0;
+    size_t n;
+    int i;
+
+    (void)size;
+    for (i = 0; i < info->dlpi_phnum; ++i)
+    {
+        const ElfW(Phdr) *phdr = &info->dlpi_phdr[i];
+        uintptr_t start = (uintptr_t)info->dlpi_addr + phdr->p_vaddr;
+
+        if (phdr->p_type != PT_LOAD) continue;
+        if ((uintptr_t)order->renderer - start < phdr->p_memsz) is_renderer = 1;
+        if ((uintptr_t)order->standin - start < phdr->p_memsz) is_standin = 1;
+    }
+    if (is_renderer) order->renderer_index = order->index;
+    if (is_standin) order->standin_index = order->index;
+
+    if (!is_renderer && !is_standin && order->renderer_index >= 0 &&
+        order->standin_index < 0 && !order->between[0])
+    {
+        for (n = 0; n < sizeof(standin_functions) / sizeof(standin_functions[0]); ++n)
+        {
+            const char *name = info->dlpi_name ? info->dlpi_name : "";
+            const char *file = strrchr(name, '/');
+
+            if (!object_defines_symbol(info, standin_functions[n])) continue;
+            file = file ? file + 1 : name;
+            snprintf(order->between, sizeof(order->between), "%s",
+                     *file ? file : "a library");
+            break;
+        }
+    }
+    ++order->index;
+    return 0;
+}
+
+/* Whether the process is set up for it. Called with overlay_mutex held. The
+ * answer is worked out once: Wine asks before its first frame and chooses its
+ * EGL functions by it, so it must not change afterwards. Nothing here depends
+ * on more than the environment and the libraries preloaded into the process. */
+static int inline_opengl_supported(void)
+{
+    struct object_order order = {.renderer_index = -1, .standin_index = -1};
+    glx_standin_begin_fn begin;
+    glx_standin_end_fn end;
+    const char *reason = NULL;
+    char between[160];
+    Dl_info info;
+
+    if (overlay_inline_supported >= 0) return overlay_inline_supported;
+
+    begin = (glx_standin_begin_fn)dlsym(RTLD_DEFAULT,
+                                        "ge_steam_overlay_glx_standin_begin");
+    end = (glx_standin_end_fn)dlsym(RTLD_DEFAULT,
+                                    "ge_steam_overlay_glx_standin_end");
+    if (!env_enabled("WINE_WAYLAND_STEAM_OVERLAY_INLINE", 1))
+        reason = "it is turned off";
+    else if (!resolve_overlay_renderer_hook())
+        reason = "gameoverlayrenderer.so is not loaded";
+    else if (!begin || !end)
+        reason = "the GLX stand-in is not preloaded";
+    else if (!dladdr((void *)glXSwapBuffers, &info) ||
+             info.dli_fbase != overlay_renderer_base)
+        reason = "glXSwapBuffers is not Steam's hook";
+    else
+    {
+        /* Steam finds its real glXSwapBuffers in the next library after
+         * itself in the search order that has one. That has to be the
+         * stand-in: not libGL, and not the hook of another preloaded
+         * library either. MangoHud's, for one, swaps through libGL itself,
+         * so the stand-in behind it would never be called. */
+        order.renderer = (const void *)overlay_check_if_event;
+        order.standin = (const void *)begin;
+        dl_iterate_phdr(object_order_callback, &order);
+        if (order.renderer_index < 0 || order.standin_index < order.renderer_index)
+            reason = "the GLX stand-in is not loaded after gameoverlayrenderer.so";
+        else if (order.between[0])
+        {
+            snprintf(between, sizeof(between),
+                     "%s has GLX functions between gameoverlayrenderer.so "
+                     "and the GLX stand-in", order.between);
+            reason = between;
+        }
+    }
+
+    if (!reason)
+    {
+        glx_standin_begin = begin;
+        glx_standin_end = end;
+    }
+    else
+        snprintf(overlay_inline_refusal, sizeof(overlay_inline_refusal), "%s", reason);
+    overlay_inline_supported = !reason;
+    return overlay_inline_supported;
+}
+
+/* For Wine, before it draws: whether ge_overlay_bridge_enable_inline_opengl()
+ * is going to choose the game's frame. Changes nothing in the bridge. */
+int ge_overlay_bridge_inline_opengl_supported(void)
+{
+    int supported;
+
+    pthread_mutex_lock(&overlay_mutex);
+    supported = !overlay_opengl_requested && inline_opengl_supported();
+    pthread_mutex_unlock(&overlay_mutex);
+    return supported;
+}
+
+/* Whether Steam draws into the game's OpenGL frame in this process. */
+int ge_overlay_bridge_inline_opengl_requested(void)
+{
+    int requested;
+
+    pthread_mutex_lock(&overlay_mutex);
+    requested = overlay_inline_requested;
+    pthread_mutex_unlock(&overlay_mutex);
+    return requested;
+}
+
+/* Steam draws the overlay of an OpenGL game, and takes its screenshots, in its
+ * glXSwapBuffers hook. With the GLX stand-in preloaded behind Steam's library
+ * the bridge can call that hook on the game's own EGL context, and no overlay
+ * window is needed. Returns 0 where that isn't possible; the caller uses the
+ * overlay window then. */
+int ge_overlay_bridge_enable_inline_opengl(void)
+{
+    char refusal[sizeof(overlay_inline_refusal)] = "";
+
+    pthread_mutex_lock(&overlay_mutex);
+    if (overlay_inline_requested)
+    {
+        pthread_mutex_unlock(&overlay_mutex);
+        return 1;
+    }
+
+    if (overlay_opengl_requested)
+        snprintf(refusal, sizeof(refusal), "the overlay window is in use");
+    else if (!inline_opengl_supported())
+        snprintf(refusal, sizeof(refusal), "%s", overlay_inline_refusal);
+    else
+        overlay_inline_requested = 1;
+    pthread_mutex_unlock(&overlay_mutex);
+
+    if (refusal[0])
+        overlay_trace("not drawing into the game's OpenGL frame: %s\n", refusal);
+    else
+        overlay_trace("Steam draws the OpenGL overlay into the game's frame\n");
+    return !refusal[0];
+}
+
+/* Steam keeps its GL objects per GLX context. The game's contexts are EGL
+ * ones, so each gets a GLX context of the bridge's display to stand for it.
+ * These are never made current; real ones, so that nothing Steam does with
+ * the value can fault. */
+static GLXContext overlay_inline_token(void *context)
+{
+    struct overlay_inline_context *slot = &overlay_inline_contexts[0];
+    GLXContext token;
+    int i;
+
+    for (i = 0; i < OVERLAY_INLINE_CONTEXTS; ++i)
+    {
+        struct overlay_inline_context *entry = &overlay_inline_contexts[i];
+
+        if (entry->token && entry->context == context)
+        {
+            entry->used = ++overlay_inline_clock;
+            return entry->token;
+        }
+        if (slot->token && (!entry->token || entry->used < slot->used))
+            slot = entry;
+    }
+
+    if (!overlay_inline_visual)
+    {
+        int double_buffered[] = {GLX_RGBA, GLX_DOUBLEBUFFER, None};
+        int single_buffered[] = {GLX_RGBA, None};
+        int screen = DefaultScreen(overlay_display);
+
+        overlay_inline_visual = glXChooseVisual(overlay_display, screen,
+                                                double_buffered);
+        if (!overlay_inline_visual)
+            overlay_inline_visual = glXChooseVisual(overlay_display, screen,
+                                                    single_buffered);
+    }
+    if (!overlay_inline_visual ||
+        !(token = glXCreateContext(overlay_display, overlay_inline_visual,
+                                   NULL, True)))
+    {
+        overlay_trace("failed to create a GLX context for the game's context, "
+                      "no longer drawing into the game's frame\n");
+        overlay_inline_failed = 1;
+        return NULL;
+    }
+
+    /* Made before the replaced one goes, so that it can't get its address:
+     * Steam would take it for the context it knew. */
+    if (slot->token) glXDestroyContext(overlay_display, slot->token);
+    slot->context = context;
+    slot->token = token;
+    slot->used = ++overlay_inline_clock;
+    overlay_trace("GLX context %p stands for the game's context %p\n",
+                  (void *)token, context);
+    return token;
+}
+
+static void destroy_inline_resources(void)
+{
+    int i;
+
+    for (i = 0; i < OVERLAY_INLINE_CONTEXTS; ++i)
+    {
+        if (overlay_display && overlay_inline_contexts[i].token)
+            glXDestroyContext(overlay_display, overlay_inline_contexts[i].token);
+    }
+    memset(overlay_inline_contexts, 0, sizeof(overlay_inline_contexts));
+    if (overlay_inline_visual) XFree(overlay_inline_visual);
+    overlay_inline_visual = NULL;
+    overlay_inline_window_width = 0;
+    overlay_inline_window_height = 0;
+    overlay_inline_window_shaped = 0;
+    overlay_inline_reported = 0;
+    overlay_inline_errors_ignored = 0;
+    overlay_inline_failed = 0;
+    overlay_inline_prime.state = OVERLAY_PRIME_FIRST_SWAP;
+    overlay_inline_prime.deadline = 0;
+}
+
+/* Steam's hook is given the proxy window as its drawable, on the game's
+ * thread. An X11 error from anything it does with that, such as a real GLX
+ * swap of it, must not reach the process-wide Xlib error handler: the default
+ * one exits the game, and the one gameoverlayrenderer.so puts in its place
+ * calls the handler of the program, which a Wayland game does not have.
+ * XSetErrorHandler is process-wide, so handle the errors of this private
+ * connection only. Xlib asks this handler only about errors it reads while
+ * it waits for a reply, which is why the caller syncs where one may be
+ * pending. */
+static int ignore_inline_x11_error(Display *display, xError *error,
+                                   XExtCodes *codes, int *ret_code)
+{
+    (void)display;
+    (void)error;
+    (void)codes;
+    *ret_code = 0;
+    return 1;
+}
+
+/* Steam reads the size of the drawable it is given from the X server. Give
+ * the proxy the size of the game's buffer, at the origin as its events are
+ * in buffer pixels. It takes its events from the bridge and none from the X
+ * server, and must not take any from the X11 windows below it. */
+static int resize_inline_window(int width, int height)
+{
+    if (!overlay_inline_window_shaped)
+    {
+        XserverRegion region = XFixesCreateRegion(overlay_display, NULL, 0);
+
+        if (region)
+        {
+            XFixesSetWindowShapeRegion(overlay_display, overlay_window,
+                                       ShapeInput, 0, 0, region);
+            XFixesDestroyRegion(overlay_display, region);
+            overlay_inline_window_shaped = 1;
+        }
+        else
+        {
+            overlay_trace("failed to create an empty input region for the proxy\n");
+            overlay_inline_window_shaped = -1;
+        }
+    }
+    if (overlay_inline_window_shaped < 0)
+    {
+        overlay_inline_failed = 1;
+        return 0;
+    }
+
+    XMoveResizeWindow(overlay_display, overlay_window, 0, 0,
+                      (unsigned int)width, (unsigned int)height);
+    prime_overlay_screen_size((unsigned int)width, (unsigned int)height);
+    overlay_inline_window_width = width;
+    overlay_inline_window_height = height;
+    overlay_trace("the game's OpenGL frame is %dx%d\n", width, height);
+    return 1;
+}
+
+/* Called on the game's thread with its context current, its back buffer
+ * finished and a viewport covering it, before Wine swaps the frame. context
+ * identifies the game's context. The drawable is raw_width x raw_height
+ * pixels on screen at offset_x,offset_y in the game's toplevel surface, and
+ * its buffer is width x height. Returns whether Steam's hook ran. */
+int ge_overlay_bridge_present_inline(void *context, int32_t offset_x, int32_t offset_y,
+                                     uint32_t raw_width, uint32_t raw_height,
+                                     uint32_t width, uint32_t height)
+{
+    unsigned int swaps = 0, context_queries = 0, make_currents = 0;
+    double ratio_x, ratio_y;
+    GLXContext token;
+    int ready;
+    int ret = 0;
+
+    if (!context || !width || !height) return 0;
+    if (width > 65535) width = 65535;
+    if (height > 65535) height = 65535;
+
+    pthread_mutex_lock(&overlay_mutex);
+    ready = overlay_inline_requested;
+    pthread_mutex_unlock(&overlay_mutex);
+    if (!ready || !init_overlay_bridge(0)) return 0;
+
+    ratio_x = raw_width ? (double)width / raw_width : 1.0;
+    ratio_y = raw_height ? (double)height / raw_height : 1.0;
+
+    /* Also keeps the bridge from being destroyed during the call. */
+    pthread_mutex_lock(&overlay_inline_mutex);
+    pthread_mutex_lock(&overlay_mutex);
+    ready = overlay_initialized > 0 && overlay_display && overlay_window;
+    if (ready)
+    {
+        overlay_inline_ratio_x = ratio_x;
+        overlay_inline_ratio_y = ratio_y;
+        overlay_inline_offset_x = (int)lround(offset_x * ratio_x);
+        overlay_inline_offset_y = (int)lround(offset_y * ratio_y);
+        overlay_inline_width = (int)width;
+        overlay_inline_height = (int)height;
+    }
+    pthread_mutex_unlock(&overlay_mutex);
+    if (!ready || overlay_inline_failed) goto done;
+
+    if (!overlay_inline_errors_ignored)
+    {
+        XExtCodes *codes = XAddExtension(overlay_display);
+
+        if (!codes)
+        {
+            overlay_inline_failed = 1;
+            goto done;
+        }
+        XESetError(overlay_display, codes->extension, ignore_inline_x11_error);
+        overlay_inline_errors_ignored = 1;
+    }
+
+    if (((int)width != overlay_inline_window_width ||
+         (int)height != overlay_inline_window_height) &&
+        !resize_inline_window((int)width, (int)height))
+        goto done;
+
+    if (!(token = overlay_inline_token(context))) goto done;
+
+    ready = overlay_prime_step(&overlay_inline_prime);
+    if (overlay_needs_present) overlay_needs_present();
+    if (!ready || !glx_standin_begin(overlay_display, overlay_window, token))
+        goto done;
+
+    /* gameoverlayrenderer.so's hook: it draws into the current context's back
+     * buffer and ends with the real swap, which the stand-in drops. */
+    glXSwapBuffers(overlay_display, overlay_window);
+    glx_standin_end(&swaps, &context_queries, &make_currents);
+    ret = 1;
+
+    if (!swaps)
+    {
+        /* The proxy window was swapped for real, which the X server answers
+         * with an error. Take that here, before anything else reads from
+         * the connection, and don't call the hook again. */
+        XSync(overlay_display, False);
+        overlay_inline_failed = 1;
+        overlay_trace("Steam's swap hook did not reach the stand-in, "
+                      "no longer drawing into the game's frame\n");
+    }
+    else if (!overlay_inline_reported)
+    {
+        /* Likewise for anything Steam's first use of the proxy window as
+         * an OpenGL drawable may have been refused. */
+        XSync(overlay_display, False);
+        overlay_inline_reported = 1;
+        overlay_trace("Steam's swap hook ran on the game's context "
+                      "(%u context queries, %u context switches)\n",
+                      context_queries, make_currents);
+    }
+
+done:
+    pthread_mutex_unlock(&overlay_inline_mutex);
+    return ret;
+}
+
 static void sync_overlay_focus(void)
 {
     XEvent event = {0};
@@ -2409,6 +2963,8 @@ int ge_overlay_bridge_filter_pointer_frame(
     int horz_scroll = 0;
     int motion_x = 0;
     int motion_y = 0;
+    int frame_x = 0;
+    int frame_y = 0;
     double scale_x;
     double scale_y;
 
@@ -2423,6 +2979,12 @@ int ge_overlay_bridge_filter_pointer_frame(
     {
         scale_x *= overlay_pointer_ratio_x;
         scale_y *= overlay_pointer_ratio_y;
+    }
+    /* The overlay in the game's frame is in the pixels of its buffer. */
+    else if (overlay_inline_requested)
+    {
+        scale_x *= overlay_inline_ratio_x;
+        scale_y *= overlay_inline_ratio_y;
     }
     pthread_mutex_unlock(&overlay_mutex);
 
@@ -2460,6 +3022,12 @@ int ge_overlay_bridge_filter_pointer_frame(
             pointer_x = fmax(0, fmin(pointer_x, overlay_glx_requested_width - 1));
             pointer_y = fmax(0, fmin(pointer_y, overlay_glx_requested_height - 1));
         }
+        else if (overlay_inline_requested && overlay_inline_width > 1 &&
+                 overlay_inline_height > 1)
+        {
+            pointer_x = fmax(0, fmin(pointer_x, overlay_inline_width - 1));
+            pointer_y = fmax(0, fmin(pointer_y, overlay_inline_height - 1));
+        }
         else
         {
             pointer_x = fmax(0, fmin(pointer_x,
@@ -2489,9 +3057,12 @@ int ge_overlay_bridge_filter_pointer_frame(
         event.xmotion.same_screen = True;
         motion_x = (int)round(pointer_surface_x);
         motion_y = (int)round(pointer_surface_y);
+        /* where the frame with the overlay starts in that surface */
+        frame_x = (int)round(overlay_offset_x() / pointer_scale_x);
+        frame_y = (int)round(overlay_offset_y() / pointer_scale_y);
         pthread_mutex_unlock(&overlay_mutex);
         consumed = dispatch_overlay_event(&event);
-        ge_overlay_wayland_set_cursor_position(motion_x, motion_y);
+        ge_overlay_wayland_set_cursor_position(motion_x, motion_y, frame_x, frame_y);
         if (overlay_opengl_requested && overlay_active)
         {
             uint32_t shape;
@@ -2547,6 +3118,8 @@ static void destroy_overlay_bridge(void)
 
     stop_opengl_presenter();
     destroy_overlay_event();
+    /* waits for a frame Steam is drawing into */
+    pthread_mutex_lock(&overlay_inline_mutex);
     pthread_mutex_lock(&overlay_mutex);
     overlay_requested_focus = 0;
     overlay_bridge_suspended = 1;
@@ -2567,6 +3140,7 @@ static void destroy_overlay_bridge(void)
         overlay_screen_height_slot = NULL;
         overlay_screen_size_scanned = 0;
         pthread_mutex_unlock(&overlay_mutex);
+        pthread_mutex_unlock(&overlay_inline_mutex);
         return;
     }
 
@@ -2587,6 +3161,7 @@ static void destroy_overlay_bridge(void)
     XSync(overlay_display, False);
     XUnlockDisplay(overlay_display);
     destroy_opengl_presenter_resources();
+    destroy_inline_resources();
     XCloseDisplay(overlay_display);
 
     overlay_display = NULL;
@@ -2622,6 +3197,7 @@ static void destroy_overlay_bridge(void)
     overlay_cursor_dirty = 0;
     pthread_mutex_unlock(&cursor_mutex);
     pthread_mutex_unlock(&overlay_mutex);
+    pthread_mutex_unlock(&overlay_inline_mutex);
 
     ge_overlay_wayland_set_overlay_active(0);
     suppress_wine_game_cursor(0);

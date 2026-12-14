@@ -108,6 +108,31 @@ set_target_properties(lsteamclient_overlay_bridge PROPERTIES
     SOVERSION 1
 )
 
-install(TARGETS lsteamclient_overlay_bridge
+# Preloaded behind Steam's gameoverlayrenderer.so for OpenGL games on Wine's
+# Wayland driver, see src/glx_standin.c. It must not depend on anything but
+# the C library: it is loaded into every process of the game.
+add_library(lsteamclient_overlay_glx SHARED
+    src/glx_standin.c
+)
+
+target_compile_features(lsteamclient_overlay_glx PRIVATE c_std_11)
+target_compile_definitions(lsteamclient_overlay_glx PRIVATE _GNU_SOURCE)
+target_compile_options(lsteamclient_overlay_glx PRIVATE
+    -Wall
+    -Wextra
+    -Wformat=2
+    -Wshadow
+    -Wstrict-prototypes
+)
+target_include_directories(lsteamclient_overlay_glx PRIVATE ${X11_INCLUDE_DIR})
+target_link_libraries(lsteamclient_overlay_glx PRIVATE ${CMAKE_DL_LIBS})
+set_target_properties(lsteamclient_overlay_glx PROPERTIES
+    OUTPUT_NAME lsteamclient_overlay_glx
+    C_VISIBILITY_PRESET hidden
+    VERSION 1.0.0
+    SOVERSION 1
+)
+
+install(TARGETS lsteamclient_overlay_bridge lsteamclient_overlay_glx
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
