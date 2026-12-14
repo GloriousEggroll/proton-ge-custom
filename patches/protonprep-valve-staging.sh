@@ -1115,6 +1115,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- comdlg32: remember the file dialog view mode"
     apply_patch "../patches/wine-hotfixes/pending/comdlg32-remember-file-dialog-view-mode.patch"
 
+    # Folder selection dialogs (IFileDialog + FOS_PICKFOLDERS, Battle.net "Change"/"Locate the game"): Open did nothing since 11-18 (#1130)
+    echo "WINE: -PENDING- comdlg32: return the folder chosen in a pick-folders item dialog"
+    apply_patch "../patches/wine-hotfixes/pending/comdlg32-return-the-folder-chosen-in-a-pick-folders-dialog.patch"
+
     # Gabriel Knight 3 with D7VK: window updates swapped the shown client window with the Wine ddraw's unused GL surface, black/flickering videos and menu
     echo "WINE: -PENDING- winex11: don't take the window from another client window on updates"
     apply_patch "../patches/wine-hotfixes/pending/winex11-keep-the-attached-client-window-on-updates.patch"
