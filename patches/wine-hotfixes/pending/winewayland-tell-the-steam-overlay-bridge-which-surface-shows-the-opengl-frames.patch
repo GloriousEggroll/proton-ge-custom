@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Mon, 14 Dec 2026 13:15:33 -0500
+Subject: [PATCH] winewayland: Tell the Steam overlay bridge which surface
+ shows the OpenGL frames.
+
+Where Steam draws its overlay into the frames of OpenGL applications, the
+Steam overlay bridge also shows the pointer cursor of the open overlay: Wine's
+own cursor is hidden then, and the pointer may be locked by the game, so the
+bridge moves a cursor surface of its own, a sub-surface. The only surface it
+knows is the one its pointer events name, the toplevel surface. A cursor added
+there was never seen: the client surface with the game's frames is above it,
+and a new sub-surface is only added when its parent is committed, which the
+driver avoids doing with every frame of the game.
+
+Tell the bridge the surface that a frame is about to be committed to, so it
+can make the cursor a child of that one, as it does for the Vulkan surface
+that its Vulkan layer sees. Take the surface back when the drawable is
+destroyed: the drawable holds a reference on its client surface, so the
+bridge never knows a surface that is already gone.
+
+The bridge is only looked for where win32u has loaded it (RTLD_NOLOAD), and
+both functions are optional in it.
+---
+ dlls/winewayland.drv/opengl.c | 48 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
+diff --git a/dlls/winewayland.drv/opengl.c b/dlls/winewayland.drv/opengl.c
+--- a/dlls/winewayland.drv/opengl.c
++++ b/dlls/winewayland.drv/opengl.c
+@@ -124,6 +124,7 @@ struct wayland_gl_drawable
+     BOOL front_skipped;       /* a front buffer swap was skipped */
+     DWORD front_swap_time;    /* tick count of the last front buffer swap */
+     BOOL raw;                 /* has the size of the window on screen (fullscreen hack) */
++    BOOL overlay_surface;     /* the Steam overlay bridge was told its surface */
+ };
+ 
+ static struct wayland_gl_drawable *impl_from_opengl_drawable(struct opengl_drawable *base)
+@@ -131,9 +132,46 @@ static struct wayland_gl_drawable *impl_
+     return CONTAINING_RECORD(base, struct wayland_gl_drawable, base);
+ }
+ 
++/* Where Steam draws its overlay into the frames of OpenGL applications, win32u
++ * loads the Steam overlay bridge and calls it before a frame is swapped (see
++ * steam_overlay_opengl_dispatch() there). The bridge also shows the pointer
++ * cursor of the open overlay, as a child surface. The only surface it knows,
++ * from its pointer events, is the toplevel one: that is below the client
++ * surface which shows the frames, and it isn't committed with every frame,
++ * which adding a child surface needs. Tell the bridge the surface that a frame
++ * goes to, and take it back before the drawable, which keeps the surface
++ * alive, is gone. */
++typedef void (*steam_overlay_surface_func)(struct wl_surface *wl_surface);
++static steam_overlay_surface_func steam_overlay_surface_shown;
++static steam_overlay_surface_func steam_overlay_surface_destroyed;
++static pthread_once_t steam_overlay_surface_once = PTHREAD_ONCE_INIT;
++
++static void steam_overlay_surface_init(void)
++{
++    steam_overlay_surface_func shown, destroyed;
++    void *handle;
++
++    /* only where win32u has loaded it */
++    if (!(handle = dlopen("liblsteamclient_overlay_bridge.so.1", RTLD_NOW | RTLD_NOLOAD))) return;
++
++    shown = (steam_overlay_surface_func)dlsym(handle, "ge_overlay_external_wayland_opengl_surface");
++    destroyed = (steam_overlay_surface_func)dlsym(handle, "ge_overlay_external_wayland_opengl_surface_destroyed");
++    if (!shown || !destroyed)
++    {
++        dlclose(handle);
++        return;
++    }
++    steam_overlay_surface_destroyed = destroyed;
++    steam_overlay_surface_shown = shown;
++}
++
+ static void wayland_drawable_destroy(struct opengl_drawable *base)
+ {
+     struct wayland_gl_drawable *gl = impl_from_opengl_drawable(base);
++    struct wayland_client_surface *surface = impl_from_client_surface(base->client);
++
++    if (gl->overlay_surface && surface->wl_surface)
++        steam_overlay_surface_destroyed(surface->wl_surface);
+     if (gl->wl_egl_window) wl_egl_window_destroy(gl->wl_egl_window);
+ }
+ 
+@@ -477,6 +515,16 @@ static BOOL wayland_drawable_swap(struct
+             InterlockedExchangePointer((void **)&surface->wl_callback, callback);
+         }
+     }
++    if (surface->toplevel && surface->wl_surface && !surface->hwnd_dmabuf_producer)
++    {
++        pthread_once(&steam_overlay_surface_once, steam_overlay_surface_init);
++        if (steam_overlay_surface_shown)
++        {
++            gl->overlay_surface = TRUE;
++            steam_overlay_surface_shown(surface->wl_surface);
++        }
++    }
++
+     if (!funcs->p_eglSwapBuffers(egl->display, gl->base.surface))
+     {
+         error = funcs->p_eglGetError();

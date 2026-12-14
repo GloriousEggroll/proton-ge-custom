@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Mon, 14 Dec 2026 03:55:47 -0500
+Subject: [PATCH] win32u: Let Steam draw its overlay into the frame of OpenGL
+ games on Wayland.
+
+Steam draws the overlay of an OpenGL game, and takes its screenshots, in its
+glXSwapBuffers hook. A game on the Wayland driver swaps through EGL, so the
+overlay was shown in an X11 window of the lsteamclient overlay bridge above
+the game: Steam's screenshots did not see the game, and the window was at the
+wrong place for a game in a window.
+
+Where the bridge supports it (ge_overlay_external_wayland_present), call it
+before the swap, on the thread and with the context that drew the frame, with
+a viewport covering the drawable as Steam lays the overlay out from it. The
+bridge runs Steam's hook there, which draws into the back buffer of the
+drawable; the frame is then swapped as before.
+
+The bridge also gets the place of the drawable in the toplevel surface and its
+size on screen, for the pointer: the drawable is scaled in an emulated display
+mode.
+
+Older bridges, and a bridge that keeps its window, are used as before.
+---
+ dlls/win32u/opengl.c | 63 +++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 62 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -1492,12 +1492,16 @@
+ typedef int (*steam_overlay_opengl_map_rect_func)( int monitor_x, int monitor_y,
+                                                    unsigned int monitor_width, unsigned int monitor_height,
+                                                    int *x, int *y, unsigned int *width, unsigned int *height );
++typedef int (*steam_overlay_opengl_present_func)( void *context, int x, int y,
++                                                  unsigned int raw_width, unsigned int raw_height,
++                                                  unsigned int width, unsigned int height );
+ static void *steam_overlay_opengl_handle;
+ static void *steam_overlay_opengl_display;
+ static BOOL steam_overlay_opengl_attached;
+ static steam_overlay_opengl_attach_func steam_overlay_opengl_attach;
+ static steam_overlay_opengl_dispatch_func steam_overlay_opengl_dispatch_func_ptr;
+ static steam_overlay_opengl_map_rect_func steam_overlay_opengl_map_rect;
++static steam_overlay_opengl_present_func steam_overlay_opengl_present_func_ptr;
+ 
+ static BOOL steam_overlay_opengl_enabled(void)
+ {
+@@ -1535,14 +1539,69 @@
+     /* optional, older bridges place the overlay in raw coordinates */
+     steam_overlay_opengl_map_rect = (steam_overlay_opengl_map_rect_func)dlsym(
+         steam_overlay_opengl_handle, "ge_overlay_external_wayland_map_rect" );
++    /* optional, older bridges only show the overlay in a window of their own */
++    steam_overlay_opengl_present_func_ptr = (steam_overlay_opengl_present_func)dlsym(
++        steam_overlay_opengl_handle, "ge_overlay_external_wayland_present" );
+ 
+     TRACE( "Loaded lsteamclient native overlay bridge for OpenGL.\n" );
+     return TRUE;
+ }
+ 
++/* Steam draws its overlay, and takes its screenshots, in the swap of the
++ * frame. Let it do that on the frame the game has just finished, where the
++ * bridge supports it: the back buffer of this drawable has to be the one the
++ * current context draws to. Steam lays the overlay out from the viewport. */
++static void steam_overlay_opengl_present( struct opengl_drawable *drawable, HWND toplevel,
++                                          RECT client, UINT dpi )
++{
++    struct wgl_context *ctx = NtCurrentTeb()->glContext;
++    const struct opengl_funcs *funcs = &display_funcs;
++    const struct egl_platform *egl = &display_egl;
++    EGLint width = 0, height = 0;
++    struct window_rects rects;
++    GLint viewport_int[4];
++    GLfloat viewport[4];
++    EGLContext context;
++    RECT visible;
++
++    if (!steam_overlay_opengl_present_func_ptr || !ctx || !drawable->surface) return;
++    if (!(context = funcs->p_eglGetCurrentContext())) return;
++    if (funcs->p_eglGetCurrentSurface( EGL_DRAW ) != drawable->surface) return;
++    if (!funcs->p_eglQuerySurface( egl->display, drawable->surface, EGL_WIDTH, &width ) ||
++        !funcs->p_eglQuerySurface( egl->display, drawable->surface, EGL_HEIGHT, &height ) ||
++        width <= 0 || height <= 0)
++        return;
++
++    /* the toplevel surface gets the pointer, it starts at the visible rect,
++     * which is the whole monitor for a fullscreen window */
++    visible = client;
++    if (toplevel && get_window_rects( toplevel, COORDS_SCREEN, &rects, dpi ))
++        visible = map_window_rects_virt_to_raw( rects, dpi ).visible;
++
++    if (ctx->has_GL_ARB_viewport_array)
++    {
++        funcs->p_glGetFloati_v( GL_VIEWPORT, 0, viewport );
++        funcs->p_glViewportIndexedf( 0, 0, 0, width, height );
++    }
++    else
++    {
++        funcs->p_glGetIntegerv( GL_VIEWPORT, viewport_int );
++        funcs->p_glViewport( 0, 0, width, height );
++    }
++
++    steam_overlay_opengl_present_func_ptr( context, client.left - visible.left, client.top - visible.top,
++                                           max( client.right - client.left, 1 ),
++                                           max( client.bottom - client.top, 1 ), width, height );
++
++    if (ctx->has_GL_ARB_viewport_array)
++        funcs->p_glViewportIndexedf( 0, viewport[0], viewport[1], viewport[2], viewport[3] );
++    else
++        funcs->p_glViewport( viewport_int[0], viewport_int[1], viewport_int[2], viewport_int[3] );
++}
++
+ static void steam_overlay_opengl_dispatch( struct opengl_drawable *drawable )
+ {
+-    RECT rect, virtual_rect, monitor_rect, window_rect;
++    RECT rect, client_rect, virtual_rect, monitor_rect, window_rect;
+     MONITORINFO monitor_info = {.cbSize = sizeof(monitor_info)};
+     HMONITOR monitor;
+     HWND hwnd, toplevel;
+@@ -1557,6 +1616,7 @@
+     dpi = get_thread_dpi();
+     if (!get_client_rect_rel( hwnd, COORDS_SCREEN, &rect, dpi )) return;
+     rect = map_rect_virt_to_raw( rect, dpi );
++    client_rect = rect;
+ 
+     /* A fullscreen window in an emulated display mode keeps its aspect ratio
+      * with a pillarbox or letterbox; cover the whole monitor, as the overlay
+@@ -1598,6 +1658,7 @@
+     }
+ 
+     steam_overlay_opengl_dispatch_func_ptr( x, y, width, height );
++    steam_overlay_opengl_present( drawable, toplevel, client_rect, dpi );
+ }
+ 
+ static BOOL egl_init( const struct opengl_driver_funcs **driver_funcs )
+-- 
+2.52.0
+

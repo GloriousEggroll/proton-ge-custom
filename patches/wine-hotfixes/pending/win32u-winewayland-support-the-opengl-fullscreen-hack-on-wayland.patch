@@ -1,0 +1,181 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Mon, 14 Dec 2026 05:25:01 -0500
+Subject: [PATCH] win32u, winewayland.drv: Support the OpenGL fullscreen
+ hack on Wayland.
+
+With the hack win32u gives the application a framebuffer of the size it
+expects and scales that into the drawable of the driver, which then has to
+have the size the window has on screen. The Wayland driver ignored the request
+for such a drawable and made one of the size the application sees, which the
+compositor scales.
+
+Size the EGL window from the client rect at the raw monitor DPI when a raw
+drawable is asked for, so the hack works there as it does with the X11
+driver. What is drawn in the swap of that drawable, the Steam overlay where
+the lsteamclient overlay bridge runs Steam's hook on the frame of the game, is
+then drawn in the pixels of the screen instead of being scaled with the game
+in a lower display mode.
+
+For that hook:
+- call it once per frame, for the drawable that is swapped and not also for
+  the framebuffer drawable in front of it;
+- bind the default framebuffer, which the scaled frame is in, while it runs.
+  The framebuffer that the application draws to is bound otherwise.
+
+Front buffer drawing is presented by the hack with a swap of the driver's
+drawable for every flush. Mark that swap as one for the front buffer, so
+that the Wayland driver limits them as it does without the hack.
+
+WINE_DISABLE_OPENGL_FULLSCREEN_HACK takes precedence over
+WINE_DISABLE_FULLSCREEN_HACK for OpenGL, like the Vulkan variable does for
+Vulkan: Proton turns the hack off for the Wayland driver in general, and
+turns the OpenGL one on where Steam draws into the frame.
+---
+ dlls/win32u/opengl.c          | 32 +++++++++++++++++++++++++++++---
+ dlls/winewayland.drv/opengl.c | 18 +++++++++++++++---
+ 2 files changed, 44 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -911,7 +911,7 @@ static void blit_framebuffer_surface( struct framebuffer_surface *surface )
+ static void framebuffer_surface_flush( struct opengl_drawable *drawable, UINT flags )
+ {
+     struct framebuffer_surface *surface = framebuffer_from_opengl_drawable( drawable );
+-    UINT interval;
++    UINT interval, target_flags;
+ 
+     TRACE( "%s, flags %#x\n", debugstr_opengl_drawable( drawable ), flags );
+ 
+@@ -921,7 +921,11 @@ static void framebuffer_surface_flush( struct opengl_drawable *drawable, UINT fl
+     if (flags & GL_FLUSH_PRESENT) drawable->interval = 0;
+     interval = drawable->interval;
+ 
+-    opengl_drawable_flush( surface->target, interval, flags & ~GL_FLUSH_PRESENT );
++    /* front buffer drawing is presented with a swap of the target: drivers
++     * that have no front buffer limit how often they swap for that */
++    target_flags = flags & ~GL_FLUSH_PRESENT;
++    if (flags & GL_FLUSH_PRESENT) target_flags |= GL_FLUSH_FORCE_SWAP;
++    opengl_drawable_flush( surface->target, interval, target_flags );
+     if (flags & GL_FLUSH_PRESENT)
+     {
+         blit_framebuffer_surface( surface );
+@@ -1558,11 +1562,13 @@ static void steam_overlay_opengl_present( struct opengl_drawable *drawable, HWND
+     const struct opengl_funcs *funcs = &display_funcs;
+     const struct egl_platform *egl = &display_egl;
+     EGLint width = 0, height = 0;
++    GLint draw_fbo = 0, read_fbo = 0;
+     struct window_rects rects;
+     GLint viewport_int[4];
+     GLfloat viewport[4];
+     EGLContext context;
+     RECT visible;
++    BOOL scaled;
+ 
+     if (!steam_overlay_opengl_present_func_ptr || !ctx || !drawable->surface) return;
+     if (!(context = funcs->p_eglGetCurrentContext())) return;
+@@ -1589,10 +1595,25 @@ static void steam_overlay_opengl_present( struct opengl_drawable *drawable, HWND
+         funcs->p_glViewport( 0, 0, width, height );
+     }
+ 
++    /* with the fullscreen hack the frame has been scaled into the default
++     * framebuffer, and the one that the game draws to is bound again */
++    if ((scaled = ctx->draw && ctx->draw->funcs == &framebuffer_surface_funcs))
++    {
++        funcs->p_glGetIntegerv( GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo );
++        funcs->p_glGetIntegerv( GL_READ_FRAMEBUFFER_BINDING, &read_fbo );
++        funcs->p_glBindFramebuffer( GL_FRAMEBUFFER, 0 );
++    }
++
+     steam_overlay_opengl_present_func_ptr( context, client.left - visible.left, client.top - visible.top,
+                                            max( client.right - client.left, 1 ),
+                                            max( client.bottom - client.top, 1 ), width, height );
+ 
++    if (scaled)
++    {
++        funcs->p_glBindFramebuffer( GL_DRAW_FRAMEBUFFER, draw_fbo );
++        funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, read_fbo );
++    }
++
+     if (ctx->has_GL_ARB_viewport_array)
+         funcs->p_glViewportIndexedf( 0, viewport[0], viewport[1], viewport[2], viewport[3] );
+     else
+@@ -1612,6 +1633,8 @@ static void steam_overlay_opengl_dispatch( struct opengl_drawable *drawable )
+     if (!steam_overlay_opengl_dispatch_func_ptr ||
+         !(hwnd = drawable->client->hwnd))
+         return;
++    /* the fullscreen hack scales the frame into its target and swaps that */
++    if (drawable->funcs == &framebuffer_surface_funcs) return;
+ 
+     dpi = get_thread_dpi();
+     if (!get_client_rect_rel( hwnd, COORDS_SCREEN, &rect, dpi )) return;
+@@ -4175,7 +4198,10 @@ static void display_funcs_init(void)
+     struct egl_platform *egl, *next;
+     UINT status;
+ 
+-    const char *env = getenv( "WINE_DISABLE_FULLSCREEN_HACK" );
++    /* the launcher turns the hack off for the Wayland driver, and the OpenGL
++     * one on again where it wants it */
++    const char *env = getenv( "WINE_DISABLE_OPENGL_FULLSCREEN_HACK" );
++    if (!env) env = getenv( "WINE_DISABLE_FULLSCREEN_HACK" );
+     fshack_enabled = !env || !atoi( env );
+ 
+     if (egl_init( &driver_funcs )) TRACE( "Initialized EGL library\n" );
+diff --git a/dlls/winewayland.drv/opengl.c b/dlls/winewayland.drv/opengl.c
+--- a/dlls/winewayland.drv/opengl.c
++++ b/dlls/winewayland.drv/opengl.c
+@@ -123,6 +123,7 @@ struct wayland_gl_drawable
+     BOOL front_swap;          /* the next swap presents front buffer drawing */
+     BOOL front_skipped;       /* a front buffer swap was skipped */
+     DWORD front_swap_time;    /* tick count of the last front buffer swap */
++    BOOL raw;                 /* has the size of the window on screen (fullscreen hack) */
+ };
+ 
+ static struct wayland_gl_drawable *impl_from_opengl_drawable(struct opengl_drawable *base)
+@@ -141,12 +142,22 @@ static EGLConfig egl_config_for_format(int format)
+     return egl->configs[(format - 1) % egl->config_count];
+ }
+ 
++/* With the fullscreen hack win32u scales what the application draws into the
++ * drawable, which has the size that the window has on screen then. */
++static UINT wayland_gl_drawable_dpi(HWND hwnd, BOOL raw)
++{
++    UINT dpi = raw ? NtUserGetWinMonitorDpi(hwnd, MDT_WINE_RAW_DPI) : 0;
++
++    return dpi ? dpi : NtUserGetDpiForWindow(hwnd);
++}
++
+ static void wayland_gl_drawable_sync_size(struct wayland_gl_drawable *gl)
+ {
+     int client_width, client_height;
+     RECT client_rect = {0};
+ 
+-    NtUserGetClientRect(gl->base.client->hwnd, &client_rect, NtUserGetDpiForWindow(gl->base.client->hwnd));
++    NtUserGetClientRect(gl->base.client->hwnd, &client_rect,
++                        wayland_gl_drawable_dpi(gl->base.client->hwnd, gl->raw));
+     client_width = client_rect.right - client_rect.left;
+     client_height = client_rect.bottom - client_rect.top;
+     if (client_width == 0 || client_height == 0) client_width = client_height = 1;
+@@ -243,11 +254,11 @@ static BOOL wayland_opengl_surface_create(HWND hwnd, BOOL raw, int format, struc
+     struct wayland_gl_drawable *gl;
+     RECT rect;
+ 
+-    TRACE("hwnd=%p format=%d\n", hwnd, format);
++    TRACE("hwnd=%p raw=%d format=%d\n", hwnd, raw, format);
+ 
+     if ((previous = *drawable) && previous->format == format) return TRUE;
+ 
+-    NtUserGetClientRect(hwnd, &rect, NtUserGetDpiForWindow(hwnd));
++    NtUserGetClientRect(hwnd, &rect, wayland_gl_drawable_dpi(hwnd, raw));
+     if (rect.right == rect.left) rect.right = rect.left + 1;
+     if (rect.bottom == rect.top) rect.bottom = rect.top + 1;
+ 
+@@ -263,6 +274,7 @@ static BOOL wayland_opengl_surface_create(HWND hwnd, BOOL raw, int format, struc
+     gl->base.buffer_map[GL_FRONT - GL_FRONT_LEFT] = GL_BACK;
+     gl->base.buffer_map[GL_FRONT_AND_BACK - GL_FRONT_LEFT] = GL_BACK;
+     gl->config = config;
++    gl->raw = raw;
+     gl->present_opaque = egl->has_EGL_EXT_present_opaque;
+     gl->attachment_generation = ReadAcquire(&client->attachment_generation);
+ 

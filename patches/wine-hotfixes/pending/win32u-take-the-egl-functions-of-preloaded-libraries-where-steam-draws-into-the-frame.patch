@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Mon, 14 Dec 2026 05:25:01 -0500
+Subject: [PATCH] win32u: Take the EGL functions of preloaded libraries
+ where Steam draws into the frame.
+
+win32u asks libEGL for eglGetProcAddress with dlsym() on the library's handle
+and gets every other EGL function from that. Libraries that hook EGL from
+LD_PRELOAD, such as MangoHud, give out their functions from a dlsym() hook of
+their own. Steam's overlay library (gameoverlayrenderer.so) is first in the
+preload list and exports dlsym() as well, and it does not pass the calls on to
+the libraries after it, so in a game started from Steam win32u gets libEGL's
+functions and MangoHud is never called.
+
+On the Wayland driver MangoHud was shown all the same, as it also hooks
+glXSwapBuffers and the lsteamclient overlay bridge swaps a GLX window of its
+own above the game for the Steam overlay. Where the bridge runs Steam's hook
+on the frame of the game instead, there is no such window and MangoHud's
+display was gone.
+
+Ask the bridge whether it is going to do that
+(ge_overlay_external_wayland_inline_opengl), and if so take eglGetProcAddress
+from the first library in the search order that has one, as a program linked
+to libEGL gets it. Without a hooking library that is libEGL's own.
+
+Not done where the bridge uses its window, as MangoHud then draws there and
+would be called from both swaps, and not without the bridge.
+---
+ dlls/win32u/opengl.c | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -1496,6 +1496,7 @@ typedef void (*steam_overlay_opengl_dispatch_func)( int, int, unsigned int, unsi
+ typedef int (*steam_overlay_opengl_map_rect_func)( int monitor_x, int monitor_y,
+                                                    unsigned int monitor_width, unsigned int monitor_height,
+                                                    int *x, int *y, unsigned int *width, unsigned int *height );
++typedef int (*steam_overlay_opengl_inline_func)(void);
+ typedef int (*steam_overlay_opengl_present_func)( void *context, int x, int y,
+                                                   unsigned int raw_width, unsigned int raw_height,
+                                                   unsigned int width, unsigned int height );
+@@ -1506,6 +1507,7 @@ static steam_overlay_opengl_attach_func steam_overlay_opengl_attach;
+ static steam_overlay_opengl_dispatch_func steam_overlay_opengl_dispatch_func_ptr;
+ static steam_overlay_opengl_map_rect_func steam_overlay_opengl_map_rect;
+ static steam_overlay_opengl_present_func steam_overlay_opengl_present_func_ptr;
++static steam_overlay_opengl_inline_func steam_overlay_opengl_inline;
+ 
+ static BOOL steam_overlay_opengl_enabled(void)
+ {
+@@ -1546,6 +1548,9 @@ static BOOL load_steam_overlay_opengl_bridge(void)
+     /* optional, older bridges only show the overlay in a window of their own */
+     steam_overlay_opengl_present_func_ptr = (steam_overlay_opengl_present_func)dlsym(
+         steam_overlay_opengl_handle, "ge_overlay_external_wayland_present" );
++    /* optional, tells whether the bridge is going to use it */
++    steam_overlay_opengl_inline = (steam_overlay_opengl_inline_func)dlsym(
++        steam_overlay_opengl_handle, "ge_overlay_external_wayland_inline_opengl" );
+ 
+     TRACE( "Loaded lsteamclient native overlay bridge for OpenGL.\n" );
+     return TRUE;
+@@ -1684,10 +1689,26 @@ static void steam_overlay_opengl_dispatch( struct opengl_drawable *drawable )
+     steam_overlay_opengl_present( drawable, toplevel, client_rect, dpi );
+ }
+ 
++/* Steam's overlay library takes the dlsym() calls of the process, and does
++ * not pass them on to the other preloaded libraries that hook it. MangoHud is
++ * one: it hands out its EGL functions from there, and does not get to. It used
++ * to draw in the swap of the bridge's overlay window instead. Where Steam
++ * draws into the frame of the game there is no such window, so take the EGL
++ * functions from the first library in the search order that offers them, as
++ * a program linked to libEGL does. Not where the overlay window is used: such
++ * a library would then draw in both. */
++static void *steam_overlay_opengl_egl_hook(void)
++{
++    if (!load_steam_overlay_opengl_bridge()) return NULL;
++    if (!steam_overlay_opengl_inline || !steam_overlay_opengl_inline()) return NULL;
++    return dlsym( RTLD_DEFAULT, "eglGetProcAddress" );
++}
++
+ static BOOL egl_init( const struct opengl_driver_funcs **driver_funcs )
+ {
+     struct opengl_funcs *funcs = &display_funcs;
+     const char *extensions, *env;
++    void *hook;
+ 
+     if (!(env = getenv( "WINE_USE_EGL" )) || !atoi( env ))
+     {
+@@ -1711,6 +1732,12 @@ static BOOL egl_init( const struct opengl_driver_funcs **driver_funcs )
+     LOAD_FUNCPTR( eglQueryString );
+ #undef LOAD_FUNCPTR
+ 
++    if ((hook = steam_overlay_opengl_egl_hook()) && hook != funcs->p_eglGetProcAddress)
++    {
++        TRACE( "Using the preloaded eglGetProcAddress %p instead of %p\n", hook, funcs->p_eglGetProcAddress );
++        funcs->p_eglGetProcAddress = hook;
++    }
++
+     if (!(extensions = funcs->p_eglQueryString( EGL_NO_DISPLAY, EGL_EXTENSIONS )))
+     {
+         ERR( "Failed to find client extensions\n" );

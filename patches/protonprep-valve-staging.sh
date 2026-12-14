@@ -1148,6 +1148,28 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- winewayland: keep a popup covering its owner below the owner's dialogs"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-keep-a-popup-covering-its-owner-below-the-owners-dialogs.patch"
 
+    # Steam overlay of OpenGL games on Wine-Wayland: drawn into the game's own frame by Steam's swap hook
+    # (overlay bridge + liblsteamclient_overlay_glx.so), so Steam's screenshots see the game and windowed
+    # games have it in the right place. PROTON_WAYLAND_GL_OVERLAY_WINDOW=1 keeps the bridge's own window.
+    echo "WINE: -WAYLAND- win32u: let Steam draw its overlay into the frame of OpenGL games"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-let-steam-draw-its-overlay-into-the-frame-of-opengl-games-on-wayland.patch"
+
+    # Wine-Wayland: the overlay in the frame of an OpenGL game was scaled along with the game in lower display
+    # modes. The OpenGL fullscreen hack now works on the Wayland driver; the proton script turns it on where
+    # Steam draws into the frame (WINE_DISABLE_OPENGL_FULLSCREEN_HACK=1 turns it off again)
+    echo "WINE: -WAYLAND- win32u, winewayland: support the OpenGL fullscreen hack"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-winewayland-support-the-opengl-fullscreen-hack-on-wayland.patch"
+
+    # Wine-Wayland: MangoHud was not shown in OpenGL games where Steam draws its overlay into the frame
+    # (Steam's library hides MangoHud's dlsym hook, and the overlay window it used to draw on is gone)
+    echo "WINE: -WAYLAND- win32u: take the EGL functions of preloaded libraries where Steam draws into the frame"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-take-the-egl-functions-of-preloaded-libraries-where-steam-draws-into-the-frame.patch"
+
+    # Wine-Wayland: no mouse cursor in the Steam overlay of OpenGL games where Steam draws into the frame
+    # (the overlay bridge put its cursor on the toplevel surface, below the surface with the game's frames)
+    echo "WINE: -WAYLAND- winewayland: tell the Steam overlay bridge which surface shows the OpenGL frames"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-tell-the-steam-overlay-bridge-which-surface-shows-the-opengl-frames.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
