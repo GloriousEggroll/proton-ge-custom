@@ -1,0 +1,140 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] winedmo: Answer sample requests made after a queued start.
+
+IMFMediaStream::RequestSample() stamps a request with the stream's seek
+generation, and the request is dropped when a seek has changed the
+generation by the time it is processed. The generation changes when the
+start command is processed, not when IMFMediaSource::Start() is called, so
+a request made between the two counted as made before the seek. It was
+dropped ("seeked while waiting"), or its packet from the old position was
+sent and the source reader dropped the sample. Nothing asks again, and the
+read never completes.
+
+The source reader makes such requests in asynchronous mode: a ReadSample()
+right after SetCurrentPosition() is queued behind the seek command and
+requests its sample as soon as that command has called Start(). Unity's
+video player (WindowsVideoMedia) reads one sample of each stream after
+opening, calls Flush() and SetCurrentPosition(), and reads stream after
+stream again, waiting up to 15 seconds for each sample.
+
+Count the Start() calls that are not processed yet. A request made while
+there is one goes through the source's command queue, behind the start,
+takes the generation there and is then waited for on the standard queue
+like every other request. Requests made at any other time are handled as
+before.
+
+Seen with a YouTube HLS manifest in VRChat (GE issue 1119): the ProTV
+player in its Unity mode started 16 to 17 seconds after it got the
+address, and played without sound; iwaSync3 in its "Video" mode, which
+loads again after 10 seconds, never started.
+
+A test program that uses the source reader the way Unity's player does
+(asynchronous callback, one request at a time; also with a D3D11 device
+manager, hardware transforms, advanced video processing and ARGB32 output
+on DXVK), GE-Proton11-18 build, same manifest:
+- before: the audio read after Flush() and SetCurrentPosition(0) got no
+  sample within 15 seconds in 11 of 11 runs, in 2 of 2 runs with the D3D11
+  setup and in 1 of 5 runs with traces; that traced run shows
+  RequestSample() right after Start() on the reader's thread and "Dropping
+  request ..., seeked while waiting".
+- with this patch: the sample arrives within 0.4 seconds of the seek in 8
+  of 8 runs and in 2 of 2 with the D3D11 setup; 16 rounds of Flush(), seek
+  and one read per stream, and 16 without the Flush(): no read without a
+  sample.
+- same results as before: reading both streams to the end without a seek
+  (7202 audio and 4013 video samples), a seek before the first read, the
+  synchronous reader with a seek, a public test stream, the media engine
+  (same events, playing).
+
+The stall depends on timing: the unpatched module did not show it in 2 of
+2 runs started through bwrap (used to put a test module over the tool's),
+and a public test stream did not show it at all. The counts above are from
+runs without bwrap, the unpatched module in a copy of the tool.
+
+Local files are not read by this media source and are not affected.
+
+Confirmed by GloriousEggroll in VRChat on 2026-12-13, with the module of
+this patch put into a GE-Proton11-18 build that had the two HLS patches
+before this one and the protonfix's YouTube fallback: the iwaSync3 and
+ProTV players play YouTube and live streams in their AVPro and in their
+Unity mode. No other Unity program was run.
+
+Link: https://github.com/GloriousEggroll/proton-ge-custom/issues/1119
+---
+--- a/dlls/winedmo/media_source.c
++++ b/dlls/winedmo/media_source.c
+@@ -325,6 +325,7 @@
+             struct media_stream *stream;
+             IUnknown *token;
+             UINT generation;
++            BOOL after_start; /* Made while a start was queued: takes the generation once that start is done. */
+         } request_sample;
+     } u;
+ };
+@@ -339,6 +340,7 @@
+     IMFAsyncCallback async_commands_callback;
+     LONG ref;
+     DWORD async_commands_queue;
++    LONG pending_starts; /* IMFMediaSource::Start() calls not processed yet. */
+     IMFMediaEventQueue *event_queue;
+     IMFByteStream *byte_stream;
+ 
+@@ -1388,6 +1390,7 @@
+ 
+             if (FAILED(hr = media_source_start(source, descriptor, &format, &position)))
+                 WARN("Failed to start source %p, hr %#lx\n", source, hr);
++            --source->pending_starts;
+             break;
+         }
+         case SOURCE_ASYNC_PAUSE:
+@@ -1399,7 +1402,16 @@
+                 WARN("Failed to stop source %p, hr %#lx\n", source, hr);
+             break;
+         case SOURCE_ASYNC_REQUEST_SAMPLE:
+-            if (source->state == SOURCE_PAUSED)
++            if (command->u.request_sample.after_start)
++            {
++                /* The start this request was made after is done: the request is for the position
++                 * it set. Waiting for the packet still happens on the standard queue. */
++                command->u.request_sample.after_start = FALSE;
++                command->u.request_sample.generation = command->u.request_sample.stream->seek_generation;
++                if (FAILED(hr = MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_STANDARD, &source->async_commands_callback, state)))
++                    WARN("Could not enqueue sample request, hr %#lx\n", hr);
++            }
++            else if (source->state == SOURCE_PAUSED)
+                 enqueue_token(command->u.request_sample.stream, command->u.request_sample.token);
+             else if (command->u.request_sample.generation != command->u.request_sample.stream->seek_generation)
+                 TRACE("Dropping sample request made before a seek.\n");
+@@ -1596,11 +1608,20 @@
+             command->u.request_sample.token = token;
+             command->u.request_sample.generation = stream->seek_generation;
+ 
++            /* A request made after IMFMediaSource::Start() is for the position that start sets,
++             * also when the start has not been processed yet. With the generation of this moment
++             * it would count as made before the seek and be dropped, and the caller would wait
++             * for a sample that never comes (Unity's video player, which seeks and reads right
++             * away, gave up after 15 seconds). Such a request goes through the command queue,
++             * behind the start, and takes the generation there. */
++            if ((command->u.request_sample.after_start = !!source->pending_starts))
++                hr = MFPutWorkItem(source->async_commands_queue, &source->async_commands_callback, op);
+             /* SOURCE_ASYNC_REQUEST_SAMPLE may block waiting for demuxed packets.
+              * Use the standard MF queue so per-stream sample waits are not
+              * serialized behind each other on the source's private command queue. */
+-            hr = MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_STANDARD,
+-                    &source->async_commands_callback, op);
++            else
++                hr = MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_STANDARD,
++                        &source->async_commands_callback, op);
+             IUnknown_Release(op);
+         }
+     }
+@@ -2117,7 +2138,8 @@
+         command->u.start.format = time_format ? *time_format : GUID_NULL;
+         PropVariantCopy(&command->u.start.position, position);
+ 
+-        hr = MFPutWorkItem(source->async_commands_queue, &source->async_commands_callback, op);
++        if (SUCCEEDED(hr = MFPutWorkItem(source->async_commands_queue, &source->async_commands_callback, op)))
++            ++source->pending_starts;
+         IUnknown_Release(op);
+     }
+ 
