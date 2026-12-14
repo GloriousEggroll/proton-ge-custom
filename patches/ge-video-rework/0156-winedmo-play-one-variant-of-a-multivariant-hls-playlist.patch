@@ -1,0 +1,212 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] winedmo: Play one variant of a multivariant HLS playlist.
+
+A multivariant HLS playlist offers the same content in several qualities.
+FFmpeg's HLS demuxer makes a program of each variant and reads all of them
+unless their streams are discarded. winedmo exposed every stream, all of
+them selected, and discarded none: the segments of every variant were
+downloaded during the whole playback, and the video that was played was
+the first video stream, whichever quality the playlist listed first.
+
+YouTube's HLS manifests played at 640x360 or 426x240 this way. VRChat gets
+those with the opt-in YouTube fallback of its protonfix (GE issue 1119).
+
+Choose one variant when such a playlist is opened by URL: one with AAC or
+MP3 audio if there is any, the largest video of up to 1080 lines (the
+smallest one when all are larger), H.264 before other codecs of the same
+size, then the highest bitrate. The lines are the shorter side, so that
+upright video counts like its rotated form. FFmpeg does not switch between
+variants by itself, so the choice is made once, at open.
+
+The streams of the other variants are discarded, which makes FFmpeg stop
+reading their playlists, and they get no media type, so that the media
+source does not expose them (see "winedmo: Map demuxer stream indices to
+exposed streams."). A playlist with one variant and a media playlist are
+not touched.
+
+Variants with other audio come last because Apple's advanced example
+stream repeats its video with AC-3 and E-AC-3 renditions at a higher total
+bitrate, and a source reader fails to set a PCM output type for those
+streams here (MF_E_TOPO_CODEC_NOT_FOUND).
+
+Source reader opened from a URL, local streams made with FFmpeg behind a
+local HTTP server:
+- five variants from 144 to 1440 lines with one audio rendition: before,
+  six streams and eight segment requests for every variant; now the audio
+  and the 1920x1080 stream, the other variants get the one request of the
+  open. Same sample counts up to the end of the stream, also after a seek.
+- 1440 and 2160 lines only: 1440. Upright 360x640, 1080x1920, 1440x2560:
+  1080x1920. 640x360 as H.264 at two bitrates and as HEVC: H.264 at the
+  higher bitrate. Variants with their own audio plus an audio-only one:
+  the 1280x720 variant with its audio.
+- a master playlist with one variant, a media playlist: same streams and
+  requests as before.
+- live playlist with three variants: 23 seconds played, only the chosen
+  variant and the audio playlist are reloaded.
+Apple's advanced example (24 variants): 1920x1080 H.264 with the AAC
+rendition instead of 24 video and 3 audio streams. A YouTube manifest in
+the source reader and in IMFMediaEngine (frame server mode): 1920x1080
+with audio instead of 640x360, seeking works.
+
+Confirmed by GloriousEggroll in VRChat on 2026-12-13, on a GE-Proton11-18
+build with this patch, "winedmo: Open only the chosen variant of a
+multivariant HLS playlist.", "winedmo: Answer sample requests made after a
+queued start." and the protonfix's YouTube fallback: the iwaSync3 and ProTV
+players play YouTube and live streams in their AVPro and in their Unity
+mode.
+
+Link: https://github.com/GloriousEggroll/proton-ge-custom/issues/1119
+---
+--- a/dlls/winedmo/unix_demuxer.c
++++ b/dlls/winedmo/unix_demuxer.c
+@@ -40,6 +40,7 @@
+ {
+     AVBSFContext *filter;
+     BOOL eos;
++    BOOL unused_variant; /* of an HLS variant that is not played */
+     BOOL vc1_asf_startcode_fallback;
+     INT64 timestamp_base;
+     BOOL timestamp_base_set;
+@@ -820,6 +821,112 @@
+     return !!strstr( url, ".m3u8" ) || !!strstr( url, "/hls_playlist/" );
+ }
+ 
++/* Variants above this are only played when the playlist has nothing smaller. */
++#define HLS_MAX_VIDEO_LINES 1080
++
++struct hls_variant
++{
++    BOOL video;
++    BOOL h264;
++    BOOL audio;
++    BOOL common_audio;
++    int lines;
++    INT64 bitrate;
++};
++
++static void get_hls_variant( const AVFormatContext *ctx, const AVProgram *program, struct hls_variant *variant )
++{
++    const AVDictionaryEntry *entry;
++    UINT i;
++
++    memset( variant, 0, sizeof(*variant) );
++    if ((entry = av_dict_get( program->metadata, "variant_bitrate", NULL, 0 )))
++        variant->bitrate = strtoll( entry->value, NULL, 10 );
++
++    for (i = 0; i < program->nb_stream_indexes; i++)
++    {
++        const AVCodecParameters *par;
++        int lines;
++
++        if (program->stream_index[i] >= ctx->nb_streams) continue;
++        par = ctx->streams[program->stream_index[i]]->codecpar;
++        if (par->codec_type == AVMEDIA_TYPE_AUDIO)
++        {
++            variant->audio = TRUE;
++            if (par->codec_id == AV_CODEC_ID_AAC || par->codec_id == AV_CODEC_ID_MP3) variant->common_audio = TRUE;
++        }
++        if (par->codec_type != AVMEDIA_TYPE_VIDEO) continue;
++
++        /* The shorter side, so that upright video counts like its rotated form. */
++        lines = par->width > 0 && par->height > 0 ? min( par->width, par->height ) : 0;
++        if (variant->video && lines <= variant->lines) continue;
++        variant->video = TRUE;
++        variant->h264 = par->codec_id == AV_CODEC_ID_H264;
++        variant->lines = lines;
++    }
++}
++
++/* Whether a variant is a better choice than one listed before it. */
++static BOOL hls_variant_is_better( const struct hls_variant *a, const struct hls_variant *b )
++{
++    BOOL a_fits = a->lines <= HLS_MAX_VIDEO_LINES, b_fits = b->lines <= HLS_MAX_VIDEO_LINES;
++
++    if (a->video != b->video) return a->video;
++    /* Apple's example streams repeat their video in variants with AC-3 and
++     * E-AC-3 audio, for which a source reader finds no decoder here. */
++    if ((!a->audio || a->common_audio) != (!b->audio || b->common_audio)) return !a->audio || a->common_audio;
++    if (a_fits != b_fits) return a_fits;
++    if (a->lines != b->lines) return a_fits ? a->lines > b->lines : a->lines < b->lines;
++    if (a->h264 != b->h264) return a->h264;
++    return a->bitrate > b->bitrate;
++}
++
++/* A multivariant HLS playlist offers the same content in several qualities.
++ * FFmpeg's HLS demuxer makes a program of each variant and downloads the
++ * segments of all of them, unless their streams are discarded. All of their
++ * streams were exposed, and the first video stream was the one played,
++ * whichever quality the playlist happened to list first.
++ *
++ * Play one variant: one with AAC or MP3 audio if there is any, the largest
++ * video of up to 1080 lines, H.264 before other codecs of the same size, then
++ * the highest bitrate. FFmpeg does not switch between variants by itself, so
++ * the choice is made once. The streams of the other variants are discarded,
++ * which stops their download, and are not exposed. */
++static void demuxer_select_hls_variant( struct demuxer *demuxer )
++{
++    AVFormatContext *ctx = demuxer->ctx;
++    const AVProgram *program = NULL;
++    struct hls_variant best = {0}, variant;
++    UINT i, j, unused = 0;
++
++    if (ctx->nb_programs < 2) return;
++
++    for (i = 0; i < ctx->nb_programs; i++)
++    {
++        if (!ctx->programs[i]->nb_stream_indexes) continue;
++        get_hls_variant( ctx, ctx->programs[i], &variant );
++        if (program && !hls_variant_is_better( &variant, &best )) continue;
++        program = ctx->programs[i];
++        best = variant;
++    }
++    if (!program) return;
++
++    for (i = 0; i < ctx->nb_streams; i++)
++    {
++        for (j = 0; j < program->nb_stream_indexes; j++)
++            if (program->stream_index[j] == i) break;
++        if (j < program->nb_stream_indexes) continue;
++
++        ctx->streams[i]->discard = AVDISCARD_ALL;
++        demuxer->streams[i].unused_variant = TRUE;
++        unused++;
++    }
++
++    TRACE( "Playing variant %d of %u: %d lines, %s, %d kbit/s, %u of %u streams unused.\n", program->id,
++           ctx->nb_programs, best.lines, best.video ? (best.h264 ? "H.264" : "other codec") : "no video",
++           (int)(best.bitrate / 1000), unused, ctx->nb_streams );
++}
++
+ static BOOL is_http_progressive_url( const char *url )
+ {
+     if (!is_http_url( url )) return FALSE;
+@@ -982,6 +1089,7 @@
+     }
+     if (!(demuxer->streams = calloc( demuxer->ctx->nb_streams, sizeof(*demuxer->streams) ))) goto failed;
+     if (demuxer_create_streams( demuxer )) goto failed;
++    if (demuxer->direct_url && strstr( format->name, "hls" )) demuxer_select_hls_variant( demuxer );
+ 
+     params->demuxer.handle = (UINT_PTR)demuxer;
+     params->stream_count = demuxer->ctx->nb_streams;
+@@ -1077,6 +1185,12 @@
+                 av_packet_free( packet );
+                 continue;
+             }
++            /* Read before the playlist of an unused variant was closed. */
++            if (demuxer->streams[(*packet)->stream_index].unused_variant)
++            {
++                av_packet_free( packet );
++                continue;
++            }
+ 
+             stream = demuxer->streams + (*packet)->stream_index;
+             ret = av_bsf_send_packet( stream->filter, (*packet) );
+@@ -1265,6 +1379,8 @@
+     AVRational fps;
+ 
+     TRACE( "demuxer %p, stream %u, stream %p, index %u\n", demuxer, params->stream, stream, stream->index );
++    /* The caller does not expose a stream without a type. */
++    if (demuxer->streams[params->stream].unused_variant) return STATUS_NOT_SUPPORTED;
+     if (par->codec_type == AVMEDIA_TYPE_VIDEO)
+     {
+         AVRational guessed = av_guess_frame_rate( demuxer->ctx, stream, NULL );
