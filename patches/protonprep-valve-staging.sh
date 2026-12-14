@@ -122,7 +122,8 @@ apply_all_in_dir() {
 
     git checkout -- \
         vrclient_x64/json_converter.cpp \
-        vrclient_x64/unix_private.h
+        vrclient_x64/unix_private.h \
+        vrclient_x64/unixlib.cpp
 
     echo "VRCLIENT: apply build fixes"
     apply_all_in_dir "patches/vrclient"
