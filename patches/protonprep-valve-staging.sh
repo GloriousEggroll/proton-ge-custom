@@ -543,6 +543,11 @@ apply_all_in_dir() {
     apply_patch "../patches/wine-hotfixes/pending/0001-server-Dynamically-relocate-.exes-by-default-too.patch"
     apply_patch "../patches/wine-hotfixes/pending/0002-ntdll-allow-disabling-executable-ASLR.patch"
 
+    # 0001 above also stopped relocating DLLs that have code but no relocation table: winepulse.drv, winealsa.drv and 13 more 64-bit
+    # modules were loaded at 0x180000000 since, where Atelier Yumia's heap would go; it lands out of the game's reach instead (#1127)
+    echo "WINE: -CUSTOM- Dynamically relocate DLLs without a relocation table again, as upstream does"
+    apply_patch "../patches/wine-hotfixes/pending/server-relocate-dlls-without-relocation-table.patch"
+
 ### END WINE PENDING UPSTREAM SECTION ###
 
 
