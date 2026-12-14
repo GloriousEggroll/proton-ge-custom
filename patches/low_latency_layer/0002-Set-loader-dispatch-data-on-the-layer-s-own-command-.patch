@@ -1,0 +1,138 @@
+From: Philipp David <pd@3b.pm>
+Date: Mon, 7 Dec 2026 14:54:03 +0100
+Subject: [PATCH] Set loader dispatch data on the layer's own command buffers
+
+GE notes, not part of the original commit message:
+
+Taken from https://github.com/oynqr/low_latency_layer/commit/83d3a2a0062db0a5105d6e26bfcb5c5d7ed1ba3a
+which is not merged upstream. The changes are the original ones; the diff
+was regenerated against v0.2.0 (4e7fe12), where the original applies with
+line offsets only.
+
+The layer allocates command buffers of its own from the next layer, so the
+loader never sets their dispatch pointer. A layer below this one that looks
+up its device by that pointer cannot handle them: the Khronos validation
+layer aborts with "The VkDevice dispatch handle was not found" on the first
+submission (seen on llvmpipe with the layer of v0.2.0, gone with this
+patch). It is also what makes it possible to check the next patch with the
+validation layer.
+
+Link: https://github.com/Korthos-Software/low_latency_layer/issues/39
+Link: https://github.com/GloriousEggroll/proton-ge-custom/issues/1118
+---
+diff --git a/src/device_context.cc b/src/device_context.cc
+index a20f05f..e46c0c3 100644
+--- a/src/device_context.cc
++++ b/src/device_context.cc
+@@ -13,10 +13,11 @@ DeviceContext::DeviceContext(InstanceContext& parent_instance,
+                              PhysicalDeviceContext& parent_physical_device,
+                              const VkDevice& device,
+                              const bool was_layer_enabled,
+-                             VkuDeviceDispatchTable&& vtable)
++                             VkuDeviceDispatchTable&& vtable,
++                             const PFN_vkSetDeviceLoaderData set_loader_data)
+     : instance(parent_instance), physical_device(parent_physical_device),
+       was_layer_enabled(was_layer_enabled), device(device),
+-      vtable(std::move(vtable)) {
++      vtable(std::move(vtable)), set_device_loader_data(set_loader_data) {
+ 
+     if (!this->was_layer_enabled) {
+         return;
+diff --git a/src/device_context.hh b/src/device_context.hh
+index 3cc3957..bc8fb0a 100644
+--- a/src/device_context.hh
++++ b/src/device_context.hh
+@@ -29,6 +29,8 @@ class DeviceContext final : public Context {
+     const bool was_layer_enabled{};
+     const VkDevice device{};
+     const VkuDeviceDispatchTable vtable{};
++    // From VK_LOADER_DATA_CALLBACK, may be null.
++    const PFN_vkSetDeviceLoaderData set_device_loader_data{};
+ 
+     std::shared_mutex mutex{};
+     std::unique_ptr<DeviceClock> clock{};
+@@ -39,7 +41,8 @@ class DeviceContext final : public Context {
+     explicit DeviceContext(InstanceContext& parent_instance,
+                            PhysicalDeviceContext& parent_physical,
+                            const VkDevice& device, const bool was_layer_enabled,
+-                           VkuDeviceDispatchTable&& vtable);
++                           VkuDeviceDispatchTable&& vtable,
++                           const PFN_vkSetDeviceLoaderData set_loader_data);
+     virtual ~DeviceContext();
+ };
+ 
+diff --git a/src/layer.cc b/src/layer.cc
+index 1082b9b..0fa186d 100644
+--- a/src/layer.cc
++++ b/src/layer.cc
+@@ -177,7 +177,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(
+         return VK_ERROR_INITIALIZATION_FAILED;
+     }
+ 
+-    const auto create_info = [&]() -> auto {
++    const auto find_create_info = [&](const VkLayerFunction function) {
+         for (auto i = static_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+              i; i = i->pNext) {
+             if (i->sType != VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO) {
+@@ -186,17 +186,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(
+ 
+             const auto info =
+                 reinterpret_cast<const VkLayerDeviceCreateInfo*>(i);
+-            if (info->function != VK_LAYER_LINK_INFO) {
++            if (info->function != function) {
+                 continue;
+             }
+             return info;
+         }
+         return static_cast<const VkLayerDeviceCreateInfo*>(nullptr);
+-    }();
++    };
++
++    const auto create_info = find_create_info(VK_LAYER_LINK_INFO);
+     if (!create_info || !create_info->u.pLayerInfo) {
+         return VK_ERROR_INITIALIZATION_FAILED;
+     }
+ 
++    const auto set_loader_data = [&]() -> PFN_vkSetDeviceLoaderData {
++        const auto info = find_create_info(VK_LOADER_DATA_CALLBACK);
++        return info ? info->u.pfnSetDeviceLoaderData : nullptr;
++    }();
++
+     const auto gipa = create_info->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+     const auto gdpa = create_info->u.pLayerInfo->pfnNextGetDeviceProcAddr;
+     if (!gdpa || !gipa) {
+@@ -305,9 +312,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(
+     const auto lock = std::scoped_lock{layer_context.mutex};
+     assert(!layer_context.contexts.contains(key));
+     layer_context.contexts.try_emplace(
+-        key,
+-        std::make_shared<DeviceContext>(context->instance, *context, *pDevice,
+-                                        was_layer_enabled, std::move(vtable)));
++        key, std::make_shared<DeviceContext>(
++                 context->instance, *context, *pDevice, was_layer_enabled,
++                 std::move(vtable), set_loader_data));
+ 
+     return VK_SUCCESS;
+ }
+diff --git a/src/timestamp_pool.cc b/src/timestamp_pool.cc
+index ba7a6e1..9fba69e 100644
+--- a/src/timestamp_pool.cc
++++ b/src/timestamp_pool.cc
+@@ -58,6 +58,17 @@ TimestampPool::QueryChunk::CommandBuffersOwner::CommandBuffersOwner(
+     };
+     THROW_NOT_VKSUCCESS(device_context.vtable.AllocateCommandBuffers(
+         device_context.device, &cbai, std::data(this->command_buffers)));
++
++    // We bypassed the loader, so layers below us (e.g. validation) can't
++    // dispatch with these until we set their dispatch data.
++    if (const auto& set_loader_data = device_context.set_device_loader_data;
++        set_loader_data) {
++
++        for (const auto& command_buffer : this->command_buffers) {
++            THROW_NOT_VKSUCCESS(
++                set_loader_data(device_context.device, command_buffer));
++        }
++    }
+ }
+ 
+ TimestampPool::QueryChunk::CommandBuffersOwner::~CommandBuffersOwner() {

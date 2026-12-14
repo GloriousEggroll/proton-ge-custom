@@ -1,0 +1,387 @@
+From: Philipp David <pd@3b.pm>
+Date: Mon, 7 Dec 2026 14:53:25 +0100
+Subject: [PATCH] Only reuse timestamp command buffers once their submission
+ completed
+
+GE notes, not part of the original commit message:
+
+Taken from https://github.com/oynqr/low_latency_layer/commit/888937970cd17d501a608a097b728777127ae16c
+which is not merged upstream. The changes are the original ones; the diff
+was regenerated against v0.2.0 (4e7fe12), where the original applies with
+line offsets only. In upstream issue 39 the author of the fork says an AI
+tool wrote it; the maintainer of the layer called the fork merge-worthy and
+plans a fix of his own with a timeline semaphore. Drop this patch and the
+previous one when that fix is in the version we ship.
+
+The layer puts a command buffer of its own in front of and behind every
+queue submission to write timestamps, and handed both out again as soon as
+the end timestamp was readable. The submission can still be executing at
+that point, and the next user resets and re-records the command buffers.
+That is invalid for a pending command buffer, and a RADV developer
+identified it in upstream issue 39 as the cause of the GPU hangs reported
+there (RX 9060 XT, RX 9070 XT, RX 6800 XT, Mesa 26.3.1). Our report is
+Monster Hunter Wilds on an RX 9070 XT with Mesa 26.3.1, which loses the
+device two seconds after its first frames, only with the layer enabled.
+
+With this patch every submit call gets a trailing batch that signals a
+timeline semaphore owned by the layer, and the command buffers are reused
+only after that signal, which by the Vulkan rules for semaphore signals
+comes after all work submitted earlier to the queue.
+
+Checked on llvmpipe (Mesa 26.3.2) with the Khronos validation layer below
+this layer and a test program that submits several times per frame without
+waiting, through vkQueueSubmit and vkQueueSubmit2, with and without
+vkAntiLagUpdateAMD calls, with several batches per call and with
+signal-only submissions. With the previous patch alone:
+VUID-vkResetCommandBuffer-commandBuffer-00045,
+VUID-vkBeginCommandBuffer-commandBuffer-00049 and
+VUID-vkQueueSubmit-pCommandBuffers-00071 or
+VUID-vkQueueSubmit2-commandBuffer-03875 in every run with
+vkAntiLagUpdateAMD calls and in the 3000-frame runs without them (four
+400-frame runs without them stayed clean). With this patch: no validation
+message in any run, 60000 submissions in the longest.
+
+A second test program presents to a headless swapchain and drives the
+layer the way a game's Anti-Lag 2 or Reflex integration ends up doing
+through vkd3d-proton and DXVK: vkAntiLagUpdateAMD at the input and present
+points, and with LOW_LATENCY_LAYER_REFLEX=1 vkSetLatencySleepModeNV,
+vkLatencySleepNV followed by a wait on the semaphore, latency markers and
+present ids on the submissions. Same result for both: the three message
+ids without this patch, none with it, 2000 frames presented, and in the
+Reflex runs every one of the 2000 sleep requests was answered. Frames per
+second on llvmpipe are not lower with the patch.
+
+For llvmpipe the layer was built with VK_EXT_calibrated_timestamps in
+place of the KHR name, nothing else changed.
+
+On a GPU: GloriousEggroll ran Monster Hunter Wilds on an RX 9070 XT (RADV,
+Mesa 26.3.2) with LOW_LATENCY_LAYER=1 and both patches on 2026-12-13. The
+layer was loaded; in two sessions of about 3.5 minutes and 1 minute the
+device was not lost and the kernel log has no amdgpu errors. No run
+without the patches was made on that machine, and none with
+LOW_LATENCY_LAYER_REFLEX=1.
+
+Link: https://github.com/Korthos-Software/low_latency_layer/issues/39
+Link: https://github.com/GloriousEggroll/proton-ge-custom/issues/1118
+---
+diff --git a/src/layer.cc b/src/layer.cc
+index 0fa186d..51443ff 100644
+--- a/src/layer.cc
++++ b/src/layer.cc
+@@ -289,6 +289,29 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(
+                 });
+         }
+ 
++        // Same for timeline semaphores, which our timestamp pools need.
++        if (const auto vk12 =
++                vku::FindStructInPNextChain<VkPhysicalDeviceVulkan12Features>(
++                    const_cast<void*>(next_create_info.pNext));
++            vk12) {
++
++            vk12->timelineSemaphore = VK_TRUE;
++        } else if (const auto tsf = vku::FindStructInPNextChain<
++                       VkPhysicalDeviceTimelineSemaphoreFeatures>(
++                       const_cast<void*>(next_create_info.pNext));
++                   tsf) {
++
++            tsf->timelineSemaphore = VK_TRUE;
++        } else {
++            vku::AddToPnext(
++                next_create_info,
++                VkPhysicalDeviceTimelineSemaphoreFeatures{
++                    .sType =
++                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
++                    .timelineSemaphore = VK_TRUE,
++                });
++        }
++
+         return next_create_info;
+     }();
+ 
+@@ -454,18 +477,37 @@ QueueSubmit(VkQueue queue, std::uint32_t submit_count,
+             return next_submit;
+         });
+ 
+-    if (const auto result = vtable.QueueSubmit(
+-            queue, static_cast<std::uint32_t>(std::size(next_submits)),
+-            std::data(next_submits), fence);
+-        result != VK_SUCCESS) {
+-
++    // Signal our timeline semaphore in a trailing batch. The signal covers all
++    // earlier work in submission order, so it marks our command buffers as
++    // reusable. A separate batch leaves the app's pNext chains untouched.
++    auto submit_lock = std::unique_lock{context->timestamp_pool->submit_mutex};
++    const auto& semaphore = context->timestamp_pool->get_semaphore();
++    const auto signal_value = context->timestamp_pool->next_signal_value();
++    const auto signal_tssi = VkTimelineSemaphoreSubmitInfo{
++        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
++        .signalSemaphoreValueCount = 1,
++        .pSignalSemaphoreValues = &signal_value,
++    };
++    next_submits.push_back(VkSubmitInfo{
++        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++        .pNext = &signal_tssi,
++        .signalSemaphoreCount = 1,
++        .pSignalSemaphores = &semaphore,
++    });
++
++    const auto result = vtable.QueueSubmit(
++        queue, static_cast<std::uint32_t>(std::size(next_submits)),
++        std::data(next_submits), fence);
++    submit_lock.unlock();
++
++    if (result != VK_SUCCESS) {
+         return result;
+     }
+ 
+     // We have to notify after we submit - otherwise we have a race where we
+     // wait for work that wasn't submitted.
+     for (auto&& [submit, handle] : std::views::zip(submit_span, handles)) {
+-        handle->was_submitted.store(true, std::memory_order_relaxed);
++        handle->mark_submitted(signal_value);
+         context->strategy->notify_submit(submit, std::move(handle));
+     }
+ 
+@@ -522,16 +564,31 @@ QueueSubmit2Impl(VkQueue queue, std::uint32_t submit_count,
+             return next_submit;
+         });
+ 
+-    if (const auto result = queue_submit_func(
+-            queue, static_cast<std::uint32_t>(std::size(next_submits)),
+-            std::data(next_submits), fence);
+-        result != VK_SUCCESS) {
+-
++    // See QueueSubmit. ALL_COMMANDS makes the signal cover all earlier work.
++    auto submit_lock = std::unique_lock{context->timestamp_pool->submit_mutex};
++    const auto signal_ssi = VkSemaphoreSubmitInfo{
++        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
++        .semaphore = context->timestamp_pool->get_semaphore(),
++        .value = context->timestamp_pool->next_signal_value(),
++        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
++    };
++    next_submits.push_back(VkSubmitInfo2{
++        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
++        .signalSemaphoreInfoCount = 1,
++        .pSignalSemaphoreInfos = &signal_ssi,
++    });
++
++    const auto result = queue_submit_func(
++        queue, static_cast<std::uint32_t>(std::size(next_submits)),
++        std::data(next_submits), fence);
++    submit_lock.unlock();
++
++    if (result != VK_SUCCESS) {
+         return result;
+     }
+ 
+     for (auto&& [submit, handle] : std::views::zip(submit_span, handles)) {
+-        handle->was_submitted.store(true, std::memory_order_relaxed);
++        handle->mark_submitted(signal_ssi.value);
+         context->strategy->notify_submit(submit, std::move(handle));
+     }
+ 
+diff --git a/src/timestamp_pool.cc b/src/timestamp_pool.cc
+index 9fba69e..f977358 100644
+--- a/src/timestamp_pool.cc
++++ b/src/timestamp_pool.cc
+@@ -3,7 +3,9 @@
+ #include "helper.hh"
+ #include "queue_context.hh"
+ 
++#include <cstdint>
+ #include <functional>
++#include <limits>
+ #include <mutex>
+ #include <ranges>
+ #include <span>
+@@ -82,10 +84,62 @@ TimestampPool::QueryChunk::CommandBuffersOwner::~CommandBuffersOwner() {
+ 
+ TimestampPool::QueryChunk::~QueryChunk() {}
+ 
++TimestampPool::SemaphoreOwner::SemaphoreOwner(const QueueContext& queue_context)
++    : queue_context(queue_context) {
++
++    const auto& device_context = this->queue_context.device;
++
++    const auto stci = VkSemaphoreTypeCreateInfo{
++        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
++        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
++        .initialValue = 0,
++    };
++    const auto sci = VkSemaphoreCreateInfo{
++        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
++        .pNext = &stci,
++    };
++
++    THROW_NOT_VKSUCCESS(device_context.vtable.CreateSemaphore(
++        device_context.device, &sci, nullptr, &this->semaphore));
++}
++
++TimestampPool::SemaphoreOwner::~SemaphoreOwner() {
++    const auto& device_context = this->queue_context.device;
++    device_context.vtable.DestroySemaphore(device_context.device,
++                                           this->semaphore, nullptr);
++}
++
+ TimestampPool::TimestampPool(QueueContext& queue_context)
+     : queue_context(queue_context),
++      semaphore(std::make_unique<SemaphoreOwner>(queue_context)),
+       reaper_worker(std::bind_front(&TimestampPool::do_reaper, this)) {}
+ 
++const VkSemaphore& TimestampPool::get_semaphore() const {
++    return *this->semaphore;
++}
++
++std::uint64_t TimestampPool::next_signal_value() {
++    return this->last_signal_value.fetch_add(1, std::memory_order_relaxed) + 1;
++}
++
++void TimestampPool::await_signal_value(const std::uint64_t value) const {
++    const auto& device_context = this->queue_context.device;
++
++    const auto swi = VkSemaphoreWaitInfo{
++        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
++        .semaphoreCount = 1,
++        .pSemaphores = &this->get_semaphore(),
++        .pValues = &value,
++    };
++
++    // Ignore errors: without a timeout this only fails on device loss (or
++    // OOM), and throwing on the reaper thread would terminate the process.
++    [[maybe_unused]] const auto result =
++        device_context.vtable.WaitSemaphoresKHR(
++            device_context.device, &swi,
++            std::numeric_limits<std::uint64_t>::max());
++}
++
+ std::shared_ptr<TimestampPool::Handle> TimestampPool::acquire() {
+     const auto lock = std::scoped_lock{this->mutex};
+ 
+@@ -177,8 +231,11 @@ void TimestampPool::do_reaper(const std::stop_token stoken) {
+         // Allow more to go on the queue while we wait for it to finish.
+         lock.unlock();
+         // Only wait if the timestamp commands actually made it to the GPU.
+-        if (handle_ptr->was_submitted.load(std::memory_order_relaxed)) {
+-            handle_ptr->await_end();
++        if (const auto value =
++                handle_ptr->signal_value.load(std::memory_order_acquire);
++            value) {
++
++            this->await_signal_value(value);
+         }
+ 
+         // Lock our mutex, allow the queue to use it again and delete it.
+@@ -200,6 +257,11 @@ const VkCommandBuffer& TimestampPool::Handle::get_end_buffer() const {
+     return command_buffers[this->query_index + 1];
+ }
+ 
++void TimestampPool::Handle::mark_submitted(const std::uint64_t value) {
++    assert(value);
++    this->signal_value.store(value, std::memory_order_release);
++}
++
+ DeviceClock::time_point
+ TimestampPool::Handle::await_time_impl(const std::uint32_t offset) const {
+ 
+diff --git a/src/timestamp_pool.hh b/src/timestamp_pool.hh
+index 4e5f568..950a2cc 100644
+--- a/src/timestamp_pool.hh
++++ b/src/timestamp_pool.hh
+@@ -30,13 +30,19 @@ class DeviceContext;
+ //     2. Use its provided head/tail command buffers in a queue submission.
+ //        These commands write timing information for TOP_OF_PIPE_BIT and
+ //        BOTTOM_OF_PIPE_BIT respectively.
+-//     3. If the queue submission succeeds, set was_submitted to true on the
+-//        handle. This tells the destructor that it needs to wait until the
+-//        timestamp is written before allowing reuse.
+-//     4. Grab the time, or wait until it's ready.
+-//     5. Destruct the handle to return the key to the pool. The pool handles
++//     3. Later in the same submission, signal .get_semaphore() with
++//        .next_signal_value(). Hold .submit_mutex from that call until the
++//        submit returns.
++//     4. If the submission succeeds, call .mark_submitted(value) so the pool
++//        waits for it to complete before reuse.
++//     5. Grab the time, or wait until it's ready.
++//     6. Destruct the handle to return the key to the pool. The pool handles
+ //        when the actual handle's contents can be reused as they must be alive
+ //        until vulkan is done with them.
++//
++// A written timestamp doesn't mean its command buffer has finished: drivers
++// may append work after it (RADV does). Re-recording a pending command buffer
++// is invalid and can hang the GPU, so we wait for the whole submission.
+ class TimestampPool final {
+   private:
+     QueueContext& queue_context;
+@@ -114,10 +120,11 @@ class TimestampPool final {
+ 
+       public:
+         const std::uint32_t query_index{};
+-        // If a queue submit allocates a handle, but fails before this is set,
+-        // then the reaper must skip await_end as the queries were reset but
+-        // never written (avoiding a hang).
+-        std::atomic<bool> was_submitted{};
++
++      private:
++        // Zero if never submitted, so the reaper doesn't wait on a value that
++        // will never be signalled.
++        std::atomic<std::uint64_t> signal_value{};
+ 
+       public:
+         explicit Handle(TimestampPool& timestamp_pool, QueryChunk& query_chunk,
+@@ -132,6 +139,8 @@ class TimestampPool final {
+         const VkCommandBuffer& get_start_buffer() const;
+         const VkCommandBuffer& get_end_buffer() const;
+ 
++        void mark_submitted(const std::uint64_t value);
++
+       private:
+         DeviceClock::time_point
+         await_time_impl(const std::uint32_t offset) const;
+@@ -151,10 +160,33 @@ class TimestampPool final {
+         bool has_end() const;
+     };
+ 
++  private:
++    struct SemaphoreOwner final {
++      private:
++        const QueueContext& queue_context;
++        VkSemaphore semaphore{};
++
++      public:
++        explicit SemaphoreOwner(const QueueContext& queue_context);
++        SemaphoreOwner(const SemaphoreOwner&) = delete;
++        SemaphoreOwner(SemaphoreOwner&&) = delete;
++        SemaphoreOwner& operator=(const SemaphoreOwner&) = delete;
++        SemaphoreOwner& operator=(SemaphoreOwner&&) = delete;
++        ~SemaphoreOwner();
++
++      public:
++        operator const VkSemaphore&() const { return this->semaphore; }
++    };
++
+   private:
+     void do_reaper(const std::stop_token stoken);
++    void await_signal_value(const std::uint64_t value) const;
+ 
+   private:
++    // Must outlive reaper_worker, which waits on it.
++    std::unique_ptr<SemaphoreOwner> semaphore{};
++    std::atomic<std::uint64_t> last_signal_value{};
++
+     std::mutex mutex{};
+     std::condition_variable_any cv{};
+ 
+@@ -173,6 +205,13 @@ class TimestampPool final {
+ 
+   public:
+     std::shared_ptr<Handle> acquire();
++
++    const VkSemaphore& get_semaphore() const;
++    std::uint64_t next_signal_value();
++
++    // Keeps signal values in submission order when the app submits to this
++    // queue from several threads (VK_KHR_internally_synchronized_queues).
++    std::mutex submit_mutex{};
+ };
+ 
+ } // namespace low_latency

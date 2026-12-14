@@ -88,6 +88,8 @@ apply_all_in_dir() {
     git reset --hard HEAD
     git clean -xdf
     echo "LOW_LATENCY_LAYER: use relative library path"
+    # 0002/0003 are from an unmerged fork (oynqr/low_latency_layer); drop them once upstream has its own fix for its issue 39 (GPU hangs on RADV, #1118)
+    echo "LOW_LATENCY_LAYER: -PENDING- only reuse timestamp command buffers once their submission completed"
     apply_all_in_dir "../../patches/low_latency_layer"
     popd
 
