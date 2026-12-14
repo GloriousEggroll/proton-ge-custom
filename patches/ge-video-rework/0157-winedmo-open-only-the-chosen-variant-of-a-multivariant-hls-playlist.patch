@@ -1,0 +1,427 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] winedmo: Open only the chosen variant of a multivariant HLS playlist.
+
+FFmpeg's HLS demuxer requests the playlist of every variant and renditions
+group when a multivariant playlist is opened, and then the start of the
+first segment of each, one after the other. "winedmo: Play one variant of a
+multivariant HLS playlist." discards all but one variant after that, so
+the open still waited for all of them.
+
+A YouTube manifest with 16 variants and two audio groups took 5.4 to 6.0
+seconds to open here, 10.3 seconds in one earlier run: 18 playlist requests
+in the first 1.3 seconds, then 45 segment requests on 47 new connections.
+VRChat gets such a manifest from the YouTube fallback of its protonfix (GE
+issue 1119). Video players there load a link again when it has not started
+in time: iwaSync3 does after 10 seconds, of which VRChat's yt-dlp takes
+about 3.
+
+When the EXT-X-STREAM-INF tags describe every variant (CODECS on all of
+them, RESOLUTION on those with video), make the choice from the tags, in
+the same order of preference, and let FFmpeg read a playlist that lists
+only that variant and the renditions of its groups. The playlist is
+requested with avio_open2() and given to FFmpeg as a custom AVIOContext
+that reads it from memory. The class of that context forwards option
+lookups to the request, which is how the HLS demuxer finds the location
+after redirects and the cookies and HTTP options that its own requests
+inherit.
+
+Everything else is opened as before: a media playlist, a playlist with one
+variant, a tag without CODECS or with a codec that is not known, video
+without RESOLUTION, a playlist request that fails (the retry with the
+legacy user agent after a 403 is the old code), a URL that also counts as
+progressive. If the reduced playlist does not open, or opens without the
+video its tag announced, the whole playlist is opened as before.
+
+Two differences remain on the new path. FFmpeg's HLS demuxer does not track
+cookies that later responses set when its input is a custom AVIOContext
+(it does send the ones the playlist response set). And a playlist that is
+not reduced is requested twice.
+
+Source reader opened from a URL, the library of a GE-Proton11-18 build with
+the patch before this one against the same build with this patch:
+- YouTube manifest: open 5.4 s -> 0.8 s, 18 -> 2 playlist requests, same
+  streams (AAC 44100 Hz, 1920x1080 H.264) and sample times. Media engine:
+  CANPLAY after 6.0 s -> 1.0 s, first frame after 6.4 s -> 1.3 s.
+- Apple's advanced fMP4 example (24 variants): 11.7 s -> 1.3 s, same variant.
+  A test stream of mux.dev (5 variants): 0.9 s -> 0.3 s, same variant; its
+  timestamps start 10 ms earlier, because the start time is now the one of
+  the played variant instead of the earliest of all variants.
+- Local streams behind a local HTTP server (five sizes with an audio
+  rendition, 1440/2160 only, upright video, variants with their own audio
+  plus an audio-only one, CRLF line ends, a redirected playlist, a cookie
+  set by the playlist response and required for every other request, a
+  seek, a live stream of three variants): same variant, same sample counts
+  and times; the other variants are no longer requested at all.
+- Unchanged path, same requests and results as before: no CODECS, no
+  RESOLUTION, an HEVC variant without CODECS, one variant, a media playlist
+  (one more playlist request), 403 without the legacy user agent (one more
+  403).
+- The playlist of the chosen variant missing (404): falls back, 1280x720 as
+  before.
+
+VRChat with the library of this patch and the protonfix's fallback: the
+ProTV player in its AVPro mode reported 1920x1080 one second after it got
+the address, and played. The same run was not made without this patch, so
+its share in that is not known. Players in their Unity mode did not work in
+that run, for another reason: see "winedmo: Answer sample requests made
+after a queued start.". With that patch as well, GloriousEggroll confirmed
+on 2026-12-13 that the iwaSync3 and ProTV players play YouTube and live
+streams in their AVPro and in their Unity mode.
+
+Link: https://github.com/GloriousEggroll/proton-ge-custom/issues/1119
+---
+--- a/dlls/winedmo/unix_demuxer.c
++++ b/dlls/winedmo/unix_demuxer.c
+@@ -60,6 +60,7 @@
+     INT64 timestamp_base;
+     BOOL direct_url;
+     BOOL nonseekable;
++    struct hls_playlist *hls_playlist; /* the playlist FFmpeg reads when one HLS variant is chosen before the open */
+ 
+     AVPacket *last_packet; /* last read packet */
+     struct stream *last_stream; /* last read packet stream */
+@@ -927,6 +928,315 @@
+            (int)(best.bitrate / 1000), unused, ctx->nb_streams );
+ }
+ 
++/* A multivariant playlist reduced to one variant, and the request it came from. */
++struct hls_playlist
++{
++    AVIOContext *pb;
++    AVIOContext *source;
++    char *data;
++    int size;
++    int position;
++};
++
++static int hls_playlist_read( void *opaque, uint8_t *buffer, int size )
++{
++    struct hls_playlist *playlist = opaque;
++
++    if (playlist->position >= playlist->size) return AVERROR_EOF;
++    size = min( size, playlist->size - playlist->position );
++    memcpy( buffer, playlist->data + playlist->position, size );
++    playlist->position += size;
++    return size;
++}
++
++static void *hls_playlist_child_next( void *obj, void *prev )
++{
++    struct hls_playlist *playlist = ((AVIOContext *)obj)->opaque;
++    return prev ? NULL : playlist->source;
++}
++
++/* FFmpeg's HLS demuxer asks the AVIOContext of the playlist for its location
++ * after redirects, and for the cookies and other HTTP options that the requests
++ * for the variants inherit. It finds them on the request the playlist came from. */
++static const AVClass hls_playlist_class =
++{
++    .class_name = "winedmo HLS playlist",
++    .item_name = av_default_item_name,
++    .version = LIBAVUTIL_VERSION_INT,
++    .child_next = hls_playlist_child_next,
++};
++
++static void hls_playlist_destroy( struct hls_playlist **playlist )
++{
++    if (!*playlist) return;
++    if ((*playlist)->pb) av_freep( &(*playlist)->pb->buffer );
++    avio_context_free( &(*playlist)->pb );
++    avio_closep( &(*playlist)->source );
++    free( (*playlist)->data );
++    free( *playlist );
++    *playlist = NULL;
++}
++
++/* Copies the value of one attribute from the attribute list of a playlist tag. */
++static BOOL get_hls_attribute( const char *list, const char *name, char *value, size_t size )
++{
++    size_t name_len = strlen( name ), key_len, len;
++    const char *key, *start;
++
++    while (*list)
++    {
++        key = list + strspn( list, " \t," );
++        key_len = strcspn( key, "=," );
++        list = key + key_len;
++        if (*list != '=') continue;
++        if (*++list == '"')
++        {
++            start = ++list;
++            len = strcspn( start, "\"" );
++            list = start + len;
++            if (*list) list++;
++        }
++        else
++        {
++            start = list;
++            len = strcspn( start, "," );
++            list = start + len;
++        }
++        if (key_len != name_len || strncmp( key, name, name_len )) continue;
++        len = min( len, size - 1 );
++        memcpy( value, start, len );
++        value[len] = 0;
++        return TRUE;
++    }
++    return FALSE;
++}
++
++/* Describes a variant from the attributes of its EXT-X-STREAM-INF tag, as
++ * get_hls_variant() does from its streams. Returns FALSE when the attributes
++ * do not tell what get_hls_variant() would find. */
++static BOOL get_hls_variant_from_attributes( const char *attributes, struct hls_variant *variant )
++{
++    static const char *const video_codecs[] = {"hvc1", "hev1", "dvh1", "dvhe", "vp09", "vp08", "av01"};
++    static const char *const audio_codecs[] = {"ac-3", "ec-3", "opus", "fLaC", "alac"};
++    static const char *const text_codecs[] = {"stpp", "wvtt"};
++    BOOL video_codec = FALSE, known;
++    int width = 0, height = 0;
++    char value[256], *codec, *next;
++    UINT i;
++
++    memset( variant, 0, sizeof(*variant) );
++    if (get_hls_attribute( attributes, "BANDWIDTH", value, sizeof(value) ))
++        variant->bitrate = strtoll( value, NULL, 10 );
++    if (get_hls_attribute( attributes, "RESOLUTION", value, sizeof(value) )
++        && sscanf( value, "%dx%d", &width, &height ) == 2 && width > 0 && height > 0)
++    {
++        variant->video = TRUE;
++        variant->lines = min( width, height );
++    }
++
++    if (!get_hls_attribute( attributes, "CODECS", value, sizeof(value) )) return FALSE;
++    for (codec = value; codec; codec = next)
++    {
++        if ((next = strchr( codec, ',' ))) *next++ = 0;
++        codec += strspn( codec, " \t" );
++        if (!*codec) continue;
++
++        if (!strncmp( codec, "avc1", 4 ) || !strncmp( codec, "avc3", 4 ))
++        {
++            video_codec = variant->h264 = TRUE;
++            continue;
++        }
++        if (!strncmp( codec, "mp4a", 4 ))
++        {
++            /* mp4a.40.x is AAC or MP3; mp4a.a5, mp4a.a6 and mp4a.a9 are AC-3, E-AC-3 and DTS. */
++            variant->audio = TRUE;
++            if (av_strncasecmp( codec, "mp4a.a", 6 )) variant->common_audio = TRUE;
++            continue;
++        }
++        for (i = 0, known = FALSE; !known && i < ARRAY_SIZE(video_codecs); i++)
++            if (!strncmp( codec, video_codecs[i], 4 )) known = video_codec = TRUE;
++        for (i = 0; !known && i < ARRAY_SIZE(audio_codecs); i++)
++            if (!strncmp( codec, audio_codecs[i], 4 )) known = variant->audio = TRUE;
++        for (i = 0; !known && i < ARRAY_SIZE(text_codecs); i++)
++            if (!strncmp( codec, text_codecs[i], 4 )) known = TRUE;
++        if (!known) return FALSE;
++    }
++
++    /* A video codec needs its size, and a size without a video codec is no use. */
++    return video_codec == variant->video;
++}
++
++/* Returns a multivariant playlist reduced to the variant that
++ * demuxer_select_hls_variant() would choose, with the renditions of its
++ * groups. Returns NULL for any other playlist, and when a variant is not
++ * described well enough by its tag to make that choice. */
++static char *reduce_hls_playlist( const char *data, struct hls_variant *chosen )
++{
++    char *copy, *out = NULL, *p, *next, **lines = NULL, groups[3][256] = {{0}}, value[256];
++    UINT i, count = 0, capacity = 1, variants = 0, best_line = 0;
++    struct hls_variant variant;
++    BOOL skip_uri = FALSE;
++    size_t len;
++
++    if (strncmp( data, "#EXTM3U", 7 )) return NULL;
++    if (!(copy = strdup( data ))) return NULL;
++    for (p = copy; *p; p++) if (*p == '\n') capacity++;
++    if (!(lines = calloc( capacity, sizeof(*lines) ))) goto done;
++    for (p = copy; p; p = next)
++    {
++        if ((next = strchr( p, '\n' ))) *next++ = 0;
++        if ((len = strlen( p )) && p[len - 1] == '\r') p[len - 1] = 0;
++        lines[count++] = p;
++    }
++
++    for (i = 0; i < count; i++)
++    {
++        if (!strncmp( lines[i], "#EXTINF:", 8 )) goto done; /* a media playlist */
++        if (strncmp( lines[i], "#EXT-X-STREAM-INF:", 18 )) continue;
++        if (!get_hls_variant_from_attributes( lines[i] + 18, &variant )) goto done;
++        if (variants++ && !hls_variant_is_better( &variant, chosen )) continue;
++        *chosen = variant;
++        best_line = i;
++    }
++    if (variants < 2) goto done;
++
++    get_hls_attribute( lines[best_line] + 18, "AUDIO", groups[0], sizeof(groups[0]) );
++    get_hls_attribute( lines[best_line] + 18, "VIDEO", groups[1], sizeof(groups[1]) );
++    get_hls_attribute( lines[best_line] + 18, "SUBTITLES", groups[2], sizeof(groups[2]) );
++
++    if (!(out = malloc( strlen( data ) + 2 ))) goto done;
++    for (i = 0, p = out; i < count; i++)
++    {
++        const char *line = lines[i];
++
++        if (!strncmp( line, "#EXT-X-STREAM-INF:", 18 ))
++        {
++            /* The address of a variant is the next line that is not a tag. */
++            if ((skip_uri = i != best_line)) continue;
++        }
++        else if (!strncmp( line, "#EXT-X-MEDIA:", 13 ))
++        {
++            if (!get_hls_attribute( line + 13, "GROUP-ID", value, sizeof(value) ) || !value[0]) continue;
++            if (strcmp( value, groups[0] ) && strcmp( value, groups[1] ) && strcmp( value, groups[2] )) continue;
++        }
++        else if (line[0] && line[0] != '#' && skip_uri)
++        {
++            skip_uri = FALSE;
++            continue;
++        }
++        len = strlen( line );
++        memcpy( p, line, len );
++        p += len;
++        *p++ = '\n';
++    }
++    *p = 0;
++
++    TRACE( "Opening one of %u variants: %d lines, %s, %d kbit/s.\n", variants, chosen->lines,
++           chosen->video ? (chosen->h264 ? "H.264" : "other codec") : "no video", (int)(chosen->bitrate / 1000) );
++
++done:
++    free( lines );
++    free( copy );
++    return out;
++}
++
++/* FFmpeg's HLS demuxer requests the playlist of every variant and renditions
++ * group of a multivariant playlist when it is opened, and then the start of
++ * the first segment of each, one after the other, before
++ * demuxer_select_hls_variant() can discard all but one of them. A YouTube
++ * manifest lists 16 variants and took 5 to 10 seconds to open that way.
++ *
++ * When the tags of the playlist describe every variant, make the same choice
++ * from them and let FFmpeg read a playlist that lists only that variant.
++ *
++ * The playlist is then read from memory, with these differences to FFmpeg
++ * requesting it: cookies that a later response sets are not sent with the
++ * requests after it (the HLS demuxer does not track them when the input is not
++ * its own), and a playlist that is not reduced is requested a second time. */
++static struct hls_playlist *hls_playlist_create( const char *url, AVDictionary *options, struct hls_variant *variant )
++{
++    static const int max_size = 1 << 20, buffer_size = 4096;
++    struct hls_playlist *playlist;
++    AVDictionary *tmp = NULL;
++    uint8_t *buffer;
++    char *data = NULL;
++    int ret, size = 0;
++
++    if (!(playlist = calloc( 1, sizeof(*playlist) ))) return NULL;
++
++    av_dict_copy( &tmp, options, 0 );
++    ret = avio_open2( &playlist->source, url, AVIO_FLAG_READ, NULL, &tmp );
++    av_dict_free( &tmp );
++    if (ret < 0) goto failed;
++
++    if (!(data = malloc( max_size + 1 ))) goto failed;
++    while (size < max_size && (ret = avio_read( playlist->source, (uint8_t *)data + size, max_size - size )) > 0)
++        size += ret;
++    if (size == max_size || (ret < 0 && ret != AVERROR_EOF)) goto failed;
++    data[size] = 0;
++    if (strlen( data ) != size) goto failed;
++
++    if (!(playlist->data = reduce_hls_playlist( data, variant ))) goto failed;
++    playlist->size = strlen( playlist->data );
++    free( data );
++    data = NULL;
++
++    if (!(buffer = av_malloc( buffer_size ))) goto failed;
++    if (!(playlist->pb = avio_alloc_context( buffer, buffer_size, 0, playlist, hls_playlist_read, NULL, NULL )))
++    {
++        av_free( buffer );
++        goto failed;
++    }
++    playlist->pb->av_class = &hls_playlist_class;
++    return playlist;
++
++failed:
++    free( data );
++    hls_playlist_destroy( &playlist );
++    return NULL;
++}
++
++static BOOL context_has_video( const AVFormatContext *ctx )
++{
++    UINT i;
++
++    for (i = 0; i < ctx->nb_streams; i++)
++        if (ctx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) return TRUE;
++    return FALSE;
++}
++
++/* Opens the chosen variant of a multivariant playlist. Fails when the playlist
++ * is not reduced or the variant does not open; the context is then left as
++ * avformat_open_input() leaves it, for the whole playlist to be opened. */
++static int demuxer_open_hls_variant( struct demuxer *demuxer, const char *url, const AVInputFormat *format,
++                                     AVDictionary *options )
++{
++    struct hls_variant variant;
++    AVDictionary *tmp = NULL;
++    int ret;
++
++    if (!(demuxer->hls_playlist = hls_playlist_create( url, options, &variant ))) return AVERROR(ENOSYS);
++
++    av_dict_copy( &tmp, options, 0 );
++    demuxer->ctx->pb = demuxer->hls_playlist->pb;
++    ret = avformat_open_input( &demuxer->ctx, url, format, &tmp );
++    av_dict_free( &tmp );
++    if (ret >= 0 && variant.video && !context_has_video( demuxer->ctx ))
++    {
++        avformat_close_input( &demuxer->ctx );
++        ret = AVERROR_STREAM_NOT_FOUND;
++    }
++    if (ret < 0)
++    {
++        WARN( "Failed to open the chosen HLS variant, error %s, opening all of them.\n", debugstr_averr(ret) );
++        hls_playlist_destroy( &demuxer->hls_playlist );
++        return ret;
++    }
++
++    avio_closep( &demuxer->hls_playlist->source );
++    return 0;
++}
++
+ static BOOL is_http_progressive_url( const char *url )
+ {
+     if (!is_http_url( url )) return FALSE;
+@@ -951,15 +1261,14 @@
+ 
+ static void demuxer_free_context( struct demuxer *demuxer )
+ {
+-    if (!demuxer->ctx) return;
+-
+-    if (demuxer->direct_url) avformat_close_input( &demuxer->ctx );
+-    else
++    if (demuxer->ctx && demuxer->direct_url) avformat_close_input( &demuxer->ctx );
++    else if (demuxer->ctx)
+     {
+         avio_context_free( &demuxer->ctx->pb );
+         avformat_free_context( demuxer->ctx );
+         demuxer->ctx = NULL;
+     }
++    hls_playlist_destroy( &demuxer->hls_playlist );
+ }
+ 
+ NTSTATUS demuxer_create( void *arg )
+@@ -1024,7 +1333,8 @@
+             av_dict_set( &options, "reconnect_delay_max", "5", 0 );
+         }
+ 
+-        ret = avformat_open_input( &demuxer->ctx, url, input_format, &options );
++        ret = hls && !progressive ? demuxer_open_hls_variant( demuxer, url, input_format, options ) : AVERROR(ENOSYS);
++        if (ret < 0) ret = avformat_open_input( &demuxer->ctx, url, input_format, &options );
+         if (!rtsp && ret == AVERROR_HTTP_FORBIDDEN && !av_dict_get( options, "user_agent", NULL, 0 ))
+         {
+             WARN( "HTTP source returned 403, retrying with the legacy media user agent.\n" );
