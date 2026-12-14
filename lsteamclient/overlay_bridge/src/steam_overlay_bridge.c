@@ -1108,6 +1108,12 @@ static int resolve_overlay_screen_size_slots(void)
 #if defined(__x86_64__)
     static const unsigned char width_load[] = {0x8b, 0x44, 0x24, 0x08, 0x89, 0x05};
     static const unsigned char height_load[] = {0x8b, 0x44, 0x24, 0x0c, 0x89, 0x05};
+    /* The steamrt64 build stores the dimensions as a pair, like the i386 one:
+     * movd 0x4(%rsp),%xmm1; movd (%rsp),%xmm0; punpckldq %xmm1,%xmm0;
+     * movq %xmm0,disp32(%rip). */
+    static const unsigned char pair_store[] =
+        {0x66, 0x0f, 0x6e, 0x4c, 0x24, 0x04, 0x66, 0x0f, 0x6e, 0x04, 0x24,
+         0x66, 0x0f, 0x62, 0xc1, 0x66, 0x0f, 0xd6, 0x05};
     unsigned char *function;
     Dl_info function_info;
     Dl_info width_info;
@@ -1148,6 +1154,24 @@ static int resolve_overlay_screen_size_slots(void)
         overlay_screen_width_slot = width;
         overlay_screen_height_slot = height;
         overlay_trace("resolved Steam overlay screen-size slots\n");
+        return 1;
+    }
+
+    for (i = 0; i + sizeof(pair_store) + 4 <= 256; ++i)
+    {
+        int *width;
+
+        if (memcmp(function + i, pair_store, sizeof(pair_store))) continue;
+        memcpy(&displacement, function + i + sizeof(pair_store), sizeof(displacement));
+        width = (int *)(function + i + sizeof(pair_store) + 4 + displacement);
+        if (!dladdr(width, &width_info) || !dladdr(width + 1, &height_info) ||
+            width_info.dli_fbase != overlay_renderer_base ||
+            height_info.dli_fbase != overlay_renderer_base)
+            continue;
+
+        overlay_screen_width_slot = width;
+        overlay_screen_height_slot = width + 1;
+        overlay_trace("resolved Steam overlay screen-size slot pair\n");
         return 1;
     }
 
