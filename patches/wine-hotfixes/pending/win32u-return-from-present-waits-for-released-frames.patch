@@ -1,0 +1,125 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Sat, 12 Dec 2026 19:00:00 -0500
+Subject: [PATCH] win32u: Return from the present waits of frames that were
+ released.
+
+A frame for a window that is hidden, or that the compositor does not show,
+is released instead of queued to the host. The host never presents its id,
+so a wait for it can only time out, and should_skip_wait() returns from
+such waits itself. It went by the latest frame of the swapchain alone:
+that state is cleared when the next present starts and only set again
+after the 100 ms that one waits for the compositor, and a wait for an
+earlier frame that came in between sat out a slice of the host's timeout.
+
+vkd3d-proton waits for every frame it presented, on a thread of its own.
+With a test program that presents ahead with Anti-Lag on, that thread was
+134 and 122 frames behind after 30 seconds (299 frames) off screen, and
+worked them off in one go when the window was shown again. In 4 of 19 such
+runs the program then never returned from Present(): the GPU was idle,
+every present had been waited for, and the thread was waiting on a
+semaphore. The reason was not traced. vkd3d-proton releases its frame
+latency semaphore once per finished wait, it holds 16 counts at most and
+a release beyond that is dropped, so a burst of them while the application
+sleeps in Anti-Lag (see the next patch) would lose counts that Present()
+waits for later.
+
+Remember the highest present id a swapchain released, and return from
+waits for ids up to it at once. The wait thread then stays within two
+frames of the presents, and none of 20 runs with only this patch froze.
+
+Link: https://github.com/GloriousEggroll/proton-ge-custom/issues/1120
+---
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -463,6 +463,7 @@ struct swapchain
+     BOOL client_active;             /* client-surface activation was committed */
+     BOOL native_presenter;          /* swapchain presents through host WSI */
+     LONG frame_discarded;           /* the driver had the last frame discarded instead of presented */
++    LONG64 released_present_id;     /* highest present id of the frames that were released instead of presented */
+     VkPresentModeKHR present_mode;  /* mode of the host swapchain, as of its last present */
+ 
+     /* fs hack data below */
+@@ -6131,7 +6132,28 @@ static VkResult win32u_vkAcquireNextImag
+     return res;
+ }
+ 
+-static BOOL should_skip_wait( const struct swapchain *swapchain )
++/* The id that a present gives the frame of one of its swapchains, 0 without one. */
++static uint64_t get_present_id( const VkPresentInfoKHR *info, uint32_t index )
++{
++    const VkPresentId2KHR *id2 = find_next_struct( info->pNext, VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR );
++    const VkPresentIdKHR *id = find_next_struct( info->pNext, VK_STRUCTURE_TYPE_PRESENT_ID_KHR );
++
++    if (id2 && id2->pPresentIds && index < id2->swapchainCount) return id2->pPresentIds[index];
++    if (id && id->pPresentIds && index < id->swapchainCount) return id->pPresentIds[index];
++    return 0;
++}
++
++/* A frame is released instead of presented, the host never learns of it. */
++static void swapchain_frame_released( struct swapchain *swapchain, const VkPresentInfoKHR *info, uint32_t index )
++{
++    uint64_t id = get_present_id( info, index );
++
++    /* the presents of a swapchain are serialized: this is the only writer */
++    if (id > (uint64_t)ReadNoFence64( &swapchain->released_present_id ))
++        WriteRelease64( &swapchain->released_present_id, id );
++}
++
++static BOOL should_skip_wait( const struct swapchain *swapchain, uint64_t present_id )
+ {
+     HWND hwnd = swapchain->surface->hwnd;
+ 
+@@ -6142,6 +6164,10 @@ static BOOL should_skip_wait( const stru
+     }
+     /* a frame that was discarded is never presented */
+     if (ReadAcquire( &swapchain->frame_discarded )) return TRUE;
++    /* nor is any frame before the last one that was released: a wait that
++     * comes late for one of them, as from an application that presents ahead,
++     * would sit out a slice of the host's timeout for every such frame */
++    if (present_id && present_id <= (uint64_t)ReadAcquire64( &swapchain->released_present_id )) return TRUE;
+     /* nor is a frame on a surface that another presenter of the window has
+      * hidden since: its swapchain stays valid, unlike one that was retired */
+     if (!ReadAcquire( &swapchain->surface->client->presentation_owner )) return TRUE;
+@@ -6186,7 +6212,7 @@ static VkResult swapchain_wait_for_prese
+         }
+ 
+         if (res != VK_TIMEOUT) return res;
+-        if (should_skip_wait( swapchain )) return VK_SUCCESS;
++        if (should_skip_wait( swapchain, present_id )) return VK_SUCCESS;
+ 
+         if (infinite && (stalled += slice) >= WINE_VK_PRESENT_WAIT_STALL_NS)
+         {
+@@ -6214,7 +6240,7 @@ static VkResult win32u_vkWaitForPresentK
+      * itself. Report presentation as proceeding. */
+     if (swapchain->managed) return VK_SUCCESS;
+ 
+-    if (swapchain->surface && should_skip_wait( swapchain ))
++    if (swapchain->surface && should_skip_wait( swapchain, presentId ))
+         return VK_SUCCESS;
+ 
+     return swapchain_wait_for_present( device, swapchain, presentId, timeout, NULL );
+@@ -6230,7 +6256,7 @@ static VkResult win32u_vkWaitForPresent2
+ 
+     if (swapchain->managed) return VK_SUCCESS;
+ 
+-    if (swapchain->surface && should_skip_wait( swapchain ))
++    if (swapchain->surface && should_skip_wait( swapchain, info->presentId ))
+         return VK_SUCCESS;
+ 
+     return swapchain_wait_for_present( device, swapchain, info->presentId,
+@@ -7055,6 +7081,7 @@ static VkResult win32u_vkQueuePresentKHR
+         {
+             if (can_release)
+             {
++                swapchain_frame_released( swapchain, present_info, i );
+                 hidden_indices[hidden_count++] = i;
+                 continue;
+             }
+@@ -7090,6 +7117,7 @@ static VkResult win32u_vkQueuePresentKHR
+             if (!show && can_release)
+             {
+                 WriteRelease( &swapchain->frame_discarded, TRUE );
++                swapchain_frame_released( swapchain, present_info, i );
+                 hidden_indices[hidden_count++] = i;
+                 continue;
+             }

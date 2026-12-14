@@ -1122,6 +1122,11 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- win32u, winewayland: discard FIFO frames the compositor does not show"
     apply_patch "../patches/wine-hotfixes/pending/win32u-winewayland-discard-fifo-frames-the-compositor-does-not-show.patch"
 
+    # Follow-ups to the above: with AMD Anti-Lag on RADV the frames stopped for seconds after the window came back (The Finals, #1120), and a test program could stay frozen
+    echo "WINE: -PENDING- win32u: return from present waits for released frames, restart the host's Anti-Lag when presents resume"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-return-from-present-waits-for-released-frames.patch"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-restart-anti-lag-when-host-presents-resume.patch"
+
     # The constant alpha of a layered window (LWA_ALPHA) was dropped when its surface got a role: such windows were opaque on compositors with wp_alpha_modifier_v1 (#1129)
     echo "WINE: -PENDING- winewayland: keep the constant alpha of a window when its surface gets a role"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-keep-the-constant-alpha-of-a-window-when-its-surface-gets-a-role.patch"

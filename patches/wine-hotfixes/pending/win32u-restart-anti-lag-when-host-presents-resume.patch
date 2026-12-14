@@ -1,0 +1,120 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Sat, 12 Dec 2026 19:00:00 -0500
+Subject: [PATCH] win32u: Restart the host's Anti-Lag when presents resume
+ after released frames.
+
+A frame for a window that is hidden, or that the compositor does not show,
+is released instead of queued to the host. Mesa's frame pacer, which
+RADV's VK_AMD_anti_lag is built on, takes what lies between two calls of
+the host's vkQueuePresentKHR for one frame, so all the time a window
+spends off screen is a single frame to it. The delay it derives for that
+frame is not capped, and half of it is slept in vkAntiLagUpdateAMD, on the
+thread of the application that makes the per-frame update.
+
+With vkd3d-proton and a test program that uses the Anti-Lag interface the
+way a game does, that sleep was 9.3 to 11.4 seconds after 30 seconds off
+screen, in every one of 39 runs without this patch (RADV, Mesa 26.3.2).
+The log of the report shows the same picture for The Finals: no present
+for 24.8 seconds after 52.7 seconds on another workspace, and for 11.5
+seconds after 24.1. That log cannot show whether the game uses Anti-Lag.
+
+Turn Anti-Lag off before the first frame that goes to the host again. The
+pacer then drops what it collected without deriving a delay from it. The
+application turns Anti-Lag back on with its next update, and pacing starts
+over with the next present. The test program is back at its frame rate
+with the first frame then, without a sleep above 300 ms in any of 11 runs.
+
+Only devices that were created with the antiLag feature are touched, and
+only after frames were released: RADV sets up its pacer with the feature,
+not with the extension. The low latency layer that GE-Proton ships
+implements the extension as well. It does not pace by presents and only
+clears its enabled flag for this call, under its own lock (read from its
+source, not run).
+
+Link: https://github.com/GloriousEggroll/proton-ge-custom/issues/1120
+---
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -464,6 +464,7 @@ struct swapchain
+     BOOL native_presenter;          /* swapchain presents through host WSI */
+     LONG frame_discarded;           /* the driver had the last frame discarded instead of presented */
+     LONG64 released_present_id;     /* highest present id of the frames that were released instead of presented */
++    LONG host_frames_missed;        /* frames were released since the host last presented one */
+     VkPresentModeKHR present_mode;  /* mode of the host swapchain, as of its last present */
+ 
+     /* fs hack data below */
+@@ -1852,6 +1853,17 @@ static VkResult convert_device_create_in
+         device->release_swapchain_images = TRUE;
+     }
+ 
++    /* The host's Anti-Lag is reset when presents resume after frames that were
++     * released, see device_restart_frame_pacing(). The driver takes calls only
++     * with the feature enabled. */
++    if (device->extensions.has_VK_AMD_anti_lag)
++    {
++        const VkPhysicalDeviceAntiLagFeaturesAMD *anti_lag;
++
++        anti_lag = find_next_struct( info->pNext, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD );
++        device->anti_lag_enabled = anti_lag && anti_lag->antiLag;
++    }
++
+     /* Force-enable the extensions the cross-process producer needs so we can
+      * interpose a managed swapchain even when the app did not request them.
+      * Only meaningful for swapchain devices. */
+@@ -6151,6 +6163,22 @@ static void swapchain_frame_released( st
+     /* the presents of a swapchain are serialized: this is the only writer */
+     if (id > (uint64_t)ReadNoFence64( &swapchain->released_present_id ))
+         WriteRelease64( &swapchain->released_present_id, id );
++    WriteRelease( &swapchain->host_frames_missed, TRUE );
++}
++
++/* The host saw no present for the frames that were released, however long that
++ * went on. A driver that paces the frames of the application by its presents
++ * takes all that was rendered meanwhile for one frame: RADV's Anti-Lag kept a
++ * test program asleep for 9 to 11 seconds after 30 seconds off screen, before
++ * its next frame. Have it start over. The application turns it back on with
++ * the update that it makes for every frame. */
++static void device_restart_frame_pacing( struct vulkan_device *device )
++{
++    VkAntiLagDataAMD anti_lag = {.sType = VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD, .mode = VK_ANTI_LAG_MODE_OFF_AMD};
++
++    if (!device->anti_lag_enabled || !device->p_vkAntiLagUpdateAMD) return;
++    TRACE( "host presents resume, resetting Anti-Lag of device %p\n", device );
++    device->p_vkAntiLagUpdateAMD( device->host.device, &anti_lag );
+ }
+ 
+ static BOOL should_skip_wait( const struct swapchain *swapchain, uint64_t present_id )
+@@ -7000,6 +7028,7 @@ static VkResult win32u_vkQueuePresentKHR
+     struct client_surface **prepared;
+     uint32_t prepared_count = 0;
+     BOOL *throttled = NULL;
++    BOOL host_resumes = FALSE;
+     VkCommandBuffer *blit_cmds;
+     struct mempool pool = {0};
+     uint32_t blit_count = 0;
+@@ -7124,6 +7153,7 @@ static VkResult win32u_vkQueuePresentKHR
+         }
+         /* The mode given with a present is that of the host swapchain from then on. */
+         swapchain->present_mode = present_mode;
++        if (InterlockedExchange( &swapchain->host_frames_missed, FALSE )) host_resumes = TRUE;
+         swapchains[host_count] = swapchain->obj.host.swapchain;
+         host_indices[host_count] = i;
+         host_count++;
+@@ -7205,6 +7235,7 @@ static VkResult win32u_vkQueuePresentKHR
+                 image_indices[i] = present_info->pImageIndices[host_indices[i]];
+             host_info.pImageIndices = image_indices;
+ 
++            if (host_resumes) device_restart_frame_pacing( device );
+             pthread_mutex_lock( &producer_device_lock );
+             res = device->p_vkQueuePresentKHR( queue->host.queue, &host_info );
+             pthread_mutex_unlock( &producer_device_lock );
+--- a/include/wine/vulkan_driver.h
++++ b/include/wine/vulkan_driver.h
+@@ -246,6 +246,7 @@ struct vulkan_device
+     pthread_cond_t sem_poll_updated_cond;
+     uint64_t sem_poll_update_value; /* set to sem_poll_update.value by signaller thread once update is processed. */
+     unsigned int allocated_fence_ops_count;
++    BOOL anti_lag_enabled; /* the antiLag feature of VK_AMD_anti_lag is enabled */
+ };
+ 
+ static inline struct vulkan_device *vulkan_device_from_handle( VkDevice handle )
