@@ -1175,6 +1175,10 @@ apply_all_in_dir() {
     apply_patch "../patches/wine-hotfixes/pending/winewayland-composite-owned-windows-of-another-process.patch"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-let-owners-of-another-process-composite-their-popups.patch"
 
+    # Wine-Wayland: WAYLANDDRV_COMPOSITE_OWNED_WINDOWS=0 gives an owned window of another process its own surface again (#1137)
+    echo "WINE: -WAYLAND- winewayland: add a switch for compositing owned windows of another process"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-add-a-switch-for-compositing-owned-windows-of-another-process.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
