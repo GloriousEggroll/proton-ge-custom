@@ -1170,6 +1170,12 @@ apply_all_in_dir() {
     echo "WINE: -WAYLAND- winewayland: tell the Steam overlay bridge which surface shows the OpenGL frames"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-tell-the-steam-overlay-bridge-which-surface-shows-the-opengl-frames.patch"
 
+    # Windows Spatial Audio (ISpatialAudioClient): opt-in with PROTON_SPATIAL_AUDIO_OBJECTS=<count> (up to 128).
+    # Dynamic objects panned into a 7.1.4 bed in mmdevapi; without the variable nothing changes (0006 keeps the
+    # old static object channel order too, drop it to get the 7.1 side/back and BackCenter fixes unconditionally).
+    echo "WINE: -SPATIAL AUDIO- mmdevapi: dynamic spatial audio objects and static object channel order fixes"
+    apply_all_in_dir "../patches/wine-hotfixes/spatial-audio/"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
