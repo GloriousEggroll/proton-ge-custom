@@ -1,0 +1,571 @@
+From 23a43445ef6e7009d29289353dc50057cd72b5a1 Mon Sep 17 00:00:00 2001
+From: ulrieg <ulriegdt@gmail.com>
+Date: Sun, 13 Dec 2026 00:59:43 +0200
+Subject: [PATCH 2/2] winewayland: Let owners of another process composite
+ unmanaged windows.
+
+When an unmanaged toplevel is owned by a visible toplevel of another
+process in which a child window of this process is embedded, as
+AutoCAD's console is in Fusion's drawing view, send its whole window
+over the GDI overlay channel for that toplevel (see the previous patch)
+instead of creating a Wayland surface. The embedding shares its input
+with the toplevel, so keyboard input still reaches the window. Windows
+not drawn wholly by GDI (descendants of another process, client
+surfaces) and windows already mapped as a toplevel, unless hosted
+before, keep their own surface, as before.
+
+- the owner is woken on each published frame, move, hide, destroy and
+  change of layered attributes, a hide or destroy telling it the window
+  is gone, and the window is exposed when the owner changes, so the new
+  one gets all of it;
+- activating it, as by a click, doesn't give it a surface of its own:
+  Windows keeps an active owned window above its owner too;
+- windows it owns in turn, such as a submenu, follow it there;
+- a window getting a client surface (GL/Vulkan) goes back to a surface
+  of its own; one in a child window created while hosted isn't shown
+  until the window's next SetWindowPos;
+- a channel that failed to open is retried on the next flush, and a
+  window whose owner is gone without telling takes a surface back;
+- a previous owner is told the window is gone, so it drops the window's
+  last frame at once rather than keeping it as across a resize.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01PEMrmYVCF4Pm7zeuo1mdGT
+---
+ dlls/winewayland.drv/wayland_surface.c |   9 ++
+ dlls/winewayland.drv/waylanddrv.h      |   6 +
+ dlls/winewayland.drv/window.c          | 191 +++++++++++++++++++++++--
+ dlls/winewayland.drv/window_surface.c  |  74 +++++++++-
+ include/wine/hwnd_dmabuf.h             |   4 +-
+ 5 files changed, 267 insertions(+), 17 deletions(-)
+
+diff --git a/dlls/winewayland.drv/wayland_surface.c b/dlls/winewayland.drv/wayland_surface.c
+index 1fec685fb6a..a2969a09de8 100644
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -5314,11 +5314,19 @@ static void get_client_attach_info(HWND hwnd, struct client_attach_info *info)
+ static void wayland_client_surface_attach_info(struct wayland_client_surface *client, HWND toplevel,
+                                                const struct client_attach_info *info);
+ 
++/* A window composited by its owner in another process can't carry client
++ * surfaces there: have WAYLAND_WindowPosChanged give it its own surface. */
++static void wayland_client_surface_stop_external_host(struct wayland_win_data *data)
++{
++    if (data->external_host) NtUserPostMessage(data->hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0);
++}
++
+ static void wayland_client_surface_register(struct wayland_win_data *data,
+                                             struct wayland_client_surface *surface)
+ {
+     if (list_empty(&surface->hwnd_entry))
+         list_add_tail(&data->client_surfaces, &surface->hwnd_entry);
++    wayland_client_surface_stop_external_host(data);
+ }
+ 
+ static void wayland_client_surface_unregister(struct wayland_client_surface *surface)
+@@ -5333,6 +5341,7 @@ static void wayland_client_surface_register_latest(
+ {
+     wayland_client_surface_unregister(surface);
+     list_add_tail(&data->client_surfaces, &surface->hwnd_entry);
++    wayland_client_surface_stop_external_host(data);
+ }
+ 
+ static struct wayland_client_surface *wayland_client_surface_find_owner(
+diff --git a/dlls/winewayland.drv/waylanddrv.h b/dlls/winewayland.drv/waylanddrv.h
+index 24e36d69ced..70ec315a5f9 100644
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -817,6 +817,11 @@ struct wayland_win_data
+     BOOL ime_enabled;
+     int num_ime_children;
+     UINT32 alpha_multiplier;
++    /* toplevel of another process compositing this unmanaged window, which
++     * then has no Wayland surface of its own; set on each WindowPosChanged
++     * and copied to the window surface, whose flush sends the pixels there */
++    HWND external_host;
++    BOOL was_hosted;      /* ever composited elsewhere: may go back there from a toplevel */
+ 
+     UINT state_update_cmd;
+     UINT state_update_swp_flags;
+@@ -847,6 +852,7 @@ void wayland_dispatcher_wake(void);
+ struct wayland_client_surface *get_client_surface(HWND hwnd);
+ void set_client_surface(HWND hwnd, struct wayland_client_surface *client);
+ void wayland_client_surfaces_attach(struct wayland_win_data *data, HWND toplevel);
++void wayland_window_surface_set_external_host(struct window_surface *window_surface, HWND host);
+ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffer,
+                                  HRGN damage_region, BOOL content_over_producer);
+ struct wayland_shm_buffer *get_window_surface_contents(HWND hwnd);
+diff --git a/dlls/winewayland.drv/window.c b/dlls/winewayland.drv/window.c
+index 927f536fca7..69b39f2be65 100644
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -1449,7 +1449,9 @@ BOOL wayland_is_menu_popup(HWND hwnd)
+     return get_menu_popup_owner(hwnd, NULL) != NULL;
+ }
+ 
+-static BOOL is_window_managed(HWND hwnd, HWND menu_popup_owner, UINT swp_flags, BOOL fullscreen)
++/* activation: whether being activated alone makes a window managed */
++static BOOL is_window_managed(HWND hwnd, HWND menu_popup_owner, UINT swp_flags, BOOL fullscreen,
++                              BOOL activation)
+ {
+     DWORD style, ex_style;
+ 
+@@ -1458,8 +1460,8 @@ static BOOL is_window_managed(HWND hwnd, HWND menu_popup_owner, UINT swp_flags,
+     if ((style & (WS_CHILD|WS_POPUP)) == WS_CHILD) return FALSE;
+     if (wayland_is_menu_popup_candidate(hwnd) && menu_popup_owner) return FALSE;
+     /* activated windows are managed */
+-    if (!(swp_flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW))) return TRUE;
+-    if (hwnd == get_active_window()) return TRUE;
++    if (activation && !(swp_flags & (SWP_NOACTIVATE|SWP_HIDEWINDOW))) return TRUE;
++    if (activation && hwnd == get_active_window()) return TRUE;
+     /* windows with caption are managed */
+     if ((style & WS_CAPTION) == WS_CAPTION) return TRUE;
+     /* windows with thick frame are managed */
+@@ -1530,17 +1532,130 @@ static BOOL is_notification_window(HWND hwnd, UINT swp_flags,
+     return at_edge && width <= output_width / 2 && height <= output_height / 2;
+ }
+ 
++/* Whether a window's descendants are all drawn into its own window surface:
++ * no other process draws into them and none has a client surface. */
++static BOOL has_only_gdi_descendants(HWND hwnd, DWORD pid, unsigned int *budget)
++{
++    struct wayland_win_data *data;
++    HWND child;
++    BOOL ret = TRUE;
++
++    for (child = NtUserGetWindowRelative(hwnd, GW_CHILD); child && ret;
++         child = NtUserGetWindowRelative(child, GW_HWNDNEXT))
++    {
++        if (!*budget) return FALSE;
++        --*budget;
++        if ((DWORD)(ULONG_PTR)NtUserQueryWindow(child, WindowProcess) != pid) return FALSE;
++        if ((data = wayland_win_data_get(child)))
++        {
++            ret = !data->client_surface && list_empty(&data->client_surfaces);
++            wayland_win_data_release(data);
++        }
++        if (ret) ret = has_only_gdi_descendants(child, pid, budget);
++    }
++    return ret;
++}
++
++/* Whether a toplevel of another process has a window of this one embedded
++ * in it, which shares its input with that toplevel: looked up among this
++ * process's own windows, which are few, rather than through that toplevel's. */
++static BOOL has_embedded_child(HWND root)
++{
++    struct wayland_win_data *data;
++    HWND *hwnds = NULL;
++    unsigned int count = 0, size = 0, i;
++    BOOL ret = FALSE;
++
++    pthread_mutex_lock(&win_data_mutex);
++    RB_FOR_EACH_ENTRY(data, &win_data_rb, struct wayland_win_data, entry)
++    {
++        HWND *new_hwnds;
++
++        if (count == size)
++        {
++            if (!(new_hwnds = realloc(hwnds, (size = size ? size * 2 : 32) * sizeof(*hwnds)))) break;
++            hwnds = new_hwnds;
++        }
++        hwnds[count++] = data->hwnd;
++    }
++    pthread_mutex_unlock(&win_data_mutex);
++
++    for (i = 0; i < count && !ret; i++)
++        ret = NtUserGetAncestor(hwnds[i], GA_ROOT) == root;
++    free(hwnds);
++    return ret;
++}
++
++/* The toplevel of another process to composite an unmanaged window: that of
++ * its owner (Win32 makes a popup's owner the root of the window given), when
++ * a child window of this process is embedded there (such as AutoCAD's
++ * console in Fusion's drawing view, sharing its input) and all of the window
++ * is drawn with GDI. Other windows keep their own surface. */
++static HWND get_external_host(HWND hwnd)
++{
++    struct wayland_win_data *data;
++    DWORD pid = GetCurrentProcessId();
++    unsigned int budget = 256;
++    HWND owner, root, current = NULL;
++    BOOL keep_own = FALSE;
++
++    if (!(owner = NtUserGetWindowRelative(hwnd, GW_OWNER))) return NULL;
++    if (!(root = NtUserGetAncestor(owner, GA_ROOT)) || root == hwnd) return NULL;
++    /* client surfaces have no path to another process here, and a mapped
++     * toplevel isn't turned into part of another window unless it was before
++     * (as one shown activated before its owner could take it) */
++    if ((data = wayland_win_data_get(hwnd)))
++    {
++        keep_own = data->client_surface || !list_empty(&data->client_surfaces) ||
++                   (!data->was_hosted && data->wayland_surface &&
++                    wayland_surface_is_toplevel(data->wayland_surface));
++        current = data->external_host;
++        wayland_win_data_release(data);
++    }
++    if (keep_own) return NULL;
++    /* toplevels of this process have win_data: one composited elsewhere has
++     * its owned windows, such as a submenu, composited there too */
++    if ((data = wayland_win_data_get(root)))
++    {
++        HWND host = data->external_host;
++
++        wayland_win_data_release(data);
++        return host && has_only_gdi_descendants(hwnd, pid, &budget) ? host : NULL;
++    }
++    if ((DWORD)(ULONG_PTR)NtUserQueryWindow(root, WindowProcess) == pid) return NULL;
++    if (!NtUserIsWindowVisible(root)) return NULL;
++    if (!has_only_gdi_descendants(hwnd, pid, &budget))
++    {
++        TRACE("hwnd %p owned by %p: not drawn with GDI only, keeps its surface\n", hwnd, root);
++        return NULL;
++    }
++    /* the window moves often, as with the cursor: look for an embedded
++     * window only when it isn't composited there already */
++    if (current == root) return root;
++    if (!has_embedded_child(root))
++    {
++        TRACE("hwnd %p owned by %p: no window of this process in it, keeps its surface\n", hwnd, root);
++        return NULL;
++    }
++    return root;
++}
++
+ /***********************************************************************
+  *           WAYLAND_DestroyWindow
+  */
+ void WAYLAND_DestroyWindow(HWND hwnd)
+ {
+     struct wayland_win_data *data;
++    HWND host;
+ 
+     TRACE("%p\n", hwnd);
+ 
+     if (!(data = wayland_win_data_get(hwnd))) return;
++    host = data->external_host;
+     wayland_win_data_destroy(data);
++
++    /* the host drops the window's frames */
++    if (host) NtUserPostMessage(host, WM_WAYLAND_DMABUF_FRAME, HWND_DMABUF_WAKE_OWNED_GONE, (LPARAM)hwnd);
+ }
+ 
+ /***********************************************************************
+@@ -1606,7 +1721,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     BOOL notification = FALSE;
+     BOOL use_layer_shell = FALSE;
+     BOOL attach_to_owner = FALSE;
+-    HWND win32_owner;
++    HWND win32_owner, external_host = NULL, previous_host;
+ 
+     /* A hit-test owner hint may be one of our own dialogs. Do not invert
+      * the Win32 owner chain by turning its owner into an xdg_popup above it. */
+@@ -1623,8 +1738,16 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+      * may need to query win_data information about other HWNDs and thus
+      * acquire the lock itself internally. */
+     menu_popup_owner = wayland_is_menu_popup_candidate(hwnd) ? get_menu_popup_owner(hwnd, owner_hint) : NULL;
+-    managed = is_window_managed(hwnd, menu_popup_owner, swp_flags, fullscreen);
+-    if (!tray_menu && surface && process_wayland.zwlr_layer_shell_v1)
++    managed = is_window_managed(hwnd, menu_popup_owner, swp_flags, fullscreen, TRUE);
++    /* Before the notification guess, which a window composited elsewhere
++     * near a screen edge would otherwise flip in and out of. Activation, as
++     * by a click, doesn't take it out: Windows keeps it above its owner. */
++    if (surface && toplevel == hwnd && !backing_parent && !tray_menu &&
++        NtUserGetWindowRelative(hwnd, GW_OWNER) &&
++        !is_window_managed(hwnd, menu_popup_owner, swp_flags, fullscreen, FALSE) &&
++        (external_host = get_external_host(hwnd)))
++        managed = FALSE;
++    if (!tray_menu && !external_host && surface && process_wayland.zwlr_layer_shell_v1)
+         notification = is_notification_window(hwnd, swp_flags, new_rects);
+     if (backing_parent)
+     {
+@@ -1665,9 +1788,9 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+         }
+     }
+ 
+-    TRACE("hwnd %p toplevel %p owner %p owner_hint %p menu_owner %p new_rects %s after %p flags %08x\n",
+-          hwnd, toplevel, owner, owner_hint, menu_popup_owner, debugstr_window_rects(new_rects),
+-          insert_after, swp_flags);
++    TRACE("hwnd %p toplevel %p owner %p owner_hint %p menu_owner %p external_host %p "
++          "new_rects %s after %p flags %08x\n", hwnd, toplevel, owner, owner_hint, menu_popup_owner, external_host,
++          debugstr_window_rects(new_rects), insert_after, swp_flags);
+ 
+     if (!(data = wayland_win_data_get(hwnd)))
+     {
+@@ -1675,6 +1798,15 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+         update_client_stack_order(NtUserGetAncestor(hwnd, GA_ROOT), is_zorder_change(swp_flags));
+         return;
+     }
++    if (external_host) data->was_hosted = TRUE;
++    previous_host = data->external_host;
++    if (previous_host != external_host)
++        TRACE("hwnd %p composited by %p, was %p\n", hwnd, external_host, previous_host);
++    /* a client surface registered since get_external_host(): take a surface back */
++    if (external_host && (data->client_surface || !list_empty(&data->client_surfaces)))
++        NtUserPostMessage(hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0);
++    data->external_host = external_host;
++    wayland_window_surface_set_external_host(surface, external_host);
+     toplevel_data = toplevel && toplevel != hwnd ? wayland_win_data_get_nolock(toplevel) : NULL;
+     toplevel_surface = toplevel_data ? toplevel_data->wayland_surface : NULL;
+     owner_data = owner && owner != hwnd ? wayland_win_data_get_nolock(owner) : NULL;
+@@ -1721,7 +1853,7 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     data->is_fullscreen = fullscreen;
+     data->managed = managed;
+ 
+-    if (!surface)
++    if (!surface || external_host)
+     {
+         if (toplevel && NtUserIsWindowVisible(hwnd))
+             wayland_client_surfaces_attach(data, toplevel);
+@@ -1745,6 +1877,17 @@ void WAYLAND_WindowPosChanged(HWND hwnd, HWND insert_after, HWND owner_hint, UIN
+     if (owner_data) wayland_win_data_release(owner_data);
+     wayland_win_data_release(data);
+ 
++    /* hosts list their owned windows' frames when woken: follow moves, and
++     * drop the last frame of a hidden one at once */
++    if (external_host)
++        NtUserPostMessage(external_host, WM_WAYLAND_DMABUF_FRAME,
++                          NtUserIsWindowVisible(hwnd) ? 0 : HWND_DMABUF_WAKE_OWNED_GONE, (LPARAM)hwnd);
++    if (previous_host && previous_host != external_host)
++        NtUserPostMessage(previous_host, WM_WAYLAND_DMABUF_FRAME, HWND_DMABUF_WAKE_OWNED_GONE, (LPARAM)hwnd);
++    /* the pixels go elsewhere now: publish all of them there */
++    if (previous_host != external_host && surface)
++        NtUserPostMessage(hwnd, WM_WAYLAND_EXPOSE, 0, 0);
++
+     update_client_stack_order(NtUserGetAncestor(hwnd, GA_ROOT), is_zorder_change(swp_flags));
+ }
+ 
+@@ -2125,6 +2268,18 @@ LRESULT WAYLAND_WindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+     {
+         BOOL had_dmabuf_content = FALSE;
+         struct wayland_win_data *data;
++        HWND external_host = NULL;
++
++        if ((data = wayland_win_data_get(hwnd)))
++        {
++            external_host = data->external_host;
++            if ((wp & HWND_DMABUF_WAKE_OWNED_GONE) && data->wayland_surface)
++                wayland_surface_drop_owned_window(data->wayland_surface, (HWND)lp);
++            wayland_win_data_release(data);
++        }
++        /* a window composited by its owner has no surface to import frames
++         * into; its own frames reach the owner from the flush */
++        if (external_host) return 0;
+ 
+         if (window_surface_has_requested_configure(hwnd))
+             wayland_configure_window(hwnd);
+@@ -2190,6 +2345,7 @@ void WAYLAND_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWO
+ {
+     struct wayland_win_data *data;
+     struct wayland_surface *surface;
++    HWND external_host;
+ 
+     TRACE("hwnd=%p key=%x alpha=%u flags=%x\n", hwnd, key, alpha, flags);
+ 
+@@ -2199,8 +2355,12 @@ void WAYLAND_SetLayeredWindowAttributes(HWND hwnd, COLORREF key, BYTE alpha, DWO
+     if ((surface = data->wayland_surface))
+         wayland_surface_set_opacity(surface, alpha, flags);
+     data->layered_attribs_set = TRUE;
++    external_host = data->external_host;
+ 
+     wayland_win_data_release(data);
++
++    /* the owner compositing the window applies the alpha */
++    if (external_host) NtUserPostMessage(external_host, WM_WAYLAND_DMABUF_FRAME, 0, 0);
+ }
+ 
+ static enum xdg_toplevel_resize_edge hittest_to_resize_edge(WPARAM hittest)
+@@ -2673,6 +2833,17 @@ BOOL set_window_surface_contents(HWND hwnd, struct wayland_shm_buffer *shm_buffe
+     content_over_changed = data->content_over_producer != content_over_producer;
+     data->content_over_producer = content_over_producer;
+ 
++    /* composited by its owner, which received the pixels; keep them as the
++     * source of the pixels the next flush doesn't repaint */
++    if (data->external_host)
++    {
++        if (shm_buffer) wayland_shm_buffer_ref(shm_buffer);
++        if (data->window_contents) wayland_shm_buffer_unref(data->window_contents);
++        data->window_contents = shm_buffer;
++        wayland_win_data_release(data);
++        return TRUE;
++    }
++
+     if ((wayland_surface = data->wayland_surface))
+     {
+         if (wayland_surface->role == WAYLAND_SURFACE_ROLE_TOPLEVEL &&
+diff --git a/dlls/winewayland.drv/window_surface.c b/dlls/winewayland.drv/window_surface.c
+index 70d3741d757..1e240240ceb 100644
+--- a/dlls/winewayland.drv/window_surface.c
++++ b/dlls/winewayland.drv/window_surface.c
+@@ -74,6 +74,7 @@ struct wayland_gdi_overlay_producer
+     HRGN region;
+     HRGN pending_region;
+     BOOL lost, slots_created;
++    HWND host;  /* owner compositing the frames, see wayland_window_surface_set_external_host() */
+     struct wayland_gdi_overlay_slot slots[GDI_OVERLAY_RING_SIZE];
+ };
+ 
+@@ -84,6 +85,7 @@ struct wayland_window_surface
+     struct wayland_gdi_overlay_producer gdi_overlay;
+     BOOL layered;
+     BOOL occlusion_clipped;
++    HWND external_host;
+ };
+ 
+ static LONGLONG volatile gdi_overlay_next_producer_id;
+@@ -224,7 +226,8 @@ static BOOL wayland_gdi_overlay_ensure_channel(HWND hwnd, struct wayland_gdi_ove
+     if (producer->lost) return FALSE;
+     if (producer->channel_fd >= 0) return TRUE;
+ 
+-    if (wine_hwnd_dmabuf_get_gdi_overlay_channel(hwnd, &handle) != HWND_DMABUF_OK || !handle)
++    if (wine_hwnd_dmabuf_get_gdi_overlay_channel(hwnd, producer->host ? HWND_DMABUF_CHANNEL_OWNER_HOST : 0,
++                                                 &handle) != HWND_DMABUF_OK || !handle)
+     {
+         producer->lost = TRUE;
+         TRACE("gdi_overlay hwnd=%p failed to open producer channel\n", hwnd);
+@@ -1212,9 +1215,31 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface,
+     HRGN gdi_over_region, gdi_over_paint_region;
+     HRGN copy_from_window_region = NULL;
+     HRGN self_paint_clip = NULL, clip_region = window_surface->clip_region;
++    HWND external_host = ReadPointerAcquire((void *const volatile *)&wws->external_host);
++    HRGN host_region = NULL;
++    const RECT *overlay_dirty;
+     uint32_t buffer_format;
+     BYTE global_alpha = 0xff;
+ 
++    /* The whole window goes to a new owner over a channel opened for it. */
++    if (wws->gdi_overlay.host != external_host)
++    {
++        if (wws->gdi_overlay.channel_fd >= 0)
++        {
++            wayland_gdi_overlay_close_channel(window_surface->hwnd, &wws->gdi_overlay);
++            /* the previous owner no longer lists the window */
++            if (wws->gdi_overlay.host)
++                NtUserPostMessage(wws->gdi_overlay.host, WM_WAYLAND_DMABUF_FRAME,
++                                  HWND_DMABUF_WAKE_OWNED_GONE, (LPARAM)window_surface->hwnd);
++        }
++        wayland_gdi_overlay_destroy_slots(&wws->gdi_overlay);
++        wayland_gdi_overlay_clear_region(&wws->gdi_overlay);
++        wws->gdi_overlay.lost = FALSE;
++        wws->gdi_overlay.host = external_host;
++    }
++    /* a channel that failed to open is retried while the window is hosted */
++    else if (external_host) wws->gdi_overlay.lost = FALSE;
++
+     if (!window_surface->app_painted_full && !window_surface->app_painted_region)
+     {
+         if (shape_changed) wayland_window_surface_sync_regions(window_surface);
+@@ -1258,7 +1283,8 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface,
+     if (!wws->layered && !process_wayland.wp_alpha_modifier_v1 && window_surface->alpha_bits != ~0u)
+         global_alpha = window_surface->alpha_bits >> 24;
+ 
+-    buffer_format = (shape_bits || wws->occlusion_clipped || wws->layered || global_alpha != 0xff) ?
++    buffer_format = (shape_bits || wws->occlusion_clipped || wws->layered || external_host ||
++                     global_alpha != 0xff) ?
+                     WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888;
+     if (wws->wayland_buffer_queue->format != buffer_format)
+     {
+@@ -1314,7 +1340,7 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface,
+     }
+ 
+     wayland_shm_buffer_copy_data(shm_buffer, color_bits, &surface_rect, copy_from_window_region,
+-                                 (shape_bits || wws->occlusion_clipped) && !wws->layered);
++                                 (shape_bits || wws->occlusion_clipped || external_host) && !wws->layered);
+     if (global_alpha != 0xff) apply_global_alpha(shm_buffer, copy_from_window_region, global_alpha);
+     if (shape_bits) wayland_shm_buffer_copy_shape(shm_buffer, rect, shape_info, shape_bits);
+ 
+@@ -1327,11 +1353,31 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface,
+         gdi_over_region = merged_gdi_over_region;
+     }
+ 
+-    overlay_flushed = wayland_gdi_overlay_update(window_surface->hwnd, &wws->gdi_overlay, shm_buffer, dirty,
+-                                                 gdi_over_region, gdi_over_paint_region);
++    overlay_dirty = dirty;
++    if (external_host)
++    {
++        /* an owner of another process composites the whole window from these frames */
++        if ((host_region = NtGdiCreateRectRgn(0, 0, surface_rect.right, surface_rect.bottom)))
++            gdi_over_region = gdi_over_paint_region = host_region;
++        /* new slots for an owner start from the whole window, not just this paint */
++        if (!wws->gdi_overlay.slots_created) overlay_dirty = &surface_rect;
++    }
++    overlay_flushed = wayland_gdi_overlay_update(window_surface->hwnd, &wws->gdi_overlay, shm_buffer,
++                                                 overlay_dirty, gdi_over_region, gdi_over_paint_region);
++    /* An owner gone without telling, as with its process, maybe holding all
++     * slots so nothing could be published: get a surface back. That update
++     * finds no owner, so it doesn't come here again. A live owner is woken
++     * for published frames only, not on each retry while its slots are full. */
++    if (external_host && overlay_flushed && wws->gdi_overlay.channel_fd >= 0)
++    {
++        if (!NtUserPostMessage(external_host, WM_WAYLAND_DMABUF_FRAME, 0, 0))
++            NtUserPostMessage(window_surface->hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0);
++    }
++    else if (external_host && !overlay_flushed && !NtUserIsWindow(external_host))
++        NtUserPostMessage(window_surface->hwnd, WM_WINE_UPDATEWINDOWSTATE, 0, 0);
+     /* Child overlays and same-window GDI both take precedence over native pixels. */
+     content_over_producer = wws->gdi_overlay.slots_created || window_surface->self_painted_region;
+-    if (wws->occlusion_clipped)
++    if (wws->occlusion_clipped && !external_host)
+         wayland_shm_buffer_clear_outside_clip(shm_buffer, dirty, clip_region);
+ 
+     NtGdiSetRectRgn(shm_buffer->damage_region, 0, 0, 0, 0);
+@@ -1347,6 +1393,7 @@ static BOOL wayland_window_surface_flush(struct window_surface *window_surface,
+     wl_display_flush(process_wayland.wl_display);
+ 
+ done:
++    if (host_region) NtGdiDeleteObjectApp(host_region);
+     if (self_paint_clip) NtGdiDeleteObjectApp(self_paint_clip);
+     if (merged_gdi_over_region && merged_gdi_over_region != window_surface->gdi_over_producer_region &&
+         merged_gdi_over_region != occluded_region)
+@@ -1442,3 +1489,18 @@ BOOL WAYLAND_CreateWindowSurface(HWND hwnd, BOOL layered, const RECT *surface_re
+     wayland_win_data_release(data);
+     return TRUE;
+ }
++
++/***********************************************************************
++ *           wayland_window_surface_set_external_host
++ *
++ * Send the window's pixels to host, the owner toplevel of another process
++ * that composites them, or stop with NULL.
++ */
++void wayland_window_surface_set_external_host(struct window_surface *window_surface, HWND host)
++{
++    struct wayland_window_surface *wws;
++
++    if (!window_surface || window_surface->funcs != &wayland_window_surface_funcs) return;
++    wws = wayland_window_surface_cast(window_surface);
++    InterlockedExchangePointer((void **)&wws->external_host, host);
++}
+diff --git a/include/wine/hwnd_dmabuf.h b/include/wine/hwnd_dmabuf.h
+index 7e94e48e21e..5c7c4162dae 100644
+--- a/include/wine/hwnd_dmabuf.h
++++ b/include/wine/hwnd_dmabuf.h
+@@ -21,6 +21,7 @@
+ enum hwnd_dmabuf_wake_flags
+ {
+     HWND_DMABUF_WAKE_REANNOUNCE = 0x00000001,
++    HWND_DMABUF_WAKE_OWNED_GONE = 0x00000002, /* lparam: owned window no longer sent to it */
+ };
+ 
+ /* DRM fourcc values carried in hwnd_dmabuf_frame_desc_t.fourcc when
+@@ -138,6 +139,7 @@ static inline enum hwnd_dmabuf_status wine_hwnd_dmabuf_get_channel( HWND hwnd, H
+ }
+ 
+ static inline enum hwnd_dmabuf_status wine_hwnd_dmabuf_get_gdi_overlay_channel( HWND hwnd,
++                                                                                unsigned int flags,
+                                                                                 HANDLE *channel_handle )
+ {
+     enum hwnd_dmabuf_status status = HWND_DMABUF_INVALID_ARGS;
+@@ -148,7 +150,7 @@ static inline enum hwnd_dmabuf_status wine_hwnd_dmabuf_get_gdi_overlay_channel(
+     SERVER_START_REQ( hwnd_dmabuf_get_channel )
+     {
+         req->hwnd = wine_server_user_handle( hwnd );
+-        req->flags = HWND_DMABUF_CHANNEL_GDI_OVERLAY;
++        req->flags = HWND_DMABUF_CHANNEL_GDI_OVERLAY | (flags & HWND_DMABUF_CHANNEL_OWNER_HOST);
+         if (!wine_server_call_err( req ))
+         {
+             status = reply->status;
+-- 
+2.43.0
+

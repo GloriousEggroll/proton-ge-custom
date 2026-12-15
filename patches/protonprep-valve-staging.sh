@@ -1170,6 +1170,11 @@ apply_all_in_dir() {
     echo "WINE: -WAYLAND- winewayland: tell the Steam overlay bridge which surface shows the OpenGL frames"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-tell-the-steam-overlay-bridge-which-surface-shows-the-opengl-frames.patch"
 
+    # From ulrieg (#1137): AutoCAD's Dynamic Input box in Autodesk Fusion drawings (AcCoreConsole.exe) became a stray, centred toplevel that took the pointer
+    echo "WINE: -WINEWAYLAND- composite owned windows of another process in the owner (Autodesk Fusion drawings Dynamic Input)"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-composite-owned-windows-of-another-process.patch"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-let-owners-of-another-process-composite-their-popups.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
