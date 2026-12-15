@@ -1,0 +1,830 @@
+From 3e3b5178570ed6dfbe7390b25072a13072631255 Mon Sep 17 00:00:00 2001
+From: marth <marthofdoom@gmail.com>
+Date: Mon, 14 Dec 2026 15:55:53 -0800
+Subject: [PATCH 4/6] mmdevapi: Add support for dynamic spatial audio objects.
+
+Applications treat a device without dynamic objects as a device without
+spatial sound and don't use ISpatialAudioClient for it. Offer up to 128
+dynamic objects when PROTON_SPATIAL_AUDIO_OBJECTS is set to their number,
+and nothing changes without it, because an application that finds them
+switches to a different audio path.
+
+Dynamic objects are rendered in mmdevapi like the static objects: each one
+is panned by its direction to the speakers of a 7.1.4 bed, between the two
+nearest speakers of the ear level ring and of the top ring, with constant
+power, and mixed into the channels of the same stream as the static
+objects. Gains move linearly over a processing pass when the position or
+the volume changes. Distance is not rendered.
+
+A dynamic object counts against the dynamic objects of its stream until it
+is released, the static objects never do. Volumes are clamped to 0..1.
+
+The top channels are only used when the device has them (or
+PROTON_SPATIAL_AUDIO_BED=7.1.4 asks for them), because a sound server may
+drop channels that the device doesn't have. Otherwise the top speakers,
+including the static top objects, are played on the ear level speakers
+below them.
+
+This implements, when enabled:
+- ISpatialAudioClient::GetMaxDynamicObjectCount(),
+  GetNativeStaticObjectTypeMask(), GetStaticObjectPosition() and
+  IsSpatialAudioStreamAvailable()
+- dynamic object counts in ActivateSpatialAudioStream(),
+  GetAvailableDynamicObjectCount() and BeginUpdatingAudioObjects()
+- ActivateSpatialAudioObject(AudioObjectType_Dynamic)
+- ISpatialAudioObject::SetPosition() and SetVolume()
+
+Co-Authored-By: Claude Fable <noreply@anthropic.com>
+---
+ dlls/mmdevapi/spatialaudio.c | 556 +++++++++++++++++++++++++++++++----
+ 1 file changed, 505 insertions(+), 51 deletions(-)
+
+diff --git a/dlls/mmdevapi/spatialaudio.c b/dlls/mmdevapi/spatialaudio.c
+index cf0f8433..441c2bfd 100644
+--- a/dlls/mmdevapi/spatialaudio.c
++++ b/dlls/mmdevapi/spatialaudio.c
+@@ -19,6 +19,7 @@
+ #define COBJMACROS
+ 
+ #include <stdarg.h>
++#include <math.h>
+ 
+ #include "windef.h"
+ #include "winbase.h"
+@@ -82,6 +83,81 @@ static BOOL formats_equal(const WAVEFORMATEX *fmt1, const WAVEFORMATEX *fmt2)
+ /* AudioObjectType_FrontLeft to AudioObjectType_BackCenter */
+ #define STATIC_OBJECT_COUNT 17
+ 
++/* The number of dynamic objects of Windows Sonic for Headphones. The static
++ * objects of a stream are not counted against it. */
++#define MAX_DYNAMIC_OBJECTS 128
++
++/* Dynamic objects are panned to the speakers of a 7.1.4 bed. */
++enum bed_speaker
++{
++    BED_FRONT_LEFT,
++    BED_FRONT_RIGHT,
++    BED_FRONT_CENTER,
++    BED_SIDE_LEFT,
++    BED_SIDE_RIGHT,
++    BED_BACK_LEFT,
++    BED_BACK_RIGHT,
++    BED_TOP_FRONT_LEFT,
++    BED_TOP_FRONT_RIGHT,
++    BED_TOP_BACK_LEFT,
++    BED_TOP_BACK_RIGHT,
++    BED_SPEAKER_COUNT
++};
++
++static const struct
++{
++    AudioObjectType type;
++    float azimuth;   /* in degrees, clockwise from the front */
++    float elevation; /* in degrees */
++}
++bed_speakers[BED_SPEAKER_COUNT] =
++{
++    [BED_FRONT_LEFT]      = { AudioObjectType_FrontLeft,      -30.0f,  0.0f },
++    [BED_FRONT_RIGHT]     = { AudioObjectType_FrontRight,      30.0f,  0.0f },
++    [BED_FRONT_CENTER]    = { AudioObjectType_FrontCenter,      0.0f,  0.0f },
++    [BED_SIDE_LEFT]       = { AudioObjectType_SideLeft,       -90.0f,  0.0f },
++    [BED_SIDE_RIGHT]      = { AudioObjectType_SideRight,       90.0f,  0.0f },
++    [BED_BACK_LEFT]       = { AudioObjectType_BackLeft,      -150.0f,  0.0f },
++    [BED_BACK_RIGHT]      = { AudioObjectType_BackRight,      150.0f,  0.0f },
++    [BED_TOP_FRONT_LEFT]  = { AudioObjectType_TopFrontLeft,   -45.0f, 45.0f },
++    [BED_TOP_FRONT_RIGHT] = { AudioObjectType_TopFrontRight,   45.0f, 45.0f },
++    [BED_TOP_BACK_LEFT]   = { AudioObjectType_TopBackLeft,   -135.0f, 45.0f },
++    [BED_TOP_BACK_RIGHT]  = { AudioObjectType_TopBackRight,   135.0f, 45.0f },
++};
++
++/* The speakers at ear level and above it, by ascending azimuth. */
++static const enum bed_speaker ear_ring[] =
++{
++    BED_BACK_LEFT, BED_SIDE_LEFT, BED_FRONT_LEFT, BED_FRONT_CENTER,
++    BED_FRONT_RIGHT, BED_SIDE_RIGHT, BED_BACK_RIGHT,
++};
++
++static const enum bed_speaker top_ring[] =
++{
++    BED_TOP_BACK_LEFT, BED_TOP_FRONT_LEFT, BED_TOP_FRONT_RIGHT, BED_TOP_BACK_RIGHT,
++};
++
++#define BED_TOP_ELEVATION 45.0f
++
++static const AudioObjectType bed_ear_mask =
++        AudioObjectType_FrontLeft | AudioObjectType_FrontRight | AudioObjectType_FrontCenter |
++        AudioObjectType_LowFrequency | AudioObjectType_SideLeft | AudioObjectType_SideRight |
++        AudioObjectType_BackLeft | AudioObjectType_BackRight;
++
++static const AudioObjectType bed_top_mask =
++        AudioObjectType_TopFrontLeft | AudioObjectType_TopFrontRight |
++        AudioObjectType_TopBackLeft | AudioObjectType_TopBackRight;
++
++/* The ear level speaker that plays a top speaker when the top speakers are
++ * not used. */
++static const enum bed_speaker bed_top_fold[][2] =
++{
++    { BED_TOP_FRONT_LEFT,  BED_FRONT_LEFT },
++    { BED_TOP_FRONT_RIGHT, BED_FRONT_RIGHT },
++    { BED_TOP_BACK_LEFT,   BED_BACK_LEFT },
++    { BED_TOP_BACK_RIGHT,  BED_BACK_RIGHT },
++};
++
+ typedef struct SpatialAudioImpl SpatialAudioImpl;
+ typedef struct SpatialAudioStreamImpl SpatialAudioStreamImpl;
+ typedef struct SpatialAudioObjectImpl SpatialAudioObjectImpl;
+@@ -97,6 +173,12 @@ struct SpatialAudioObjectImpl {
+     float *buf;
+     UINT32 end_frames;
+ 
++    /* dynamic objects only, except for the volume */
++    float x, y, z;
++    float volume;
++    float gains[BED_SPEAKER_COUNT];
++    BOOL gains_valid;
++
+     struct list entry;
+     BOOL is_active;
+     BOOL started;
+@@ -120,6 +202,9 @@ struct SpatialAudioStreamImpl {
+     float *buf;
+ 
+     UINT32 static_object_map[STATIC_OBJECT_COUNT];
++    UINT32 bed_map[BED_SPEAKER_COUNT];
++    UINT32 max_dynamic_objects;
++    BOOL top_speakers;
+ 
+     struct list objects;
+ };
+@@ -130,6 +215,8 @@ struct SpatialAudioImpl {
+     IMMDevice *mmdev;
+     LONG ref;
+     WAVEFORMATEXTENSIBLE object_fmtex;
++    UINT32 max_dynamic_objects;
++    BOOL top_speakers;
+ };
+ 
+ static inline SpatialAudioObjectImpl *impl_from_ISpatialAudioObject(ISpatialAudioObject *iface)
+@@ -281,15 +368,65 @@ static HRESULT WINAPI SAO_SetPosition(ISpatialAudioObject *iface, float x,
+         float y, float z)
+ {
+     SpatialAudioObjectImpl *This = impl_from_ISpatialAudioObject(iface);
+-    FIXME("(%p)->(%f, %f, %f)\n", This, x, y, z);
+-    return E_NOTIMPL;
++    SpatialAudioStreamImpl *stream = This->sa_stream;
++    HRESULT hr = S_OK;
++
++    if (!stream->sa_client->max_dynamic_objects)
++    {
++        FIXME("(%p)->(%f, %f, %f)\n", This, x, y, z);
++        return E_NOTIMPL;
++    }
++
++    TRACE("(%p)->(%f, %f, %f)\n", This, x, y, z);
++
++    if (!isfinite(x) || !isfinite(y) || !isfinite(z))
++        return E_INVALIDARG;
++
++    EnterCriticalSection(&stream->lock);
++    if (stream->update_frames == ~0)
++        hr = SPTLAUDCLNT_E_OUT_OF_ORDER;
++    else if (!This->is_active)
++        hr = SPTLAUDCLNT_E_RESOURCES_INVALIDATED;
++    else if (This->type != AudioObjectType_Dynamic)
++        hr = SPTLAUDCLNT_E_PROPERTY_NOT_SUPPORTED;
++    else
++    {
++        This->x = x;
++        This->y = y;
++        This->z = z;
++    }
++    LeaveCriticalSection(&stream->lock);
++
++    return hr;
+ }
+ 
+ static HRESULT WINAPI SAO_SetVolume(ISpatialAudioObject *iface, float vol)
+ {
+     SpatialAudioObjectImpl *This = impl_from_ISpatialAudioObject(iface);
+-    FIXME("(%p)->(%f)\n", This, vol);
+-    return E_NOTIMPL;
++    SpatialAudioStreamImpl *stream = This->sa_stream;
++    HRESULT hr = S_OK;
++
++    if (!stream->sa_client->max_dynamic_objects)
++    {
++        FIXME("(%p)->(%f)\n", This, vol);
++        return E_NOTIMPL;
++    }
++
++    TRACE("(%p)->(%f)\n", This, vol);
++
++    if (!isfinite(vol))
++        return E_INVALIDARG;
++
++    EnterCriticalSection(&stream->lock);
++    if (stream->update_frames == ~0)
++        hr = SPTLAUDCLNT_E_OUT_OF_ORDER;
++    else if (!This->is_active)
++        hr = SPTLAUDCLNT_E_RESOURCES_INVALIDATED;
++    else
++        This->volume = max(0.0f, min(vol, 1.0f));
++    LeaveCriticalSection(&stream->lock);
++
++    return hr;
+ }
+ 
+ static ISpatialAudioObjectVtbl ISpatialAudioObject_vtbl = {
+@@ -359,13 +496,41 @@ static ULONG WINAPI SAORS_Release(ISpatialAudioObjectRenderStream *iface)
+     return ref;
+ }
+ 
++/* A dynamic object uses one of the dynamic objects of the stream until it is
++ * released, also when it is not active anymore. Static objects don't count.
++ * Called with the stream lock held. */
++static UINT32 get_available_dynamic_objects(SpatialAudioStreamImpl *stream)
++{
++    UINT32 available = stream->max_dynamic_objects;
++    SpatialAudioObjectImpl *object;
++
++    LIST_FOR_EACH_ENTRY(object, &stream->objects, SpatialAudioObjectImpl, entry)
++    {
++        if (object->type == AudioObjectType_Dynamic && available)
++            --available;
++    }
++    return available;
++}
++
+ static HRESULT WINAPI SAORS_GetAvailableDynamicObjectCount(
+         ISpatialAudioObjectRenderStream *iface, UINT32 *count)
+ {
+     SpatialAudioStreamImpl *This = impl_from_ISpatialAudioObjectRenderStream(iface);
+-    FIXME("(%p)->(%p)\n", This, count);
+ 
+-    *count = 0;
++    if (!This->sa_client->max_dynamic_objects)
++    {
++        FIXME("(%p)->(%p)\n", This, count);
++
++        *count = 0;
++        return S_OK;
++    }
++
++    TRACE("(%p)->(%p)\n", This, count);
++
++    EnterCriticalSection(&This->lock);
++    *count = get_available_dynamic_objects(This);
++    LeaveCriticalSection(&This->lock);
++
+     return S_OK;
+ }
+ 
+@@ -459,7 +624,7 @@ static HRESULT WINAPI SAORS_BeginUpdatingAudioObjects(ISpatialAudioObjectRenderS
+         FIXME("Zero frame update.\n");
+     }
+ 
+-    *dyn_count = 0;
++    *dyn_count = get_available_dynamic_objects(This);
+     *frames = This->update_frames;
+ 
+     LeaveCriticalSection(&This->lock);
+@@ -478,12 +643,145 @@ static void mix_static_object(SpatialAudioStreamImpl *stream, SpatialAudioObject
+     }
+     out = stream->buf + stream->static_object_map[object->static_idx];
+     for(i = 0; i < frames; ++i){
+-        *out += *in;
++        *out += *in * object->volume;
+         ++in;
+         out += stream->stream_fmtex.Format.nChannels;
+     }
+ }
+ 
++static float deg_to_rad(float deg)
++{
++    return deg * (float)(M_PI / 180.0);
++}
++
++/* Pan between the two speakers of a ring that enclose the azimuth, with
++ * constant power, and add the result to the gains scaled by weight. */
++static void pan_ring(const enum bed_speaker *ring, UINT32 count, float azimuth, float weight, float *gains)
++{
++    float az_a, az_b, gain_a, gain_b, norm;
++    UINT32 i, a, b;
++
++    for (i = 0; i < count - 1; ++i)
++    {
++        if (azimuth >= deg_to_rad(bed_speakers[ring[i]].azimuth) &&
++                azimuth <= deg_to_rad(bed_speakers[ring[i + 1]].azimuth))
++            break;
++    }
++    a = ring[i];
++    b = ring[(i + 1) % count];
++    az_a = deg_to_rad(bed_speakers[a].azimuth);
++    az_b = deg_to_rad(bed_speakers[b].azimuth);
++    if (i == count - 1)
++    {
++        /* between the last and the first speaker, across the back */
++        az_b += 2.0f * (float)M_PI;
++        if (azimuth < az_a)
++            azimuth += 2.0f * (float)M_PI;
++    }
++
++    gain_a = sinf(az_b - azimuth);
++    gain_b = sinf(azimuth - az_a);
++    norm = sqrtf(gain_a * gain_a + gain_b * gain_b);
++    gains[a] += weight * gain_a / norm;
++    gains[b] += weight * gain_b / norm;
++}
++
++/* Positions are in meters relative to the listener, x to the right, y up
++ * and -z to the front. Only the direction is used. */
++static void get_dynamic_object_gains(const SpatialAudioObjectImpl *object, BOOL top_speakers, float *gains)
++{
++    float x = object->x, y = object->y, z = object->z;
++    float azimuth, elevation, top_elevation, spread, power = 0.0f;
++    UINT32 i;
++
++    memset(gains, 0, BED_SPEAKER_COUNT * sizeof(*gains));
++
++    if (sqrtf(x * x + y * y + z * z) < 1e-4f)
++    {
++        /* At the listener there is no direction, e.g. when the position was
++         * never set. Play it like a mono stream. */
++        gains[BED_FRONT_LEFT] = gains[BED_FRONT_RIGHT] = 1.0f;
++    }
++    else
++    {
++        azimuth = atan2f(x, -z);
++        elevation = atan2f(y, sqrtf(x * x + z * z));
++        top_elevation = deg_to_rad(BED_TOP_ELEVATION);
++
++        if (elevation >= top_elevation)
++        {
++            /* Above the top speakers, move towards all of them. */
++            spread = (elevation - top_elevation) / ((float)M_PI / 2.0f - top_elevation);
++            pan_ring(top_ring, ARRAY_SIZE(top_ring), azimuth, 1.0f - spread, gains);
++            for (i = 0; i < ARRAY_SIZE(top_ring); ++i)
++                gains[top_ring[i]] += spread * 0.5f;
++        }
++        else if (elevation > 0.0f)
++        {
++            spread = elevation / top_elevation * (float)M_PI / 2.0f;
++            pan_ring(ear_ring, ARRAY_SIZE(ear_ring), azimuth, cosf(spread), gains);
++            pan_ring(top_ring, ARRAY_SIZE(top_ring), azimuth, sinf(spread), gains);
++        }
++        else
++        {
++            /* There are no speakers below the listener, move towards the
++             * mono position instead. */
++            spread = -elevation / ((float)M_PI / 2.0f);
++            pan_ring(ear_ring, ARRAY_SIZE(ear_ring), azimuth, 1.0f - spread, gains);
++            gains[BED_FRONT_LEFT] += spread * (float)M_SQRT1_2;
++            gains[BED_FRONT_RIGHT] += spread * (float)M_SQRT1_2;
++        }
++    }
++
++    if (!top_speakers)
++    {
++        for (i = 0; i < ARRAY_SIZE(bed_top_fold); ++i)
++        {
++            float top = gains[bed_top_fold[i][0]], ear = gains[bed_top_fold[i][1]];
++
++            gains[bed_top_fold[i][1]] = sqrtf(ear * ear + top * top);
++            gains[bed_top_fold[i][0]] = 0.0f;
++        }
++    }
++
++    for (i = 0; i < BED_SPEAKER_COUNT; ++i)
++        power += gains[i] * gains[i];
++    for (i = 0; i < BED_SPEAKER_COUNT; ++i)
++        gains[i] *= object->volume / sqrtf(power);
++}
++
++/* This is the only place that renders dynamic objects. The gains move
++ * linearly from the ones of the previous pass to avoid steps in the output
++ * when the position or the volume changes. */
++static void mix_dynamic_object(SpatialAudioStreamImpl *stream, SpatialAudioObjectImpl *object, UINT32 frames)
++{
++    UINT32 channels = stream->stream_fmtex.Format.nChannels;
++    float target[BED_SPEAKER_COUNT], gain, step, *out;
++    const float *in = object->buf;
++    UINT32 i, speaker;
++
++    get_dynamic_object_gains(object, stream->top_speakers, target);
++    if (!object->gains_valid)
++        memcpy(object->gains, target, sizeof(target));
++    object->gains_valid = TRUE;
++
++    for (speaker = 0; speaker < BED_SPEAKER_COUNT; ++speaker)
++    {
++        gain = object->gains[speaker];
++        object->gains[speaker] = target[speaker];
++        if (gain == 0.0f && target[speaker] == 0.0f)
++            continue;
++
++        step = (target[speaker] - gain) / frames;
++        out = stream->buf + stream->bed_map[speaker];
++        for (i = 0; i < frames; ++i)
++        {
++            gain += step;
++            out[i * channels] += in[i] * gain;
++        }
++    }
++}
++
+ static HRESULT WINAPI SAORS_EndUpdatingAudioObjects(ISpatialAudioObjectRenderStream *iface)
+ {
+     SpatialAudioStreamImpl *This = impl_from_ISpatialAudioObjectRenderStream(iface);
+@@ -506,6 +804,8 @@ static HRESULT WINAPI SAORS_EndUpdatingAudioObjects(ISpatialAudioObjectRenderStr
+                 TRACE("SAO %p ended, mixing its last %u frames.\n", object, object->end_frames);
+                 if (object->type != AudioObjectType_Dynamic)
+                     mix_static_object(This, object, object->end_frames);
++                else
++                    mix_dynamic_object(This, object, object->end_frames);
+                 object->end_frames = 0;
+             }
+             else if (object->started && !object->updated)
+@@ -523,7 +823,7 @@ static HRESULT WINAPI SAORS_EndUpdatingAudioObjects(ISpatialAudioObjectRenderStr
+             }
+             else
+             {
+-                WARN("Don't know how to mix dynamic object yet. %p\n", object);
++                mix_dynamic_object(This, object, This->update_frames);
+             }
+         }
+ 
+@@ -547,15 +847,26 @@ static HRESULT WINAPI SAORS_ActivateSpatialAudioObject(ISpatialAudioObjectRender
+ 
+     TRACE("(%p)->(0x%x, %p)\n", This, type, object);
+ 
+-    if(type == AudioObjectType_Dynamic)
+-        return SPTLAUDCLNT_E_NO_MORE_OBJECTS;
++    EnterCriticalSection(&This->lock);
+ 
+-    if(type & ~This->params.StaticObjectTypeMask)
+-        return SPTLAUDCLNT_E_STATIC_OBJECT_NOT_AVAILABLE;
++    if(type == AudioObjectType_Dynamic){
++        if(!get_available_dynamic_objects(This)){
++            LeaveCriticalSection(&This->lock);
++            return SPTLAUDCLNT_E_NO_MORE_OBJECTS;
++        }
++    }else{
++        if(type & ~This->params.StaticObjectTypeMask){
++            LeaveCriticalSection(&This->lock);
++            return SPTLAUDCLNT_E_STATIC_OBJECT_NOT_AVAILABLE;
++        }
+ 
+-    LIST_FOR_EACH_ENTRY(obj, &This->objects, SpatialAudioObjectImpl, entry){
+-        if(obj->static_idx == AudioObjectType_to_index(type))
+-            return SPTLAUDCLNT_E_OBJECT_ALREADY_ACTIVE;
++        LIST_FOR_EACH_ENTRY(obj, &This->objects, SpatialAudioObjectImpl, entry){
++            if(obj->type != AudioObjectType_Dynamic &&
++                    obj->static_idx == AudioObjectType_to_index(type)){
++                LeaveCriticalSection(&This->lock);
++                return SPTLAUDCLNT_E_OBJECT_ALREADY_ACTIVE;
++            }
++        }
+     }
+ 
+     obj = calloc(1, sizeof(*obj));
+@@ -563,7 +874,10 @@ static HRESULT WINAPI SAORS_ActivateSpatialAudioObject(ISpatialAudioObjectRender
+     obj->ref = 1;
+     obj->type = type;
+     obj->is_active = TRUE;
+-    if(type == AudioObjectType_None){
++    obj->volume = 1.0f;
++    if(type == AudioObjectType_Dynamic){
++        obj->static_idx = ~0;
++    }else if(type == AudioObjectType_None){
+         FIXME("AudioObjectType_None not implemented yet!\n");
+         obj->static_idx = ~0;
+     }else{
+@@ -575,8 +889,6 @@ static HRESULT WINAPI SAORS_ActivateSpatialAudioObject(ISpatialAudioObjectRender
+ 
+     obj->buf = calloc(This->period_frames, This->sa_client->object_fmtex.Format.nBlockAlign);
+ 
+-    EnterCriticalSection(&This->lock);
+-
+     list_add_tail(&This->objects, &obj->entry);
+ 
+     LeaveCriticalSection(&This->lock);
+@@ -647,25 +959,79 @@ static HRESULT WINAPI SAC_GetStaticObjectPosition(ISpatialAudioClient *iface,
+         AudioObjectType type, float *x, float *y, float *z)
+ {
+     SpatialAudioImpl *This = impl_from_ISpatialAudioClient(iface);
+-    FIXME("(%p)->(0x%x, %p, %p, %p)\n", This, type, x, y, z);
+-    return E_NOTIMPL;
++    float azimuth, elevation;
++    UINT32 i;
++
++    if (!This->max_dynamic_objects)
++    {
++        FIXME("(%p)->(0x%x, %p, %p, %p)\n", This, type, x, y, z);
++        return E_NOTIMPL;
++    }
++
++    TRACE("(%p)->(0x%x, %p, %p, %p)\n", This, type, x, y, z);
++
++    if (!x || !y || !z)
++        return E_POINTER;
++
++    /* a single static object */
++    if (!type || type == AudioObjectType_Dynamic || (type & (type - 1)))
++        return E_INVALIDARG;
++
++    *x = *y = *z = 0.0f;
++    if (type == AudioObjectType_LowFrequency)
++        return S_OK;
++
++    for (i = 0; i < BED_SPEAKER_COUNT; ++i)
++    {
++        if (bed_speakers[i].type != type)
++            continue;
++        if ((type & bed_top_mask) && !This->top_speakers)
++            break;
++        azimuth = deg_to_rad(bed_speakers[i].azimuth);
++        elevation = deg_to_rad(bed_speakers[i].elevation);
++        *x = sinf(azimuth) * cosf(elevation);
++        *y = sinf(elevation);
++        *z = -cosf(azimuth) * cosf(elevation);
++        return S_OK;
++    }
++
++    return SPTLAUDCLNT_E_STATIC_OBJECT_NOT_AVAILABLE;
+ }
+ 
+ static HRESULT WINAPI SAC_GetNativeStaticObjectTypeMask(ISpatialAudioClient *iface,
+         AudioObjectType *mask)
+ {
+     SpatialAudioImpl *This = impl_from_ISpatialAudioClient(iface);
+-    FIXME("(%p)->(%p)\n", This, mask);
+-    return E_NOTIMPL;
++
++    if (!This->max_dynamic_objects)
++    {
++        FIXME("(%p)->(%p)\n", This, mask);
++        return E_NOTIMPL;
++    }
++
++    TRACE("(%p)->(%p)\n", This, mask);
++
++    if (!mask)
++        return E_POINTER;
++
++    *mask = bed_ear_mask;
++    if (This->top_speakers)
++        *mask |= bed_top_mask;
++
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI SAC_GetMaxDynamicObjectCount(ISpatialAudioClient *iface,
+         UINT32 *value)
+ {
+     SpatialAudioImpl *This = impl_from_ISpatialAudioClient(iface);
+-    FIXME("(%p)->(%p)\n", This, value);
+ 
+-    *value = 0;
++    if (!This->max_dynamic_objects)
++        FIXME("(%p)->(%p)\n", This, value);
++    else
++        TRACE("(%p)->(%p)\n", This, value);
++
++    *value = This->max_dynamic_objects;
+ 
+     return S_OK;
+ }
+@@ -721,8 +1087,22 @@ static HRESULT WINAPI SAC_IsSpatialAudioStreamAvailable(ISpatialAudioClient *ifa
+         REFIID stream_uuid, const PROPVARIANT *info)
+ {
+     SpatialAudioImpl *This = impl_from_ISpatialAudioClient(iface);
+-    FIXME("(%p)->(%s, %p)\n", This, debugstr_guid(stream_uuid), info);
+-    return E_NOTIMPL;
++
++    if (!This->max_dynamic_objects)
++    {
++        FIXME("(%p)->(%s, %p)\n", This, debugstr_guid(stream_uuid), info);
++        return E_NOTIMPL;
++    }
++
++    TRACE("(%p)->(%s, %p)\n", This, debugstr_guid(stream_uuid), info);
++
++    if (!stream_uuid)
++        return E_POINTER;
++
++    if (IsEqualIID(stream_uuid, &IID_ISpatialAudioObjectRenderStream))
++        return S_OK;
++
++    return SPTLAUDCLNT_E_STREAM_NOT_AVAILABLE;
+ }
+ 
+ static WAVEFORMATEX *clone_fmtex(const WAVEFORMATEX *src)
+@@ -736,28 +1116,29 @@ static const struct
+ {
+     AudioObjectType type;
+     DWORD speaker;
++    DWORD ear_speaker; /* when the top speakers are not used */
+ }
+ static_object_speakers[] =
+ {
+-    { AudioObjectType_FrontLeft,     SPEAKER_FRONT_LEFT },
+-    { AudioObjectType_FrontRight,    SPEAKER_FRONT_RIGHT },
+-    { AudioObjectType_FrontCenter,   SPEAKER_FRONT_CENTER },
+-    { AudioObjectType_LowFrequency,  SPEAKER_LOW_FREQUENCY },
+-    { AudioObjectType_SideLeft,      SPEAKER_SIDE_LEFT },
+-    { AudioObjectType_SideRight,     SPEAKER_SIDE_RIGHT },
+-    { AudioObjectType_BackLeft,      SPEAKER_BACK_LEFT },
+-    { AudioObjectType_BackRight,     SPEAKER_BACK_RIGHT },
+-    { AudioObjectType_TopFrontLeft,  SPEAKER_TOP_FRONT_LEFT },
+-    { AudioObjectType_TopFrontRight, SPEAKER_TOP_FRONT_RIGHT },
+-    { AudioObjectType_TopBackLeft,   SPEAKER_TOP_BACK_LEFT },
+-    { AudioObjectType_TopBackRight,  SPEAKER_TOP_BACK_RIGHT },
+-    { AudioObjectType_BackCenter,    SPEAKER_BACK_CENTER },
++    { AudioObjectType_FrontLeft,     SPEAKER_FRONT_LEFT,      SPEAKER_FRONT_LEFT },
++    { AudioObjectType_FrontRight,    SPEAKER_FRONT_RIGHT,     SPEAKER_FRONT_RIGHT },
++    { AudioObjectType_FrontCenter,   SPEAKER_FRONT_CENTER,    SPEAKER_FRONT_CENTER },
++    { AudioObjectType_LowFrequency,  SPEAKER_LOW_FREQUENCY,   SPEAKER_LOW_FREQUENCY },
++    { AudioObjectType_SideLeft,      SPEAKER_SIDE_LEFT,       SPEAKER_SIDE_LEFT },
++    { AudioObjectType_SideRight,     SPEAKER_SIDE_RIGHT,      SPEAKER_SIDE_RIGHT },
++    { AudioObjectType_BackLeft,      SPEAKER_BACK_LEFT,       SPEAKER_BACK_LEFT },
++    { AudioObjectType_BackRight,     SPEAKER_BACK_RIGHT,      SPEAKER_BACK_RIGHT },
++    { AudioObjectType_TopFrontLeft,  SPEAKER_TOP_FRONT_LEFT,  SPEAKER_FRONT_LEFT },
++    { AudioObjectType_TopFrontRight, SPEAKER_TOP_FRONT_RIGHT, SPEAKER_FRONT_RIGHT },
++    { AudioObjectType_TopBackLeft,   SPEAKER_TOP_BACK_LEFT,   SPEAKER_BACK_LEFT },
++    { AudioObjectType_TopBackRight,  SPEAKER_TOP_BACK_RIGHT,  SPEAKER_BACK_RIGHT },
++    { AudioObjectType_BackCenter,    SPEAKER_BACK_CENTER,     SPEAKER_BACK_CENTER },
+     /* There are no bottom speakers in a WAVEFORMATEXTENSIBLE channel mask,
+      * play these objects on the ear level speaker above them. */
+-    { AudioObjectType_BottomFrontLeft,  SPEAKER_FRONT_LEFT },
+-    { AudioObjectType_BottomFrontRight, SPEAKER_FRONT_RIGHT },
+-    { AudioObjectType_BottomBackLeft,   SPEAKER_BACK_LEFT },
+-    { AudioObjectType_BottomBackRight,  SPEAKER_BACK_RIGHT },
++    { AudioObjectType_BottomFrontLeft,  SPEAKER_FRONT_LEFT,  SPEAKER_FRONT_LEFT },
++    { AudioObjectType_BottomFrontRight, SPEAKER_FRONT_RIGHT, SPEAKER_FRONT_RIGHT },
++    { AudioObjectType_BottomBackLeft,   SPEAKER_BACK_LEFT,   SPEAKER_BACK_LEFT },
++    { AudioObjectType_BottomBackRight,  SPEAKER_BACK_RIGHT,  SPEAKER_BACK_RIGHT },
+ };
+ 
+ static UINT32 count_bits(DWORD mask)
+@@ -771,15 +1152,18 @@ static UINT32 count_bits(DWORD mask)
+ 
+ /* The channels of a WAVEFORMATEXTENSIBLE stream are ordered by their bit in
+  * the channel mask, which is not the order of the AudioObjectType bits. */
+-static void static_mask_to_channels(AudioObjectType static_mask, WORD *count, DWORD *mask, UINT32 *map)
++static void static_mask_to_channels(AudioObjectType static_mask, BOOL top_speakers,
++        WORD *count, DWORD *mask, UINT32 *map)
+ {
++    DWORD speaker;
+     UINT32 i;
+ 
+     *mask = 0;
+     for (i = 0; i < ARRAY_SIZE(static_object_speakers); ++i)
+     {
+-        if (static_mask & static_object_speakers[i].type)
+-            *mask |= static_object_speakers[i].speaker;
++        if (!(static_mask & static_object_speakers[i].type))
++            continue;
++        *mask |= top_speakers ? static_object_speakers[i].speaker : static_object_speakers[i].ear_speaker;
+     }
+     *count = count_bits(*mask);
+ 
+@@ -788,10 +1172,9 @@ static void static_mask_to_channels(AudioObjectType static_mask, WORD *count, DW
+ 
+     for (i = 0; i < ARRAY_SIZE(static_object_speakers); ++i)
+     {
+-        DWORD speaker = static_object_speakers[i].speaker;
+-
+         if (!(static_mask & static_object_speakers[i].type))
+             continue;
++        speaker = top_speakers ? static_object_speakers[i].speaker : static_object_speakers[i].ear_speaker;
+         map[AudioObjectType_to_index(static_object_speakers[i].type)] = count_bits(*mask & (speaker - 1));
+         TRACE("mapping 0x%x to %u\n", static_object_speakers[i].type,
+                 map[AudioObjectType_to_index(static_object_speakers[i].type)]);
+@@ -801,8 +1184,10 @@ static void static_mask_to_channels(AudioObjectType static_mask, WORD *count, DW
+ static HRESULT activate_stream(SpatialAudioStreamImpl *stream)
+ {
+     WAVEFORMATEXTENSIBLE *object_fmtex = (WAVEFORMATEXTENSIBLE *)stream->params.ObjectFormat;
++    AudioObjectType static_mask = stream->params.StaticObjectTypeMask;
+     HRESULT hr;
+     REFERENCE_TIME period;
++    UINT32 i;
+ 
+     if(!(object_fmtex->Format.wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
+                 (object_fmtex->Format.wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+@@ -826,9 +1211,14 @@ static HRESULT activate_stream(SpatialAudioStreamImpl *stream)
+     }
+ 
+     stream->stream_fmtex.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+-    static_mask_to_channels(stream->params.StaticObjectTypeMask,
++    /* Dynamic objects need all the channels of the bed they are panned to. */
++    if (stream->max_dynamic_objects)
++        static_mask |= bed_ear_mask | bed_top_mask;
++    static_mask_to_channels(static_mask, stream->top_speakers,
+             &stream->stream_fmtex.Format.nChannels, &stream->stream_fmtex.dwChannelMask,
+             stream->static_object_map);
++    for (i = 0; i < BED_SPEAKER_COUNT; ++i)
++        stream->bed_map[i] = stream->static_object_map[AudioObjectType_to_index(bed_speakers[i].type)];
+     stream->stream_fmtex.Format.nSamplesPerSec = stream->params.ObjectFormat->nSamplesPerSec;
+     stream->stream_fmtex.Format.wBitsPerSample = stream->params.ObjectFormat->wBitsPerSample;
+     stream->stream_fmtex.Format.nBlockAlign = (stream->stream_fmtex.Format.nChannels * stream->stream_fmtex.Format.wBitsPerSample) / 8;
+@@ -887,11 +1277,23 @@ static HRESULT WINAPI SAC_ActivateSpatialAudioStream(ISpatialAudioClient *iface,
+ 
+         params = (SpatialAudioObjectRenderStreamActivationParams*) prop->blob.pBlobData;
+ 
+-        if(params->StaticObjectTypeMask & AudioObjectType_Dynamic){
++        if(!This->max_dynamic_objects &&
++                (params->StaticObjectTypeMask & AudioObjectType_Dynamic)){
+             *stream = NULL;
+             return E_INVALIDARG;
+         }
+ 
++        if(This->max_dynamic_objects){
++            if(params->MinDynamicObjectCount > params->MaxDynamicObjectCount){
++                *stream = NULL;
++                return E_INVALIDARG;
++            }
++            if(params->MaxDynamicObjectCount > This->max_dynamic_objects){
++                *stream = NULL;
++                return AUDCLNT_E_UNSUPPORTED_FORMAT;
++            }
++        }
++
+         if(params->EventHandle == INVALID_HANDLE_VALUE ||
+                 params->EventHandle == 0){
+             *stream = NULL;
+@@ -910,6 +1312,9 @@ static HRESULT WINAPI SAC_ActivateSpatialAudioStream(ISpatialAudioClient *iface,
+         memcpy(&obj->params, params, sizeof(obj->params));
+ 
+         obj->update_frames = ~0;
++        if(This->max_dynamic_objects)
++            obj->max_dynamic_objects = params->MaxDynamicObjectCount;
++        obj->top_speakers = This->top_speakers;
+ 
+         InitializeCriticalSection(&obj->lock);
+         list_init(&obj->objects);
+@@ -1026,6 +1431,51 @@ static IAudioFormatEnumeratorVtbl IAudioFormatEnumerator_vtbl = {
+     SAOFE_GetFormat,
+ };
+ 
++/* Dynamic objects make applications use their spatial audio path instead of
++ * a regular stream, so they are only offered on request. */
++static UINT32 get_max_dynamic_objects(void)
++{
++    WCHAR str[16];
++    DWORD len;
++    LONG count;
++
++    len = GetEnvironmentVariableW(L"PROTON_SPATIAL_AUDIO_OBJECTS", str, ARRAY_SIZE(str));
++    if (!len || len >= ARRAY_SIZE(str))
++        return 0;
++    count = wcstol(str, NULL, 10);
++    if (count <= 0)
++        return 0;
++    return min(count, MAX_DYNAMIC_OBJECTS);
++}
++
++/* The sound server may drop the top channels of a stream when the device
++ * doesn't have them, so they are only used when it does. */
++static BOOL use_top_speakers(IAudioClient *client)
++{
++    static const DWORD top_speakers = SPEAKER_TOP_FRONT_LEFT | SPEAKER_TOP_FRONT_RIGHT |
++            SPEAKER_TOP_BACK_LEFT | SPEAKER_TOP_BACK_RIGHT;
++    WAVEFORMATEXTENSIBLE *fmt;
++    BOOL ret = FALSE;
++    WCHAR str[16];
++    DWORD len;
++
++    len = GetEnvironmentVariableW(L"PROTON_SPATIAL_AUDIO_BED", str, ARRAY_SIZE(str));
++    if (len && len < ARRAY_SIZE(str))
++    {
++        if (!wcscmp(str, L"7.1.4"))
++            return TRUE;
++        if (!wcscmp(str, L"7.1"))
++            return FALSE;
++    }
++
++    if (FAILED(IAudioClient_GetMixFormat(client, (WAVEFORMATEX **)&fmt)))
++        return FALSE;
++    if (fmt->Format.wFormatTag == WAVE_FORMAT_EXTENSIBLE)
++        ret = (fmt->dwChannelMask & top_speakers) == top_speakers;
++    CoTaskMemFree(fmt);
++    return ret;
++}
++
+ HRESULT SpatialAudioClient_Create(IMMDevice *mmdev, ISpatialAudioClient **out)
+ {
+     SpatialAudioImpl *obj;
+@@ -1057,6 +1507,10 @@ HRESULT SpatialAudioClient_Create(IMMDevice *mmdev, ISpatialAudioClient **out)
+ 
+     hr = IAudioClient_IsFormatSupported(aclient, AUDCLNT_SHAREMODE_SHARED, &obj->object_fmtex.Format, &closest);
+ 
++    /* Without dynamic objects the static objects keep their own channels. */
++    obj->max_dynamic_objects = get_max_dynamic_objects();
++    obj->top_speakers = !obj->max_dynamic_objects || use_top_speakers(aclient);
++
+     IAudioClient_Release(aclient);
+ 
+     if(hr == S_FALSE){
+-- 
+2.47.3
+
