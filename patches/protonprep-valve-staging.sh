@@ -1136,6 +1136,10 @@ apply_all_in_dir() {
     apply_patch "../patches/wine-hotfixes/pending/win32u-return-from-present-waits-for-released-frames.patch"
     apply_patch "../patches/wine-hotfixes/pending/win32u-restart-anti-lag-when-host-presents-resume.patch"
 
+    # A Vulkan layer that doesn't hand pResults on (lsfg-vk 1.0.0) left the game with uninitialized present results, vkd3d-proton recreates its swapchain for every frame when they are negative (The Finals, #1133, not confirmed by the reporter)
+    echo "WINE: -PENDING- win32u: set the present results that the host leaves unset"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-set-the-present-results-that-the-host-leaves-unset.patch"
+
     # ShowWindow on a message-only window made it the foreground window (staging user32-message-order), and it counted as visible (wine-wayland 0176); The Finals loses the foreground that way before its menu ignores clicks (#1126, confirmed by the reporter)
     echo "WINE: -PENDING- win32u: keep message-only windows out of activation and visibility"
     apply_patch "../patches/wine-hotfixes/pending/win32u-keep-message-only-windows-out-of-activation.patch"
