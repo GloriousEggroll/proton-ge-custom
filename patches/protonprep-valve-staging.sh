@@ -1170,6 +1170,15 @@ apply_all_in_dir() {
     echo "WINE: -WAYLAND- winewayland: tell the Steam overlay bridge which surface shows the OpenGL frames"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-tell-the-steam-overlay-bridge-which-surface-shows-the-opengl-frames.patch"
 
+    # From ulrieg (#1137): AutoCAD's Dynamic Input box in Autodesk Fusion drawings (AcCoreConsole.exe) became a stray, centred toplevel that took the pointer
+    echo "WINE: -WINEWAYLAND- composite owned windows of another process in the owner (Autodesk Fusion drawings Dynamic Input)"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-composite-owned-windows-of-another-process.patch"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-let-owners-of-another-process-composite-their-popups.patch"
+
+    # Wine-Wayland: WAYLANDDRV_COMPOSITE_OWNED_WINDOWS=0 gives an owned window of another process its own surface again (#1137)
+    echo "WINE: -WAYLAND- winewayland: add a switch for compositing owned windows of another process"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-add-a-switch-for-compositing-owned-windows-of-another-process.patch"
+
     # Corporate Clash's Discord RPC client queries file information on its pipe handle right after opening
     # it and closes the pipe before sending the handshake when those queries fail
     echo "WINE: -PENDING- server, ntdll, kernelbase: implement named pipe metadata queries"
