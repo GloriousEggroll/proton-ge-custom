@@ -1179,6 +1179,11 @@ apply_all_in_dir() {
     echo "WINE: -WAYLAND- winewayland: add a switch for compositing owned windows of another process"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-add-a-switch-for-compositing-owned-windows-of-another-process.patch"
 
+    # Layered windows (ULW_ALPHA / ULW_COLORKEY / LWA_COLORKEY, including SetParent child overlays such as Qt5/QCefView in Foundation: Galactic Frontier):
+    # hit-test against surface->shape_bitmap so transparent alpha=0 pixels pass clicks through to underlying game windows.
+    echo "WINE: -PENDING- win32u: hit-test layered windows against their surface alpha/color-key shape"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-hit-test-layered-window-surface-shape.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests

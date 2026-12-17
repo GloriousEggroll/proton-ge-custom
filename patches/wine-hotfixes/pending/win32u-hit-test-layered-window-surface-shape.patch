@@ -1,0 +1,273 @@
+From 9e421b6194cf262c12c69d8be41ed681df6e8aa3 Mon Sep 17 00:00:00 2001
+From: Jordan Christensen <thebigjc@gmail.com>
+Date: Wed, 16 Dec 2026 15:26:39 -0500
+Subject: [PATCH] win32u: Hit-test layered windows against their surface
+ alpha/color-key shape.
+
+On Windows, UpdateLayeredWindow() windows with ULW_ALPHA (per-pixel alpha
+or SourceConstantAlpha == 0) or ULW_COLORKEY, as well as
+SetLayeredWindowAttributes(LWA_COLORKEY) windows, are click-through on
+transparent pixels while opaque pixels remain interactive.
+
+In Wine:
+- window_from_point() never checks the layered surface's 1bpp shape bitmap
+  (or zero constant alpha), so full-screen transparent overlays (such as
+  Qt5/QCefView overlays reparented onto a game window via SetParent, e.g.
+  Foundation: Galactic Frontier / Steam AppID 4223760) swallow all mouse
+  clicks.
+- For reparented child layered windows, driver CreateWindowSurface() leaves
+  the surface as dummy_surface, so UpdateLayeredWindow() never creates a
+  surface or computes shape_bitmap at all.
+- NtUserUpdateLayeredWindow() unconditionally passed alpha_mask=0xff000000
+  even for ULW_OPAQUE / non-AC_SRC_ALPHA calls and skipped surface updates
+  when hdc_src is NULL (e.g. SourceConstantAlpha=0 updates).
+- Under gamescope (steamcompmgr), winex11 disables XShape bounding regions
+  on layered windows, so mouse messages delivered to a transparent layered
+  window also need to fall through via window_from_point(0, ...).
+
+Create an offscreen window surface for layered child windows when the
+driver leaves dummy_surface, preserve exact ULW_ALPHA/ULW_COLORKEY/
+ULW_OPAQUE surface attributes without altering SetLayeredWindowAttributes(
+LWA_ALPHA) hit-testing, check surface->shape_bitmap in window_from_point(),
+and allow transparent WS_EX_LAYERED windows to fall through in
+process_mouse_message().
+
+Co-Authored-By: Antigravity (Gemini) <noreply@google.com>
+---
+ dlls/win32u/dce.c            | 63 ++++++++++++++++++++++++++++++++++--
+ dlls/win32u/message.c        |  2 ++
+ dlls/win32u/win32u_private.h |  1 +
+ dlls/win32u/window.c         | 58 +++++++++++++++++++++++++++------
+ 4 files changed, 112 insertions(+), 12 deletions(-)
+
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+index 62abce64..f59694e1 100644
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -650,7 +650,8 @@ static void create_offscreen_window_surface( HWND hwnd, const RECT *surface_rect
+     TRACE( "hwnd %p, surface_rect %s, window_surface %p.\n", hwnd, wine_dbgstr_rect( surface_rect ), window_surface );
+ 
+     /* check that old surface is an offscreen_window_surface, or release it */
+-    if ((previous = *window_surface) && previous->funcs == &offscreen_window_surface_funcs) return;
++    if ((previous = *window_surface) && previous->funcs == &offscreen_window_surface_funcs &&
++        EqualRect( &previous->rect, surface_rect )) return;
+ 
+     memset( info, 0, sizeof(*info) );
+     info->bmiHeader.biSize        = sizeof(info->bmiHeader);
+@@ -938,12 +939,13 @@ void create_window_surface( HWND hwnd, BOOL create_layered, const RECT *surface_
+         else window_surface_add_ref( (driver_surface = &dummy_surface) );
+     }
+ 
+-    if (!user_driver->pCreateWindowSurface( hwnd, create_layered, &monitor_rect, &driver_surface ))
++    if (!user_driver->pCreateWindowSurface( hwnd, create_layered, &monitor_rect, &driver_surface ) ||
++        (create_layered && driver_surface == &dummy_surface))
+     {
+         if (driver_surface) window_surface_release( driver_surface );
+         if (*window_surface)
+         {
+-            /* create an offscreen window surface if the driver doesn't implement CreateWindowSurface */
++            /* create an offscreen window surface if the driver doesn't create one */
+             create_offscreen_window_surface( hwnd, surface_rect, window_surface );
+         }
+         return;
+@@ -1573,6 +1575,61 @@ W32KAPI void window_surface_set_layered( struct window_surface *surface, COLORRE
+     window_surface_unlock( surface );
+ }
+ 
++BOOL window_surface_hit_test( HWND hwnd, POINT pt )
++{
++    char shape_buf[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
++    BITMAPINFO *shape_info = (BITMAPINFO *)shape_buf;
++    struct window_surface *surface = NULL;
++    struct window_rects rects;
++    DWORD lwa_flags = 0;
++    BOOL has_lwa, has_rects, ret = TRUE;
++    const BYTE *shape_bits;
++    WND *win;
++
++    if (!(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_LAYERED)) return TRUE;
++
++    if ((win = get_win_ptr( hwnd )) && win != WND_DESKTOP && win != WND_OTHER_PROCESS)
++    {
++        if ((surface = win->surface)) window_surface_add_ref( surface );
++        release_win_ptr( win );
++    }
++    if (!surface || surface == &dummy_surface)
++    {
++        if (surface) window_surface_release( surface );
++        return TRUE;
++    }
++
++    has_lwa = NtUserGetLayeredWindowAttributes( hwnd, NULL, NULL, &lwa_flags );
++    has_rects = get_window_rects( hwnd, COORDS_SCREEN, &rects, get_dpi_for_window( hwnd ) );
++
++    window_surface_lock( surface );
++
++    if (!has_lwa && surface->alpha_bits == 0)
++    {
++        ret = FALSE;
++    }
++    else if (has_rects && surface->shape_bitmap &&
++             ((!has_lwa && (surface->alpha_mask || surface->color_key != CLR_INVALID)) ||
++              (has_lwa && (lwa_flags & LWA_COLORKEY) && surface->color_key != CLR_INVALID)))
++    {
++        if ((shape_bits = window_surface_get_shape( surface, shape_info )))
++        {
++            int width = shape_info->bmiHeader.biWidth;
++            int height = abs( shape_info->bmiHeader.biHeight );
++            int stride = height ? shape_info->bmiHeader.biSizeImage / height : 0;
++            int x = pt.x - rects.visible.left - surface->rect.left;
++            int y = pt.y - rects.visible.top - surface->rect.top;
++
++            if (stride > 0 && x >= 0 && y >= 0 && x < width && y < height)
++                ret = !!(shape_bits[y * stride + (x >> 3)] & (0x80 >> (x & 7)));
++        }
++    }
++
++    window_surface_unlock( surface );
++    window_surface_release( surface );
++    return ret;
++}
++
+ W32KAPI void window_surface_set_clip( struct window_surface *surface, HRGN clip_region )
+ {
+     window_surface_lock( surface );
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index de933732..4d6fc643 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2734,6 +2734,8 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
+             if (next && get_window_relative( orig, GW_OWNER ) == next &&
+                 is_current_thread_window( next ))
+                 msg->hwnd = window_from_point( next, msg->pt, &hittest, TRUE );
++            else if (get_window_long( orig, GWL_EXSTYLE ) & WS_EX_LAYERED)
++                msg->hwnd = window_from_point( 0, msg->pt, &hittest, TRUE );
+         }
+     }
+ 
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index 91aba585..93ef2392 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -58,6 +58,7 @@ extern void move_window_bits_surface( HWND hwnd, const RECT *window_rect, struct
+ extern void register_window_surface( struct window_surface *old,
+                                      struct window_surface *new );
+ extern void *window_surface_get_color( struct window_surface *surface, BITMAPINFO *info );
++extern BOOL window_surface_hit_test( HWND hwnd, POINT pt );
+ 
+ extern int force_present_to_surface( const RECT *win_rect );
+ extern BOOL window_keeps_surface_for_children( HWND hwnd );
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index e10ee566..d5d3d555 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2516,7 +2516,9 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
+     if (!get_surface_rect( &rects->visible, is_child, surface_rect )) needs_surface = FALSE;
+     if (!get_default_window_surface( hwnd, surface_rect, &new_surface )) return NULL;
+ 
+-    is_layered = new_surface && new_surface->alpha_mask;
++    is_layered = new_surface && (new_surface->alpha_mask ||
++                                 (!NtUserGetLayeredWindowAttributes( hwnd, NULL, NULL, NULL ) &&
++                                  (new_surface->color_key != CLR_INVALID || new_surface->alpha_bits == 0)));
+     create_opaque = !(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_LAYERED);
+ 
+     if ((create_opaque && is_layered) || (create_layered && !is_layered))
+@@ -2550,7 +2552,7 @@ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOO
+         window_surface_add_ref( (new_surface = &dummy_surface) );
+     }
+ 
+-    if (new_surface && new_surface != &dummy_surface && !is_layered)
++    if (new_surface && new_surface != &dummy_surface && !is_layered && !create_layered)
+     {
+         DWORD lwa_flags = 0, alpha_bits = -1;
+         COLORREF key;
+@@ -3047,10 +3049,40 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
+     TRACE( "window %p new_rects %s\n", hwnd, debugstr_window_rects( &new_rects ) );
+ 
+     surface = get_window_surface( hwnd, swp_flags, TRUE, &new_rects, &surface_rect );
+-    if (hdc_src && surface && surface != &dummy_surface)
++    if (surface && surface != &dummy_surface)
+     {
+-        if (!(flags & ULW_COLORKEY)) key = CLR_INVALID;
+-        window_surface_set_layered( surface, key, -1, 0xff000000 );
++        if (hdc_src)
++        {
++            UINT alpha_mask = ((flags & ULW_ALPHA) && blend && (blend->AlphaFormat & AC_SRC_ALPHA)) ? 0xff000000 : 0;
++            UINT alpha_bits = (flags & ULW_ALPHA) ? (source_alpha ? (alpha_mask ? -1 : (source_alpha << 24)) : 0) : -1;
++            if (!(flags & ULW_COLORKEY)) key = CLR_INVALID;
++            window_surface_set_layered( surface, key, alpha_bits, alpha_mask );
++        }
++        else if (flags & (ULW_ALPHA | ULW_COLORKEY | ULW_OPAQUE))
++        {
++            UINT alpha_mask, alpha_bits;
++            window_surface_lock( surface );
++            alpha_mask = (flags & ULW_ALPHA) ? ((blend && (blend->AlphaFormat & AC_SRC_ALPHA)) ? 0xff000000 : 0)
++                       : (flags & ULW_OPAQUE) ? 0 : surface->alpha_mask;
++            alpha_bits = (flags & ULW_ALPHA) ? (source_alpha ? (alpha_mask ? -1 : (source_alpha << 24)) : 0)
++                       : (flags & ULW_OPAQUE) ? -1 : surface->alpha_bits;
++            if (flags & (ULW_COLORKEY | ULW_OPAQUE))
++            {
++                COLORREF cur_key = (flags & ULW_COLORKEY) ? key : CLR_INVALID;
++                window_surface_unlock( surface );
++                window_surface_set_layered( surface, cur_key, alpha_bits, alpha_mask );
++            }
++            else
++            {
++                if (alpha_bits != surface->alpha_bits || alpha_mask != surface->alpha_mask)
++                {
++                    surface->alpha_bits = alpha_bits;
++                    surface->alpha_mask = alpha_mask;
++                    surface->bounds = surface->rect;
++                }
++                window_surface_unlock( surface );
++            }
++        }
+     }
+     apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, NULL );
+     if (!surface) return FALSE;
+@@ -3058,6 +3090,8 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
+     if (!hdc_src || surface == &dummy_surface)
+     {
+         user_driver->pUpdateLayeredWindow( hwnd, source_alpha, flags );
++        if (surface != &dummy_surface && (flags & (ULW_ALPHA | ULW_COLORKEY | ULW_OPAQUE)))
++            window_surface_flush( surface );
+         ret = TRUE;
+     }
+     else
+@@ -3211,9 +3245,13 @@ HWND window_from_point( HWND hwnd, POINT pt, INT *hittest, BOOL send_nchittest )
+         DWORD style;
+ 
+         if (!(ret = first_window_from_point( hwnd, pt, dpi, &style ))) return 0;
+-        *hittest = (style & WS_DISABLED) ? HTERROR : HTCLIENT;
+-        TRACE( "scope %p (%d,%d) returning %p\n", hwnd, pt.x, pt.y, ret );
+-        return ret;
++        win_pt = map_dpi_point( pt, dpi, get_dpi_for_window( ret ));
++        if (window_surface_hit_test( ret, win_pt ))
++        {
++            *hittest = (style & WS_DISABLED) ? HTERROR : HTCLIENT;
++            TRACE( "scope %p (%d,%d) returning %p\n", hwnd, pt.x, pt.y, ret );
++            return ret;
++        }
+     }
+ 
+     if (!(list = list_children_from_point( hwnd, pt, dpi ))) return 0;
+@@ -3230,13 +3268,15 @@ HWND window_from_point( HWND hwnd, POINT pt, INT *hittest, BOOL send_nchittest )
+             *hittest = HTERROR;
+             break;
+         }
++        win_pt = map_dpi_point( pt, dpi, get_dpi_for_window( list[i] ));
++        if (!window_surface_hit_test( list[i], win_pt )) continue;
++
+         /* Send WM_NCCHITTEST (if same thread) */
+         if (!send_nchittest || !is_current_thread_window( list[i] ))
+         {
+             *hittest = HTCLIENT;
+             break;
+         }
+-        win_pt = map_dpi_point( pt, dpi, get_dpi_for_window( list[i] ));
+         res = send_message( list[i], WM_NCHITTEST, 0, MAKELPARAM( win_pt.x, win_pt.y ));
+         if (res != HTTRANSPARENT)
+         {
+-- 
+2.54.0
+
