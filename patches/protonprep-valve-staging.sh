@@ -1188,6 +1188,11 @@ apply_all_in_dir() {
     echo "WINE: -WAYLAND- winewayland: add a switch for compositing owned windows of another process"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-add-a-switch-for-compositing-owned-windows-of-another-process.patch"
 
+    # Corporate Clash's Discord RPC client queries file information on its pipe handle right after opening
+    # it and closes the pipe before sending the handshake when those queries fail
+    echo "WINE: -PENDING- server, ntdll, kernelbase: implement named pipe metadata queries"
+    apply_patch "../patches/wine-hotfixes/pending/server-ntdll-kernelbase-implement-named-pipe-metadata-queries.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests

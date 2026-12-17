@@ -1,0 +1,412 @@
+From 9bac54bdab75fe53e2a64ec343ac9b7e394eaac5 Mon Sep 17 00:00:00 2001
+From: enderice2 <enderice2@protonmail.com>
+Date: Tue, 15 Dec 2026 14:47:09 +0200
+Subject: [PATCH] [PATCH] server, ntdll, kernelbase: Fix named pipe metadata
+ queries breaking Discord IPC clients
+
+Some pipe clients query file information on their handle right after
+opening it and abort on failure. Corporate Clash's Discord RPC client
+closes the pipe before sending its handshake because wineserver returns
+STATUS_NOT_IMPLEMENTED for basic/all/id/position information on pipe
+ends, ntdll rejects directory and attribute queries for pipe paths,
+position sets fail in ntdll, and GetNamedPipeClientComputerName is a
+stub.
+
+Signed-off-by: enderice2 <enderice2@protonmail.com>
+---
+ dlls/kernelbase/kernelbase.spec |   1 +
+ dlls/kernelbase/sync.c          |  61 ++++++++++++++-
+ dlls/ntdll/unix/file.c          | 135 +++++++++++++++++++++++++++++---
+ server/named_pipe.c             |  99 ++++++++++++++++++++++-
+ 4 files changed, 281 insertions(+), 15 deletions(-)
+
+diff --git a/dlls/kernelbase/kernelbase.spec b/dlls/kernelbase/kernelbase.spec
+index 6b46da38485..63abea76eec 100644
+--- a/dlls/kernelbase/kernelbase.spec
++++ b/dlls/kernelbase/kernelbase.spec
+@@ -606,6 +606,7 @@
+ @ stdcall GetNLSVersionEx(long wstr ptr)
+ @ stub GetNamedLocaleHashNode
+ @ stub GetNamedPipeAttribute
++@ stdcall GetNamedPipeClientComputerNameA(long str long)
+ @ stdcall GetNamedPipeClientComputerNameW(long wstr long)
+ @ stdcall GetNamedPipeHandleStateW(long ptr ptr ptr ptr ptr long)
+ @ stdcall GetNamedPipeInfo(long ptr ptr ptr ptr)
+diff --git a/dlls/kernelbase/sync.c b/dlls/kernelbase/sync.c
+index 86b4ed8cf89..1babac43064 100644
+--- a/dlls/kernelbase/sync.c
++++ b/dlls/kernelbase/sync.c
+@@ -1522,8 +1522,65 @@ BOOL WINAPI DECLSPEC_HOTPATCH DisconnectNamedPipe( HANDLE pipe )
+  */
+ BOOL WINAPI GetNamedPipeClientComputerNameW( HANDLE pipe, LPWSTR name, ULONG name_length )
+ {
+-    FIXME( "%p, %p, %lu\n", pipe, name, name_length );
+-    return FALSE;
++    WCHAR computer_name[256];
++    DWORD len = ARRAY_SIZE(computer_name);
++
++    TRACE( "%p, %p, %lu\n", pipe, name, name_length );
++
++    if (!name || !name_length)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (GetFileType( pipe ) != FILE_TYPE_PIPE)
++    {
++        SetLastError( ERROR_INVALID_HANDLE );
++        return FALSE;
++    }
++    if (!GetComputerNameExW( ComputerNameNetBIOS, computer_name, &len )) return FALSE;
++    if (len >= name_length)
++    {
++        SetLastError( ERROR_MORE_DATA );
++        return FALSE;
++    }
++    memcpy( name, computer_name, (len + 1) * sizeof(WCHAR) );
++    return TRUE;
++}
++
++/***********************************************************************
++ *           GetNamedPipeClientComputerNameA   (kernelbase.@)
++ */
++BOOL WINAPI GetNamedPipeClientComputerNameA( HANDLE pipe, LPSTR name, ULONG name_length )
++{
++    WCHAR computer_name_w[256];
++    char computer_name[256];
++    DWORD len_w = ARRAY_SIZE(computer_name_w);
++    DWORD len;
++
++    TRACE( "%p, %p, %lu\n", pipe, name, name_length );
++
++    if (!name || !name_length)
++    {
++        SetLastError( ERROR_INVALID_PARAMETER );
++        return FALSE;
++    }
++    if (GetFileType( pipe ) != FILE_TYPE_PIPE)
++    {
++        SetLastError( ERROR_INVALID_HANDLE );
++        return FALSE;
++    }
++    if (!GetComputerNameExW( ComputerNameNetBIOS, computer_name_w, &len_w )) return FALSE;
++    len = WideCharToMultiByte( CP_ACP, 0, computer_name_w, -1, computer_name,
++                               sizeof(computer_name), NULL, NULL );
++    if (!len) return FALSE;
++    len--;
++    if (len >= name_length)
++    {
++        SetLastError( ERROR_MORE_DATA );
++        return FALSE;
++    }
++    memcpy( name, computer_name, len + 1 );
++    return TRUE;
+ }
+ 
+ /***********************************************************************
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 79daea3ac98..3a16476fa46 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2905,29 +2905,83 @@ static NTSTATUS server_query_directory_file( HANDLE handle, IO_STATUS_BLOCK *io,
+     }
+     SERVER_END_REQ;
+ 
+-    if (!status && offsetof(FILE_DIRECTORY_INFORMATION, FileName) + total_len > length)
+-        status = STATUS_INFO_LENGTH_MISMATCH;
+-
+     io->Status = status;
+     io->Information = 0;
+     if (!status)
+     {
+         static int once;
+ 
+-        if (info_class != FileDirectoryInformation)
++        if (!once++) FIXME( "Not filling attributes." );
++        if (!single_entry) FIXME( "Multiple entries not supported.\n" );
++
++        switch (info_class)
+         {
++        case FileDirectoryInformation:
++            {
++                if (offsetof(FILE_DIRECTORY_INFORMATION, FileName) + total_len > length)
++                {
++                    status = STATUS_INFO_LENGTH_MISMATCH;
++                    break;
++                }
++                memset( info, 0, sizeof(*info) );
++                info->FileNameLength = entries->name_len;
++                memcpy( info->FileName, entries + 1, entries->name_len );
++                io->Information = offsetof(FILE_DIRECTORY_INFORMATION, FileName) + total_len;
++                break;
++            }
++        case FileFullDirectoryInformation:
++            {
++                FILE_FULL_DIRECTORY_INFORMATION *full_info = (FILE_FULL_DIRECTORY_INFORMATION *)buffer;
++
++                if (offsetof(FILE_FULL_DIRECTORY_INFORMATION, FileName) + total_len > length)
++                {
++                    status = STATUS_INFO_LENGTH_MISMATCH;
++                    break;
++                }
++                memset( full_info, 0, sizeof(*full_info) );
++                full_info->FileNameLength = entries->name_len;
++                memcpy( full_info->FileName, entries + 1, entries->name_len );
++                io->Information = offsetof(FILE_FULL_DIRECTORY_INFORMATION, FileName) + total_len;
++                break;
++            }
++        case FileBothDirectoryInformation:
++            {
++                FILE_BOTH_DIRECTORY_INFORMATION *both_info = (FILE_BOTH_DIRECTORY_INFORMATION *)buffer;
++
++                if (offsetof(FILE_BOTH_DIRECTORY_INFORMATION, FileName) + total_len > length)
++                {
++                    status = STATUS_INFO_LENGTH_MISMATCH;
++                    break;
++                }
++                memset( both_info, 0, sizeof(*both_info) );
++                both_info->FileNameLength = entries->name_len;
++                memcpy( both_info->FileName, entries + 1, entries->name_len );
++                io->Information = offsetof(FILE_BOTH_DIRECTORY_INFORMATION, FileName) + total_len;
++                break;
++            }
++        case FileNamesInformation:
++            {
++                FILE_NAMES_INFORMATION *names_info = (FILE_NAMES_INFORMATION *)buffer;
++
++                if (offsetof(FILE_NAMES_INFORMATION, FileName) + total_len > length)
++                {
++                    status = STATUS_INFO_LENGTH_MISMATCH;
++                    break;
++                }
++                memset( names_info, 0, sizeof(*names_info) );
++                names_info->FileNameLength = entries->name_len;
++                memcpy( names_info->FileName, entries + 1, entries->name_len );
++                io->Information = offsetof(FILE_NAMES_INFORMATION, FileName) + total_len;
++                break;
++            }
++        default:
+             FIXME( "Unsupprted info_class %d.\n", info_class );
+             free( entries );
++            io->Status = STATUS_NOT_SUPPORTED;
+             return STATUS_NOT_SUPPORTED;
+         }
+-        if (!single_entry) FIXME( "Multiple entries not supported.\n" );
+-
+-        memset( info, 0, sizeof(*info) );
+-        if (!once++) FIXME( "Not filling attributes." );
+-        info->FileNameLength = entries->name_len;
+-        memcpy( info->FileName, entries + 1, entries->name_len );
+-        io->Information = offsetof(FILE_DIRECTORY_INFORMATION, FileName) + total_len;
+-        TRACE( "-> %s.\n", debugstr_wn(info->FileName, info->FileNameLength / 2) );
++        io->Status = status;
++        if (!status) TRACE( "-> %s.\n", debugstr_wn((const WCHAR *)(entries + 1), entries->name_len / sizeof(WCHAR)) );
+     }
+     else TRACE( "-> status %#x.\n", (int)status );
+ 
+@@ -5112,6 +5166,27 @@ NTSTATUS WINAPI NtDeleteFile( OBJECT_ATTRIBUTES *attr )
+ }
+ 
+ 
++static NTSTATUS query_device_attributes( const OBJECT_ATTRIBUTES *attr,
++                                         FILE_BASIC_INFORMATION *basic,
++                                         FILE_STANDARD_INFORMATION *standard )
++{
++    HANDLE handle;
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++
++    status = NtOpenFile( &handle, FILE_READ_ATTRIBUTES, (OBJECT_ATTRIBUTES *)attr, &io,
++                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0 );
++    if (status) return status;
++    if (basic) status = NtQueryInformationFile( handle, &io, basic, sizeof(*basic),
++                                                FileBasicInformation );
++    if (!status && standard)
++        status = NtQueryInformationFile( handle, &io, standard, sizeof(*standard),
++                                         FileStandardInformation );
++    NtClose( handle );
++    return status;
++}
++
++
+ /******************************************************************************
+  *              NtQueryFullAttributesFile   (NTDLL.@)
+  */
+@@ -5135,6 +5210,23 @@ NTSTATUS WINAPI NtQueryFullAttributesFile( const OBJECT_ATTRIBUTES *attr,
+         else
+             fill_file_info( &st, attributes, info, FileNetworkOpenInformation );
+     }
++    else if (status == STATUS_BAD_DEVICE_TYPE)
++    {
++        FILE_BASIC_INFORMATION basic;
++        FILE_STANDARD_INFORMATION standard;
++
++        status = query_device_attributes( attr, &basic, &standard );
++        if (!status)
++        {
++            info->CreationTime = basic.CreationTime;
++            info->LastAccessTime = basic.LastAccessTime;
++            info->LastWriteTime = basic.LastWriteTime;
++            info->ChangeTime = basic.ChangeTime;
++            info->AllocationSize = standard.AllocationSize;
++            info->EndOfFile = standard.EndOfFile;
++            info->FileAttributes = basic.FileAttributes;
++        }
++    }
+     else WARN( "%s not found (%x)\n", debugstr_us(attr->ObjectName), status );
+     free( unix_name );
+     free( nt_name.Buffer );
+@@ -5164,6 +5256,10 @@ NTSTATUS WINAPI NtQueryAttributesFile( const OBJECT_ATTRIBUTES *attr, FILE_BASIC
+         else
+             status = fill_file_info( &st, attributes, info, FileBasicInformation );
+     }
++    else if (status == STATUS_BAD_DEVICE_TYPE)
++    {
++        status = query_device_attributes( attr, info, NULL );
++    }
+     else WARN( "%s not found (%x)\n", debugstr_us(attr->ObjectName), status );
+     free( unix_name );
+     free( nt_name.Buffer );
+@@ -5478,7 +5574,22 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+             const FILE_POSITION_INFORMATION *info = ptr;
+ 
+             if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
++            {
++                if (status == STATUS_BAD_DEVICE_TYPE)
++                {
++                    FILE_PIPE_INFORMATION pipe_info;
++                    IO_STATUS_BLOCK pipe_io;
++
++                    if (!NtQueryInformationFile( handle, &pipe_io, &pipe_info,
++                                                 sizeof(pipe_info), FilePipeInformation ))
++                    {
++                        io->Status = STATUS_SUCCESS;
++                        io->Information = 0;
++                        return STATUS_SUCCESS;
++                    }
++                }
+                 return io->Status = status;
++            }
+ 
+             if (lseek( fd, info->CurrentByteOffset.QuadPart, SEEK_SET ) == (off_t)-1)
+                 status = errno_to_status( errno );
+diff --git a/server/named_pipe.c b/server/named_pipe.c
+index c88dc8b5ad6..d46f2c96943 100644
+--- a/server/named_pipe.c
++++ b/server/named_pipe.c
+@@ -936,6 +936,100 @@ static void pipe_end_get_file_info( struct fd *fd, obj_handle_t handle, unsigned
+             std_info->Directory               = 0;
+             break;
+         }
++    case FileBasicInformation:
++        {
++            FILE_BASIC_INFORMATION *basic_info;
++
++            if (get_reply_max_size() < sizeof(*basic_info))
++            {
++                set_error( STATUS_INFO_LENGTH_MISMATCH );
++                return;
++            }
++
++            if (!pipe)
++            {
++                set_error( STATUS_PIPE_DISCONNECTED );
++                return;
++            }
++
++            if (!(basic_info = set_reply_data_size( sizeof(*basic_info) ))) return;
++            memset( basic_info, 0, sizeof(*basic_info) );
++            basic_info->FileAttributes = FILE_ATTRIBUTE_NORMAL;
++            break;
++        }
++    case FileIdInformation:
++        {
++            FILE_ID_INFORMATION *id_info;
++
++            if (get_reply_max_size() < sizeof(*id_info))
++            {
++                set_error( STATUS_INFO_LENGTH_MISMATCH );
++                return;
++            }
++
++            if (!pipe)
++            {
++                set_error( STATUS_PIPE_DISCONNECTED );
++                return;
++            }
++
++            if (!(id_info = set_reply_data_size( sizeof(*id_info) ))) return;
++            memset( id_info, 0, sizeof(*id_info) );
++            id_info->VolumeSerialNumber = 0;
++            *(ULONG_PTR *)&id_info->FileId = (ULONG_PTR)pipe_end;
++            break;
++        }
++    case FileAllInformation:
++        {
++            FILE_ALL_INFORMATION *all_info;
++
++            if (get_reply_max_size() < sizeof(*all_info))
++            {
++                set_error( STATUS_INFO_LENGTH_MISMATCH );
++                return;
++            }
++
++            if (!pipe)
++            {
++                set_error( STATUS_PIPE_DISCONNECTED );
++                return;
++            }
++
++            if (!(all_info = set_reply_data_size( sizeof(*all_info) ))) return;
++            memset( all_info, 0, sizeof(*all_info) );
++            all_info->BasicInformation.FileAttributes = FILE_ATTRIBUTE_NORMAL;
++            all_info->StandardInformation.AllocationSize.QuadPart = pipe->outsize + pipe->insize;
++            all_info->StandardInformation.EndOfFile.QuadPart = pipe_end_get_avail( pipe_end );
++            all_info->StandardInformation.NumberOfLinks = 1;
++            all_info->InternalInformation.IndexNumber.QuadPart = (ULONG_PTR)pipe_end;
++            all_info->AccessInformation.AccessFlags = get_handle_access( current->process, handle );
++            all_info->ModeInformation.Mode = get_fd_options( fd ) & ( FILE_WRITE_THROUGH
++                                                               | FILE_SEQUENTIAL_ONLY
++                                                               | FILE_NO_INTERMEDIATE_BUFFERING
++                                                               | FILE_SYNCHRONOUS_IO_ALERT
++                                                               | FILE_SYNCHRONOUS_IO_NONALERT );
++            break;
++        }
++    case FilePositionInformation:
++        {
++            FILE_POSITION_INFORMATION *pos_info;
++
++            if (get_reply_max_size() < sizeof(*pos_info))
++            {
++                set_error( STATUS_INFO_LENGTH_MISMATCH );
++                return;
++            }
++
++            if (!pipe)
++            {
++                set_error( STATUS_PIPE_DISCONNECTED );
++                return;
++            }
++
++            if (!(pos_info = set_reply_data_size( sizeof(*pos_info) ))) return;
++            pos_info->CurrentByteOffset.QuadPart = 0;
++            break;
++        }
+     default:
+         default_fd_get_file_info( fd, handle, info_class );
+     }
+@@ -1426,7 +1520,10 @@ static void pipe_client_ioctl( struct fd *fd, ioctl_code_t code, struct async *a
+     switch(code)
+     {
+     case FSCTL_PIPE_LISTEN:
+-        set_error( STATUS_ILLEGAL_FUNCTION );
++        if (client->state == FILE_PIPE_CONNECTED_STATE)
++            set_error( STATUS_PIPE_CONNECTED );
++        else
++            set_error( STATUS_ILLEGAL_FUNCTION );
+         return;
+ 
+     default:
+-- 
+2.55.0
+
