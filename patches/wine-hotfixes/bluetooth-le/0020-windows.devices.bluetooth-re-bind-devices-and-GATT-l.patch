@@ -1,0 +1,162 @@
+From 1e88db4274d3e49b63df7c9066c4d9d7b1ac2788 Mon Sep 17 00:00:00 2001
+From: David Szendrei <618011+pocker@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 07:57:01 +0100
+Subject: [PATCH] windows.devices.bluetooth: re-bind devices and GATT links
+ after the adapter returns
+
+BluetoothLEDevice objects (and gatt_link handles) held handles to the removed
+radio/PDO. After suspend/resume the app waits for ConnectionStatusChanged on the
+same object, which never came. A watcher re-registers the notification on the new
+radio, reopens the device handle and dispatches the status change.
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/windows.devices.bluetooth/bluetoothdevice.c b/dlls/windows.devices.bluetooth/bluetoothdevice.c
+index 08c2e60..2de3c99 100644
+--- a/dlls/windows.devices.bluetooth/bluetoothdevice.c
++++ b/dlls/windows.devices.bluetooth/bluetoothdevice.c
+@@ -191,6 +191,8 @@ struct ble_device
+     } *status_handlers; /* Guarded by cs */
+     UINT32 status_handler_count;
+     INT64 next_token;
++    HANDLE watch_thread; /* Guarded by cs */
++    HANDLE watch_stop;
+ };
+ 
+ /* Caller must hold impl->cs. */
+@@ -266,6 +268,86 @@ static DWORD CALLBACK ble_device_notify_callback( HCMNOTIFICATION notify, void *
+     return ERROR_SUCCESS;
+ }
+ 
++/* The adapter can disappear and come back (suspend/resume): the radio handle, the change notification and
++ * the device handle all point at devices that no longer exist. Windows keeps the same BluetoothLEDevice
++ * working across that, and apps wait for ConnectionStatusChanged on it, so re-bind this object to the
++ * new radio and tell the app. */
++static BOOL ble_device_rebind( struct ble_device *impl )
++{
++    CM_NOTIFY_FILTER filter = { .cbSize = sizeof( filter ), .FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE };
++    HCMNOTIFICATION old_notification;
++    HANDLE old_radio, radio, device, old_device;
++    const WCHAR *path;
++    UINT32 len;
++
++    EnterCriticalSection( &impl->cs );
++    old_notification = impl->notification;
++    old_radio = impl->radio;
++    impl->notification = NULL;
++    impl->radio = NULL;
++    LeaveCriticalSection( &impl->cs );
++    if (old_notification) CM_Unregister_Notification( old_notification );
++    if (old_radio) CloseHandle( old_radio );
++
++    EnterCriticalSection( &impl->cs );
++    if ((radio = ble_device_get_radio( impl )) && impl->status_handler_count)
++    {
++        filter.u.DeviceHandle.hTarget = radio;
++        if (CM_Register_Notification( &filter, impl, ble_device_notify_callback, &impl->notification ))
++            impl->notification = NULL;
++    }
++    LeaveCriticalSection( &impl->cs );
++    if (!radio) return FALSE;
++
++    path = WindowsGetStringRawBuffer( impl->id, &len );
++    device = CreateFileW( path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
++                          OPEN_EXISTING, 0, NULL );
++    if (device == INVALID_HANDLE_VALUE) return FALSE;
++    old_device = InterlockedExchangePointer( &impl->device, device );
++    if (old_device && old_device != INVALID_HANDLE_VALUE) CloseHandle( old_device );
++    TRACE( "device %p rebound to the new radio\n", impl );
++    return TRUE;
++}
++
++static DWORD CALLBACK ble_device_watch_thread( void *arg )
++{
++    struct ble_device *impl = arg;
++
++    SetThreadDescription( GetCurrentThread(), L"wine_ble_device_watch" );
++    while (WaitForSingleObject( impl->watch_stop, 500 ) == WAIT_TIMEOUT)
++    {
++        BLUETOOTH_DEVICE_INFO info = { .dwSize = sizeof( info ) };
++        BOOL stale;
++        HANDLE radio;
++        DWORD ret = ERROR_SUCCESS;
++
++        EnterCriticalSection( &impl->cs );
++        radio = ble_device_get_radio( impl );
++        LeaveCriticalSection( &impl->cs );
++        if (radio)
++        {
++            info.Address.ullLong = impl->addr;
++            ret = BluetoothGetDeviceInfo( radio, &info );
++        }
++        stale = !radio || ret == ERROR_ACCESS_DENIED || ret == ERROR_INVALID_HANDLE || ret == ERROR_DEVICE_REMOVED;
++        if (stale && ble_device_rebind( impl ))
++            ble_device_dispatch_status_changed( impl );
++    }
++    return 0;
++}
++
++/* Caller must hold impl->cs. */
++static void ble_device_start_watch( struct ble_device *impl )
++{
++    if (impl->watch_thread) return;
++    if (!(impl->watch_stop = CreateEventW( NULL, TRUE, FALSE, NULL ))) return;
++    if (!(impl->watch_thread = CreateThread( NULL, 0, ble_device_watch_thread, impl, 0, NULL )))
++    {
++        CloseHandle( impl->watch_stop );
++        impl->watch_stop = NULL;
++    }
++}
++
+ static inline struct ble_device *impl_from_IBluetoothLEDevice( IBluetoothLEDevice *iface )
+ {
+     return CONTAINING_RECORD( iface, struct ble_device, IBluetoothLEDevice_iface );
+@@ -338,6 +420,14 @@ static ULONG WINAPI ble_device_Release( IBluetoothLEDevice *iface )
+ 
+     if (!ref)
+     {
++        if (impl->watch_thread)
++        {
++            SetEvent( impl->watch_stop );
++            if (GetThreadId( impl->watch_thread ) != GetCurrentThreadId())
++                WaitForSingleObject( impl->watch_thread, INFINITE );
++            CloseHandle( impl->watch_thread );
++            CloseHandle( impl->watch_stop );
++        }
+         if (impl->notification) CM_Unregister_Notification( impl->notification );
+         for (i = 0; i < impl->status_handler_count; i++)
+             ITypedEventHandler_BluetoothLEDevice_IInspectable_Release( impl->status_handlers[i].handler );
+@@ -575,6 +665,7 @@ static HRESULT WINAPI ble_device_add_ConnectionStatusChanged( IBluetoothLEDevice
+         if ((ret = CM_Register_Notification( &filter, impl, ble_device_notify_callback, &impl->notification )))
+             ERR( "CM_Register_Notification failed: %#lx\n", ret );
+     }
++    ble_device_start_watch( impl );
+     LeaveCriticalSection( &impl->cs );
+     return S_OK;
+ }
+diff --git a/dlls/windows.devices.bluetooth/gatt.c b/dlls/windows.devices.bluetooth/gatt.c
+index eb11c46..43c67bd 100644
+--- a/dlls/windows.devices.bluetooth/gatt.c
++++ b/dlls/windows.devices.bluetooth/gatt.c
+@@ -984,6 +984,18 @@ static DWORD CALLBACK gatt_link_thread( void *arg )
+         {
+             WARN( "connecting %s failed: %lu\n", debugstr_w( link->path ), GetLastError() );
+             connected = FALSE;
++            /* The handle goes stale if the device was removed (adapter reset, suspend). Reopen by path. */
++            if (GetLastError() == ERROR_ACCESS_DENIED || GetLastError() == ERROR_INVALID_HANDLE ||
++                GetLastError() == ERROR_DEVICE_REMOVED)
++            {
++                HANDLE device = CreateFileW( link->path, GENERIC_READ | GENERIC_WRITE,
++                                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL );
++                if (device != INVALID_HANDLE_VALUE)
++                {
++                    HANDLE old = InterlockedExchangePointer( &link->device, device );
++                    if (old != INVALID_HANDLE_VALUE) CloseHandle( old );
++                }
++            }
+         }
+         else
+         {
+-- 
+2.56.1
+

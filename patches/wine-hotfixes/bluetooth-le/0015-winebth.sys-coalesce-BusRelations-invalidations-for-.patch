@@ -1,0 +1,101 @@
+From ac5bd2cb0639a6383f536762eb9a6461ceb4b12e Mon Sep 17 00:00:00 2001
+From: David Szendrei <618011+pocker@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:12:43 +0100
+Subject: [PATCH] winebth.sys: coalesce BusRelations invalidations for remote
+ device add/remove
+
+Every neighbouring advertiser created a remote device and an immediate
+BusRelations invalidation, causing a PnP enumeration storm that delayed the
+devices apps wanted (Hub lookup/GATT service nodes).
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/winebth.sys/winebth.c b/dlls/winebth.sys/winebth.c
+index 25f67de..05bd8ab 100644
+--- a/dlls/winebth.sys/winebth.c
++++ b/dlls/winebth.sys/winebth.c
+@@ -91,6 +91,7 @@ struct bluetooth_radio
+     /* Guarded by device_list_cs */
+     LIST_ENTRY irp_list;
+     LONG le_discovery_refs; /* Callers that have LE discovery running. Guarded by discovery_cs */
++    BOOL relations_pending; /* A deferred BusRelations invalidation is queued. Guarded by device_list_cs */
+ };
+ 
+ struct bluetooth_remote_device
+@@ -1271,6 +1272,55 @@ static void bluetooth_radio_report_le_advertisement( DEVICE_OBJECT *radio_obj, c
+     ExFreePool( notification );
+ }
+ 
++/* Remote devices come and go constantly while scanning (every neighbouring BLE
++ * advertiser creates one). Invalidating the bus relations for each of them makes
++ * PnP re-enumerate in a storm that delays the devices an app actually wants.
++ * Coalesce the invalidations: mark the radio and let a worker fire one per burst. */
++#define RELATIONS_COALESCE_MS 300
++static KEVENT relations_event;
++static volatile BOOL relations_thread_started;
++
++static void WINAPI relations_thread( void *arg )
++{
++    LARGE_INTEGER delay;
++    delay.QuadPart = -(LONGLONG)RELATIONS_COALESCE_MS * 10000;
++    for (;;)
++    {
++        struct bluetooth_radio *radio;
++
++        KeWaitForSingleObject( &relations_event, Executive, KernelMode, FALSE, NULL );
++        KeDelayExecutionThread( KernelMode, FALSE, &delay );
++        EnterCriticalSection( &device_list_cs );
++        LIST_FOR_EACH_ENTRY( radio, &device_list, struct bluetooth_radio, entry )
++        {
++            if (!radio->relations_pending) continue;
++            radio->relations_pending = FALSE;
++            if (radio->started && !radio->removed)
++                IoInvalidateDeviceRelations( radio->device_obj, BusRelations );
++        }
++        LeaveCriticalSection( &device_list_cs );
++    }
++}
++
++/* Caller must hold device_list_cs. */
++static void bluetooth_radio_invalidate_relations( struct bluetooth_radio *radio )
++{
++    if (!relations_thread_started)
++    {
++        HANDLE thread;
++        KeInitializeEvent( &relations_event, SynchronizationEvent, FALSE );
++        if (PsCreateSystemThread( &thread, THREAD_ALL_ACCESS, NULL, NULL, NULL, relations_thread, NULL ))
++        {
++            IoInvalidateDeviceRelations( radio->device_obj, BusRelations );
++            return;
++        }
++        ZwClose( thread );
++        relations_thread_started = TRUE;
++    }
++    radio->relations_pending = TRUE;
++    KeSetEvent( &relations_event, IO_NO_INCREMENT, FALSE );
++}
++
+ static void bluetooth_radio_add_remote_device( struct winebluetooth_watcher_event_device_added event )
+ {
+     struct bluetooth_radio *radio;
+@@ -1336,7 +1386,7 @@ static void bluetooth_radio_add_remote_device( struct winebluetooth_watcher_even
+ 
+             list_add_tail( &radio->remote_devices, &ext->remote_device.entry );
+             if (radio->started)
+-                IoInvalidateDeviceRelations( radio->device_obj, BusRelations );
++                bluetooth_radio_invalidate_relations( radio );
+             break;
+         }
+     }
+@@ -1395,7 +1445,7 @@ static void bluetooth_radio_remove_remote_device( struct winebluetooth_watcher_e
+                     }
+                 }
+                 if (radio->started)
+-                    IoInvalidateDeviceRelations( radio->device_obj, BusRelations );
++                    bluetooth_radio_invalidate_relations( radio );
+                 LeaveCriticalSection( &device_list_cs );
+                 winebluetooth_device_free( event.device );
+                 return;
+-- 
+2.56.1
+
