@@ -404,6 +404,10 @@ apply_all_in_dir() {
     echo "WINE: -HOTFIX- Reject unsupported NCrypt-only private-key requests"
     apply_patch "../patches/wine-hotfixes/pending/crypt32-reject-ncrypt-only-private-keys.patch"
 
+    # The CA certificate file was closed twice, which could close another thread's descriptor: two ntsync events shared one then, and World of Warcraft stayed open after its window was closed
+    echo "WINE: -PENDING- crypt32: don't close the certificate file twice"
+    apply_patch "../patches/wine-hotfixes/pending/crypt32-dont-close-the-certificate-file-twice.patch"
+
     # Call of Duty: Black Ops III black screen on HPET clocksource systems (ValveSoftware/Proton#864)
     echo "WINE: -HOTFIX- Use a coarse monotonic clock for Black Ops III"
     apply_patch "../patches/wine-hotfixes/pending/ntdll-use-coarse-monotonic-clock-for-bo3.patch"
