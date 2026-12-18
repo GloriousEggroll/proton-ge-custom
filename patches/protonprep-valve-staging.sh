@@ -1188,6 +1188,10 @@ apply_all_in_dir() {
     echo "WINE: -WAYLAND- winewayland: add a switch for compositing owned windows of another process"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-add-a-switch-for-compositing-owned-windows-of-another-process.patch"
 
+    # https://github.com/fitudao3788/wine-patches (softdenchi-fixes, split per DLL)
+    echo "WINE: -CUSTOM- SoftDenchi fixes (crypt32, imagehlp, msi)"
+    apply_all_in_dir "../patches/wine-hotfixes/softdenchi-fixes/"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
