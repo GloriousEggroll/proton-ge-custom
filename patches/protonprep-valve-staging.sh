@@ -956,6 +956,10 @@ apply_all_in_dir() {
     echo "WINE: -X11- win32u, winex11: don't keep the surface of an exclusive fullscreen window for children with client surfaces (Return to Krondor black intro videos, #1028)"
     apply_patch "../patches/wine-hotfixes/pending/win32u-winex11-dont-keep-the-surface-of-exclusive-fullscreen-windows-for-children-with-client-surfaces.patch"
 
+    # follow-up to the two child windows patches above
+    echo "WINE: -X11- win32u: don't keep the surface of an exclusive fullscreen window covered by a child (Global VR frontends white window)"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-dont-keep-the-surface-of-exclusive-fullscreen-windows-covered-by-a-child.patch"
+
     echo "WINE: -WAYLAND- stack the client surface of pillarboxed fullscreen windows above the parent (Return to Krondor black title screen and menu on Wine-Wayland, #1028)"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-stack-the-client-surface-of-pillarboxed-fullscreen-windows-above-the-parent.patch"
 
