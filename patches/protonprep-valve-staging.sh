@@ -1188,6 +1188,10 @@ apply_all_in_dir() {
     echo "WINE: -WAYLAND- winewayland: add a switch for compositing owned windows of another process"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-add-a-switch-for-compositing-owned-windows-of-another-process.patch"
 
+    # X11 on labwc/Wayfire: wlroots' X window manager can leave the X focus on a Wine window after a focus offer to a destroyed window, and keys then keep going to the previous app (Battle.net login). Use input hint True instead of WM_TAKE_FOCUS there; WINE_USE_TAKE_FOCUS=0/1 overrides
+    echo "WINE: -PENDING- winex11: don't use WM_TAKE_FOCUS under wlroots' X window manager"
+    apply_patch "../patches/wine-hotfixes/pending/winex11-dont-use-wm-take-focus-under-wlroots-focus-offers.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
