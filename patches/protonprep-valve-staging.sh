@@ -573,6 +573,9 @@ apply_all_in_dir() {
     echo "WINE: -CUSTOM- Add nls to tools"
     apply_patch "../patches/proton/build_failure_prevention-add-nls.patch"
 
+    # WineHQ #52719: preserve seconds and hundredths in cmd batch files.
+    apply_patch "../patches/proton/wine-cmd-time.patch"
+
     echo "WINE: -CUSTOM- Add WINE_NO_WM_DECORATION option to disable window decorations so that borders behave properly"
     apply_patch "../patches/proton/0001-win32u-add-env-switch-to-disable-wm-decorations.patch"
 
