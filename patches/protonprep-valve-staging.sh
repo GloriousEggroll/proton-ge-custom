@@ -564,6 +564,9 @@ apply_all_in_dir() {
     echo "WINE: -FSR- fullscreen hack fsr patch"
     apply_patch "../patches/proton/0001-fshack-Implement-AMD-FSR-upscaler-for-fullscreen-hac.patch"
 
+    # WineHQ #32680: expose the cmd extension version and original command line.
+    apply_patch "../patches/proton/wine-cmd-vars.patch"
+
     echo "WINE: Implement NtGdiDdDDIQueryAdapterInfo cases required for some games"
     apply_patch "../patches/proton/0001-win32u-Implement-NtGdiDdDDIQueryAdapterInfo-cases.patch"
 
