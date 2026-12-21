@@ -558,6 +558,9 @@ apply_all_in_dir() {
 
 ### (2-7) PROTON-GE ADDITIONAL CUSTOM PATCHES ###
 
+    # WineHQ #33955: expose the Processor object through HKEY_PERFORMANCE_DATA.
+    apply_patch "../patches/proton/wine-processor-238.patch"
+
     echo "WINE: Add an env variable to override channel count in winealsa"
     apply_patch "../patches/proton/winealsa-override-channel-count.patch"
 
