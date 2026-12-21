@@ -1,45 +1,52 @@
 Proton (steamrt4) SDK
-====================
+=====================
 
-These are the build rules that are used to create docker images to build
-Proton. The automated creation of the official images lives in
-<https://gitlab.steamos.cloud/proton/steamrt4/sdk>, but this can be
-used to create local images too.
+Proton runs inside the [Steam Runtime][srt]. The Proton SDK extends the
+[Steam Runtime SDK][srt-sdk] with a custom toolchain and font processing
+tools. This directory contains the Dockerfiles for building it locally.
+Valve publishes the official images through the [Proton SDK project][sdk].
+
+[srt]: https://gitlab.steamos.cloud/steamrt/steamrt/-/blob/steamrt/steamrt4/README.md
+[srt-sdk]: https://gitlab.steamos.cloud/steamrt/steamrt4/sdk
+[sdk]: https://gitlab.steamos.cloud/proton/steamrt4/sdk
 
 
 Local Changes And Testing
 -------------------------
 
-Make changes to the `.Dockerfile.in`
+Edit the relevant `.Dockerfile.in` file. Run the build command from this
+directory and the configure command from a separate build directory.
+Set `PROTON_SRC` to the absolute path of your GE-Proton checkout.
 
-Just run `make proton` in this directory. To use Podman instead run `make
-DOCKER=podman proton`.
+Use the same container engine for both steps. For Podman, add `DOCKER=podman`
+to the make command and `--container-engine=podman` to the configure command.
 
-This will create container image tagged both as
-`registry.gitlab.steamos.cloud/proton/steamrt4/sdk:$SOME_VERSION-0-dev` and
-`registry.gitlab.steamos.cloud/proton/steamrt4/sdk:latest`
+### x86_64
 
-Look for lines `successfully tagged` at the bottom of the output.
+```sh
+make proton
+```
 
-To use the just built container image for Proton build you can pass the following argument
-to `./configure.sh` (assuming you are using the same container engine, Podman or
-Docker, for both):
-`--proton-sdk-image=registry.gitlab.steamos.cloud/proton/steamrt4/sdk:latest`
+The build produces a versioned development tag and a local `latest` tag.
+To select the latter, run
+
+```sh
+"$PROTON_SRC/configure.sh" --proton-sdk-image=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/x86_64:latest
+```
 
 
 ARM64 Containers
 ----------------
 
-To build:
+The SDK makefile calls this architecture `aarch64`. The Proton configure
+script uses `arm64` and defaults to `x86_64` even with a custom image.
 
-```
+```sh
 make BUILD_ARCH=aarch64 proton-llvm
 ```
 
-To use:
-
-```
-$PROTON_SRC/configure.sh --proton-sdk-image=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64:latest
+```sh
+"$PROTON_SRC/configure.sh" --target-arch=arm64 --proton-sdk-image=registry.gitlab.steamos.cloud/proton/steamrt4/sdk/arm64-llvm:latest
 ```
 
 
