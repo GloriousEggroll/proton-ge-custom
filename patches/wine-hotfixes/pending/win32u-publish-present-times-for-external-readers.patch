@@ -1,0 +1,402 @@
+From f34317ba6e7306de8dbda957bbd29232d37a8bc3 Mon Sep 17 00:00:00 2001
+From: marthofdoom <42224588+marthofdoom@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 19:20:50 -0800
+Subject: [PATCH] win32u: Publish present times for external readers.
+
+Performance tools need the frame times of a game, and so far have to load
+a library into it to get them. Let them read shared memory instead: while
+the directory /dev/shm/proton-frametime-<uid> exists, which a reader
+creates, every process that presents keeps a ring buffer in the file <pid>
+there, with one record per Vulkan present or OpenGL buffer swap.
+
+Without the directory this costs one clock_gettime() per present and one
+open() per second. The presents themselves are not changed.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/win32u/Makefile.in |   1 +
+ dlls/win32u/frametime.c | 198 ++++++++++++++++++++++++++++++++++++++++
+ dlls/win32u/frametime.h |  87 ++++++++++++++++++
+ dlls/win32u/opengl.c    |  14 ++-
+ dlls/win32u/vulkan.c    |  18 +++-
+ 5 files changed, 316 insertions(+), 2 deletions(-)
+ create mode 100644 dlls/win32u/frametime.c
+ create mode 100644 dlls/win32u/frametime.h
+
+diff --git a/dlls/win32u/Makefile.in b/dlls/win32u/Makefile.in
+index d9ae209..ab7e51e 100644
+--- a/dlls/win32u/Makefile.in
++++ b/dlls/win32u/Makefile.in
+@@ -29,6 +29,7 @@ SOURCES = \
+ 	driver.c \
+ 	emfdrv.c \
+ 	font.c \
++	frametime.c \
+ 	freetype.c \
+ 	gdiobj.c \
+ 	hook.c \
+diff --git a/dlls/win32u/frametime.c b/dlls/win32u/frametime.c
+new file mode 100644
+index 0000000..a7aeddd
+--- /dev/null
++++ b/dlls/win32u/frametime.c
+@@ -0,0 +1,198 @@
++/*
++ * Frame-time interface: publish present times to external readers
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* A reader creates the directory /dev/shm/proton-frametime-<uid>. While it exists, every process that presents
++ * keeps a ring buffer with the times of its last presents in the file <pid> there. Without the directory, this
++ * costs one clock_gettime() per present and one open() per second. See docs/FRAMETIME.md of Proton. */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "frametime.h"
++
++static pthread_mutex_t frametime_mutex = PTHREAD_MUTEX_INITIALIZER;
++static struct frametime_header *frametime_ring; /* written under the mutex */
++static uint32_t frametime_last_check;           /* in seconds */
++
++/* everything below is only used under the mutex */
++static char frametime_path[PATH_MAX];           /* directory, or the file while there is a ring */
++static size_t frametime_dir_len;
++static dev_t frametime_dev;
++static ino_t frametime_ino;
++
++static uint64_t get_time( struct timespec *ts )
++{
++    clock_gettime( CLOCK_MONOTONIC, ts );
++    return (uint64_t)ts->tv_sec * 1000000000 + ts->tv_nsec;
++}
++
++static uint64_t get_env_id( const char *name )
++{
++    const char *value = getenv( name );
++    return value ? strtoull( value, NULL, 10 ) : 0;
++}
++
++/* Returns FALSE if the interface is disabled. */
++static int init_directory(void)
++{
++    static int initialized;
++    const char *dir;
++    int len;
++
++    if (initialized) return !!frametime_dir_len;
++    initialized = 1;
++
++    if ((dir = getenv( "PROTON_FRAMETIME_DIR" )))
++        len = dir[0] == '/' ? snprintf( frametime_path, sizeof(frametime_path), "%s", dir ) : 0;
++    else
++        len = snprintf( frametime_path, sizeof(frametime_path), "/dev/shm/proton-frametime-%u", (unsigned int)geteuid() );
++
++    /* leave room for the file name */
++    if (len > 0 && len < sizeof(frametime_path) - 16) frametime_dir_len = len;
++    return !!frametime_dir_len;
++}
++
++static struct frametime_header *create_ring( int dir_fd, uint64_t now )
++{
++    struct frametime_header *ring = MAP_FAILED;
++    char name[16], tmp_name[24];
++    struct stat st;
++    int fd;
++
++    snprintf( name, sizeof(name), "%d", (int)getpid() );
++    snprintf( tmp_name, sizeof(tmp_name), ".%s.tmp", name );
++
++    fd = openat( dir_fd, tmp_name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644 );
++    if (fd == -1 && errno == EEXIST && !unlinkat( dir_fd, tmp_name, 0 ))
++        fd = openat( dir_fd, tmp_name, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644 );
++    if (fd == -1) return NULL;
++
++    /* allocate the memory now, a full filesystem would raise SIGBUS on access otherwise */
++    if (!posix_fallocate( fd, 0, FRAMETIME_FILE_SIZE ) && !fstat( fd, &st ))
++        ring = mmap( NULL, FRAMETIME_FILE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0 );
++    close( fd );
++    if (ring == MAP_FAILED)
++    {
++        unlinkat( dir_fd, tmp_name, 0 );
++        return NULL;
++    }
++
++    memcpy( ring->magic, FRAMETIME_MAGIC, sizeof(ring->magic) );
++    ring->version = FRAMETIME_VERSION;
++    ring->header_size = FRAMETIME_HEADER_SIZE;
++    ring->record_size = sizeof(struct frametime_record);
++    ring->capacity = FRAMETIME_CAPACITY;
++    ring->clock_id = FRAMETIME_CLOCK_MONOTONIC;
++    ring->pid = getpid();
++    ring->start_time_ns = now;
++    if (!(ring->game_id = get_env_id( "SteamGameId" ))) ring->game_id = get_env_id( "SteamAppId" );
++
++    /* readers only see complete files */
++    if (renameat( dir_fd, tmp_name, dir_fd, name ))
++    {
++        unlinkat( dir_fd, tmp_name, 0 );
++        munmap( ring, FRAMETIME_FILE_SIZE );
++        return NULL;
++    }
++
++    sprintf( frametime_path + frametime_dir_len, "/%s", name );
++    frametime_dev = st.st_dev;
++    frametime_ino = st.st_ino;
++    return ring;
++}
++
++/* Once per second: start when the directory has appeared, stop when the file is gone. */
++static void check_directory( uint64_t now )
++{
++    struct frametime_header *ring;
++    struct stat st;
++    int dir_fd;
++
++    pthread_mutex_lock( &frametime_mutex );
++    if (!init_directory()) goto done;
++
++    if ((ring = frametime_ring))
++    {
++        if (!lstat( frametime_path, &st ) && st.st_dev == frametime_dev && st.st_ino == frametime_ino) goto done;
++        __atomic_store_n( &frametime_ring, NULL, __ATOMIC_RELAXED );
++        munmap( ring, FRAMETIME_FILE_SIZE );
++        frametime_path[frametime_dir_len] = 0;
++    }
++
++    if ((dir_fd = open( frametime_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC )) == -1) goto done;
++    /* nobody else may be able to replace the files */
++    if (!fstat( dir_fd, &st ) && st.st_uid == geteuid() && !(st.st_mode & (S_IWGRP | S_IWOTH)))
++        __atomic_store_n( &frametime_ring, create_ring( dir_fd, now ), __ATOMIC_RELAXED );
++    close( dir_fd );
++
++done:
++    pthread_mutex_unlock( &frametime_mutex );
++}
++
++uint64_t frametime_begin(void)
++{
++    struct timespec ts;
++    uint64_t now = get_time( &ts );
++    uint32_t last = __atomic_load_n( &frametime_last_check, __ATOMIC_RELAXED );
++
++    /* only one thread does the check */
++    if (last != (uint32_t)ts.tv_sec && __atomic_compare_exchange_n( &frametime_last_check, &last, (uint32_t)ts.tv_sec,
++                                                                    0, __ATOMIC_RELAXED, __ATOMIC_RELAXED ))
++        check_directory( now );
++
++    return __atomic_load_n( &frametime_ring, __ATOMIC_RELAXED ) ? now : 0;
++}
++
++void frametime_end( uint64_t start, uint32_t api, uint32_t surface, int failed )
++{
++    struct frametime_record *record;
++    struct frametime_header *ring;
++    struct timespec ts;
++    uint64_t duration = get_time( &ts ) - start;
++    uint32_t head;
++
++    pthread_mutex_lock( &frametime_mutex );
++    if ((ring = frametime_ring))
++    {
++        head = ring->head;
++        record = (struct frametime_record *)((char *)ring + FRAMETIME_HEADER_SIZE) + (head & (FRAMETIME_CAPACITY - 1));
++        /* a reader that sees any part of the new record also has to see the previous head */
++        __atomic_thread_fence( __ATOMIC_RELEASE );
++        record->time_ns = start;
++        record->duration_ns = duration < UINT32_MAX ? duration : UINT32_MAX;
++        record->surface = surface;
++        record->flags = api | (failed ? FRAMETIME_FLAG_FAILED : 0);
++        __atomic_store_n( &ring->head, head + 1, __ATOMIC_RELEASE );
++    }
++    pthread_mutex_unlock( &frametime_mutex );
++}
+diff --git a/dlls/win32u/frametime.h b/dlls/win32u/frametime.h
+new file mode 100644
+index 0000000..6a7db5c
+--- /dev/null
++++ b/dlls/win32u/frametime.h
+@@ -0,0 +1,87 @@
++/*
++ * Frame-time interface: publish present times to external readers
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_WIN32U_FRAMETIME_H
++#define __WINE_WIN32U_FRAMETIME_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++/* The file layout is a public interface, described in docs/FRAMETIME.md of Proton. It has to be the same on
++ * every architecture. New fields only go into reserved bytes, where 0 means that the value is not provided. */
++
++#define FRAMETIME_MAGIC           "PROTONFT"
++#define FRAMETIME_VERSION         1
++#define FRAMETIME_HEADER_SIZE     4096  /* offset of the first record */
++#define FRAMETIME_CAPACITY        2048  /* number of records, a power of two */
++#define FRAMETIME_CLOCK_MONOTONIC 1
++
++#define FRAMETIME_API_VULKAN      1     /* bits 0-7 of the record flags */
++#define FRAMETIME_API_OPENGL      2
++#define FRAMETIME_FLAG_FAILED     0x100
++
++struct frametime_header
++{
++    char     magic[8];
++    uint32_t version;
++    uint32_t header_size;
++    uint32_t record_size;
++    uint32_t capacity;
++    uint32_t clock_id;
++    uint32_t pid;
++    uint64_t start_time_ns;
++    uint64_t game_id;
++    uint32_t head;              /* number of records written so far, modulo 2^32 */
++    uint32_t reserved[3];
++};
++
++struct frametime_record
++{
++    uint64_t time_ns;           /* when the present was called */
++    uint32_t duration_ns;       /* time spent in the call */
++    uint32_t surface;           /* low 32 bits of the HWND */
++    uint32_t flags;
++    uint32_t reserved[3];
++};
++
++#define FRAMETIME_FILE_SIZE (FRAMETIME_HEADER_SIZE + FRAMETIME_CAPACITY * sizeof(struct frametime_record))
++
++_Static_assert( offsetof( struct frametime_header, version ) == 8, "frametime layout" );
++_Static_assert( offsetof( struct frametime_header, header_size ) == 12, "frametime layout" );
++_Static_assert( offsetof( struct frametime_header, record_size ) == 16, "frametime layout" );
++_Static_assert( offsetof( struct frametime_header, capacity ) == 20, "frametime layout" );
++_Static_assert( offsetof( struct frametime_header, clock_id ) == 24, "frametime layout" );
++_Static_assert( offsetof( struct frametime_header, pid ) == 28, "frametime layout" );
++_Static_assert( offsetof( struct frametime_header, start_time_ns ) == 32, "frametime layout" );
++_Static_assert( offsetof( struct frametime_header, game_id ) == 40, "frametime layout" );
++_Static_assert( offsetof( struct frametime_header, head ) == 48, "frametime layout" );
++_Static_assert( offsetof( struct frametime_header, reserved ) == 52, "frametime layout" );
++_Static_assert( sizeof(struct frametime_header) == 64, "frametime layout" );
++_Static_assert( offsetof( struct frametime_record, duration_ns ) == 8, "frametime layout" );
++_Static_assert( offsetof( struct frametime_record, surface ) == 12, "frametime layout" );
++_Static_assert( offsetof( struct frametime_record, flags ) == 16, "frametime layout" );
++_Static_assert( offsetof( struct frametime_record, reserved ) == 20, "frametime layout" );
++_Static_assert( sizeof(struct frametime_record) == 32, "frametime layout" );
++_Static_assert( FRAMETIME_FILE_SIZE == 69632, "frametime layout" );
++
++/* Call before a present. Returns the current time, or 0 when nobody asked for frame times. */
++extern uint64_t frametime_begin(void);
++/* Call after the present, with a start time that is not 0. */
++extern void frametime_end( uint64_t start, uint32_t api, uint32_t surface, int failed );
++
++#endif /* __WINE_WIN32U_FRAMETIME_H */
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+index d6574eb..598922f 100644
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -4220,6 +4220,18 @@ static BOOL win32u_wglDXSetResourceShareHandleNV( void *dx_object, HANDLE share_
+     return TRUE;
+ }
+ 
++#include "frametime.h"
++
++static BOOL frametime_wglSwapBuffers( HDC hdc )
++{
++    UINT64 start = frametime_begin();
++    BOOL ret = win32u_wglSwapBuffers( hdc );
++
++    if (start) frametime_end( start, FRAMETIME_API_OPENGL, HandleToULong( NtUserWindowFromDC( hdc )), !ret );
++
++    return ret;
++}
++
+ static void display_funcs_init(void)
+ {
+     struct egl_platform *egl, *next;
+@@ -4312,7 +4324,7 @@ static void display_funcs_init(void)
+     display_funcs.p_wglShareLists = (void *)1; /* never called */
+     display_funcs.p_wglMakeCurrent = win32u_wglMakeCurrent;
+ 
+-    display_funcs.p_wglSwapBuffers = win32u_wglSwapBuffers;
++    display_funcs.p_wglSwapBuffers = frametime_wglSwapBuffers;
+     display_funcs.p_wgl_context_reset = win32u_wgl_context_reset;
+     display_funcs.p_wgl_context_flush = win32u_wgl_context_flush;
+ 
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 6d0d0f2..ad6fbf5 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -8501,6 +8501,22 @@ static void win32u_vkGetPhysicalDeviceExternalFencePropertiesKHR( VkPhysicalDevi
+     get_physical_device_external_fence_properties( physical_device, fence_info, fence_properties, instance->p_vkGetPhysicalDeviceExternalFencePropertiesKHR );
+ }
+ 
++#include "frametime.h"
++
++static VkResult frametime_vkQueuePresentKHR( VkQueue client_queue, const VkPresentInfoKHR *present_info )
++{
++    UINT64 start = frametime_begin();
++    VkResult res = win32u_vkQueuePresentKHR( client_queue, present_info );
++
++    for (uint32_t i = 0; start && i < present_info->swapchainCount; i++)
++    {
++        struct swapchain *swapchain = swapchain_from_handle( present_info->pSwapchains[i] );
++        frametime_end( start, FRAMETIME_API_VULKAN, HandleToULong( swapchain->surface->hwnd ), res < 0 );
++    }
++
++    return res;
++}
++
+ static struct vulkan_funcs vulkan_funcs =
+ {
+     .p_vkAcquireNextImage2KHR = win32u_vkAcquireNextImage2KHR,
+@@ -8556,7 +8572,7 @@ static struct vulkan_funcs vulkan_funcs =
+     .p_vkLatencySleepNV = win32u_vkLatencySleepNV,
+     .p_vkMapMemory = win32u_vkMapMemory,
+     .p_vkMapMemory2KHR = win32u_vkMapMemory2KHR,
+-    .p_vkQueuePresentKHR = win32u_vkQueuePresentKHR,
++    .p_vkQueuePresentKHR = frametime_vkQueuePresentKHR,
+     .p_vkReleaseSwapchainImagesEXT = win32u_vkReleaseSwapchainImagesEXT,
+     .p_vkReleaseSwapchainImagesKHR = win32u_vkReleaseSwapchainImagesKHR,
+     .p_vkSetHdrMetadataEXT = win32u_vkSetHdrMetadataEXT,
