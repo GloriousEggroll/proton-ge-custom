@@ -52,6 +52,13 @@ apply_all_in_dir() {
     apply_patch "../patches/d7vk/ddraw-swap-the-buffers-on-flip-with-an-emulated-front-buffer.patch"
     popd
 
+    pushd cnc-ddraw
+    git reset --hard HEAD
+    git clean -xdf
+    # Warcraft I and II: borderless instead of a mode change (picture shifted on Wayland), no window hooks in DOSBox.
+    apply_patch "../patches/cnc-ddraw/config-add-warcraft-1-and-2-settings-for-wine.patch"
+    popd
+
     pushd openvr
     git reset --hard HEAD
     git clean -xdf

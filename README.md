@@ -638,6 +638,7 @@ Without HIDRAW access, Wine retains its normal SDL fallback, which does not prov
 | <tt>wined3d</tt>      | <tt>PROTON_USE_WINED3D</tt>    | Use OpenGL-based wined3d instead of Vulkan-based DXVK for d3d11 and d3d10. This used to be called `PROTON_USE_WINED3D11`, which is now an alias for this same option. |
 | <tt>nod8vk</tt>       | <tt>PROTON_NO_D8VK</tt>        | Use OpenGL-based wined3d instead of DXVK's d8vk for d3d8 games. d8vk is the default, and is also disabled by `PROTON_USE_WINED3D`. `PROTON_DXVK_D3D8` is no longer needed. |
 | <tt>nod7vk</tt>       | <tt>PROTON_NO_D7VK</tt>        | Use Wine's ddraw instead of D7VK for 32-bit D3D7/6/5/3 games. D7VK is the default (DirectDraw-only calls are passed through to Wine's ddraw), and is also disabled by `PROTON_USE_WINED3D`. `PROTON_USE_D7VK` is no longer needed. |
+| <tt>cncddraw</tt>     | <tt>PROTON_USE_CNC_DDRAW</tt>  | Use [cnc-ddraw](https://github.com/FunkyFr3sh/cnc-ddraw) instead of D7VK for 32-bit 2D DirectDraw games. On by default for Warcraft II: Battle.net Edition (`umu-w2bn`) and Warcraft: Orcs & Humans (`umu-war1`), `PROTON_USE_CNC_DDRAW=0` turns it off. Its settings are in `C:\windows\syswow64\ddraw.ini` of the prefix (a section for the game overrides `[ddraw]`), or in the file named by `CNC_DDRAW_CONFIG_FILE`. |
 | <tt>nod3d12</tt>      | <tt>PROTON_NO_D3D12</tt>       | Disables DX12. |
 | <tt>nod3d11</tt>      | <tt>PROTON_NO_D3D11</tt>       | Disables DX11. |
 | <tt>nod3d10</tt>      | <tt>PROTON_NO_D3D10</tt>       | Disables DX10. |
