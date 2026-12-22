@@ -40,6 +40,8 @@
 - [Building](#building)
 - [Enabling](#enabling)
 - [Options](#options)
+- [Known Issues](#known-issues)
+	- [Hearthstone stuck at the opening box](#hearthstone-stuck-at-the-opening-box)
 - [Credits](#credits)
 	- [TKG (Etienne Juvigny)](#tkg-etienne-juvigny)
 	- [Guy1524 (Derek Lesho)](#guy1524-derek-lesho)
@@ -704,6 +706,21 @@ Without HIDRAW access, Wine retains its normal SDL fallback, which does not prov
 |                      | `PROTON_NO_MIDI_SYNTH`         | Disables the built-in MIDI synth, used for MIDI music when the host has no MIDI device or synth of its own. |
 |                      | `PROTON_MIDI_SOUNDFONT`        | Absolute path to an uncompressed `.sf2` sound font for the built-in MIDI synth. Defaults to the bundled GeneralUser GS. `.sf3` files aren't supported. |
 | `lowlatencylayer`    | `LOW_LATENCY_LAYER`            | Enables [low_latency_layer](https://github.com/Korthos-Software/low_latency_layer). |
+
+## Known Issues
+
+### Hearthstone stuck at the opening box
+
+On a new prefix, Hearthstone can stop at the opening box animation: the centre disk never appears or can't be clicked, and relaunching sometimes gets a little further. This is a bug in how the game runs under Proton. It happens whether the game is started from the official Battle.net client or from a third-party launcher such as openbattlenet, so the launcher isn't the cause, and it also happens with Valve's Proton (Experimental, 10 and 11). The deadlock is in the game's own startup code (described below), so there's no Proton-side fix yet, only the workaround.
+
+It happens while your account still has the yearly Standard set rotation intro pending. The intro blocks all dialogs while it waits for the startup popups to finish. If a Lucky Draw event popup comes up during that wait (more likely the longer the in-game message window stays open), it is blocked and never shows, and the intro waits forever.
+
+Workaround (needed once per account per yearly rotation):
+
+1. Relaunch until the centre disk appears and you can click it. Closing the in-game message window right away helps.
+2. On the Wild / Standard / Casual screen that follows, finish the whole walkthrough instead of quitting there.
+
+Finishing the walkthrough saves the intro as completed on your Blizzard account, so later launches and new prefixes go straight through. There is no prefix or `options.txt` setting that skips it, because the game only reads these settings from your account.
 
 ## Credits
 
