@@ -428,6 +428,10 @@ apply_all_in_dir() {
     echo "WINE: -HOTFIX- Use a coarse monotonic clock for Black Ops III"
     apply_patch "../patches/wine-hotfixes/pending/ntdll-use-coarse-monotonic-clock-for-bo3.patch"
 
+    # Call of Duty: broken audio (Modern Warfare remasters) and speed-ups (also Infinite Warfare) when one CPU's TSC is out of sync
+    echo "WINE: -HOTFIX- Keep some Call of Duty games off CPUs with an unsynced TSC"
+    apply_patch "../patches/wine-hotfixes/pending/ntdll-avoid-cpus-with-an-unsynced-tsc-for-call-of-duty.patch"
+
     echo "WINE: -HOTFIX- Support SHA-256 certificate hash properties for MTA"
     apply_patch "../patches/wine-hotfixes/mta-certificate/0001-crypt32-support-sha256-certificate-properties.patch"
 

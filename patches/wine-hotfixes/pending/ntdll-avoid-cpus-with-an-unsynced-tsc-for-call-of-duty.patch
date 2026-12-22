@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BobTheBot988 <197279563+BobTheBot988@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 23:00:00 +0100
+Subject: [PATCH] HACK: ntdll: Keep some Call of Duty games off CPUs with an
+ unsynced TSC.
+
+The firmware of some Ryzen laptops starts the TSC of one CPU seconds apart
+from the others. The kernel notices at boot ("Measured ... cycles TSC warp
+between CPUs"), marks the TSC unstable and uses the HPET instead. That does
+not help a program that executes RDTSC itself.
+
+When Call of Duty: Modern Warfare 2 Campaign Remastered can run on such a
+CPU, its audio is all NaN during gameplay, which is heard as loud white
+noise, and the game speeds up at random. Making Wine's own clocks coarse
+(WINE_COARSE_MONOTONIC_CLOCK=1) does not help. Keeping the game off that CPU
+fixes it. The campaign of Modern Warfare Remastered has broken audio on the
+same machine, and Infinite Warfare runs at about twice its speed. The same
+fix works for both.
+
+At process start, compare the TSC of all CPUs, and hide the ones that are
+more than 100 us apart from the majority, with the mechanism that
+WINE_CPU_TOPOLOGY uses. Nothing is done when the kernel's clocksource is the
+TSC, because the kernel has checked it then.
+
+The games are matched by their executable names, because Modern Warfare 2
+Campaign Remastered is started by Battle.net and has no Steam app ID.
+
+WINE_AVOID_UNSYNCED_TSC_CPUS=1 enables it for any game,
+WINE_AVOID_UNSYNCED_TSC_CPUS=0 disables it. WINE_CPU_TOPOLOGY takes
+precedence.
+
+https://bugs.winehq.org/show_bug.cgi?id=55206 describes the same fault with
+Modern Warfare Remastered.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -179,7 +179,7 @@
+  * clocksource (patches/proton/0001), and calibrates it against this counter. There the coarse
+  * counter would make QPC and wait deadlines disagree and degrade the calibration, and the
+  * precise clock is a cheap vDSO read anyway, so only use it on other clocksources. */
+-static BOOL kernel_clocksource_is_tsc(void)
++BOOL kernel_clocksource_is_tsc(void)
+ {
+     char buf[16] = {0};
+     int fd = open( "/sys/devices/system/clocksource/clocksource0/current_clocksource", O_RDONLY );
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -37,6 +37,9 @@
+ #include <sys/time.h>
+ #include <time.h>
+ #include <dirent.h>
++#ifdef __linux__
++# include <sched.h>
++#endif
+ #ifdef HAVE_SYS_PARAM_H
+ # include <sys/param.h>
+ #endif
+@@ -855,6 +858,140 @@
+ #endif
+ }
+ 
++#if defined(__linux__) && (defined(__i386__) || defined(__x86_64__))
++
++struct tsc_sample
++{
++    ULONGLONG tsc;
++    ULONGLONG ns;
++};
++
++/* read the TSC of a given CPU together with the kernel's monotonic clock */
++static BOOL sample_cpu_tsc( unsigned int cpu, struct tsc_sample *sample )
++{
++    static const unsigned int attempts = 16;  /* readings per CPU, not the number of CPUs */
++    ULONGLONG start, end, best = ~(ULONGLONG)0;
++    struct timespec ts;
++    unsigned int i, low, high;
++    cpu_set_t set;
++
++    CPU_ZERO( &set );
++    CPU_SET( cpu, &set );
++    if (sched_setaffinity( 0, sizeof(set), &set )) return FALSE;
++
++    /* keep the read with the shortest window, the others may have been interrupted */
++    for (i = 0; i < attempts; i++)
++    {
++        if (clock_gettime( CLOCK_MONOTONIC_RAW, &ts )) return FALSE;
++        start = ts.tv_sec * (ULONGLONG)1000000000 + ts.tv_nsec;
++        __asm__ __volatile__( "lfence; rdtsc; lfence" : "=a" (low), "=d" (high) );
++        if (clock_gettime( CLOCK_MONOTONIC_RAW, &ts )) return FALSE;
++        end = ts.tv_sec * (ULONGLONG)1000000000 + ts.tv_nsec;
++        if (end - start >= best) continue;
++        best = end - start;
++        sample->tsc = ((ULONGLONG)high << 32) | low;
++        sample->ns = start + best / 2;
++    }
++    return TRUE;
++}
++
++static BOOL needs_synced_tsc(void)
++{
++    static const char * const names[] =
++    {
++        "MW2CR.exe",         /* Call of Duty: Modern Warfare 2 Campaign Remastered */
++        "h1_sp64_ship.exe",  /* Call of Duty: Modern Warfare Remastered, campaign */
++        "iw7_ship.exe",      /* Call of Duty: Infinite Warfare */
++    };
++    const char *env_str, *name, *p;
++    unsigned int i;
++
++    if ((env_str = getenv( "WINE_AVOID_UNSYNCED_TSC_CPUS" ))) return atoi( env_str ) != 0;
++
++    if (main_argc < 2) return FALSE;
++    for (name = p = main_argv[1]; *p; p++) if (*p == '\\' || *p == '/') name = p + 1;
++    for (i = 0; i < ARRAY_SIZE(names); i++) if (!strcasecmp( name, names[i] )) return TRUE;
++    return FALSE;
++}
++
++/* The firmware of some laptops starts the TSC of one CPU seconds apart from the others. The
++ * kernel notices and stops using the TSC, but a game that executes RDTSC itself sees the time
++ * jump whenever one of its threads moves to or from that CPU. Hide such CPUs from the process,
++ * the same way WINE_CPU_TOPOLOGY does. */
++static void avoid_unsynced_tsc_cpus(void)
++{
++    static const LONGLONG max_skew = 100000;  /* ns, far above the error of the measurement */
++    struct tsc_sample samples[MAXIMUM_PROCESSORS], last;
++    ULONG_PTR siblings[MAXIMUM_PROCESSORS];
++    LONGLONG skew[MAXIMUM_PROCESSORS];
++    unsigned int i, j, n, count = 0, best = 0, best_count = 0, cpus[MAXIMUM_PROCESSORS];
++    double cycles_per_ns;
++    cpu_set_t old_set;
++    char name[MAX_PATH];
++    BOOL ret;
++
++    if (!needs_synced_tsc()) return;
++    if (kernel_clocksource_is_tsc()) return;  /* the kernel checked that they are in sync */
++    if (sched_getaffinity( 0, sizeof(old_set), &old_set )) return;
++
++    /* Check every CPU that can be used, not only the inherited affinity: the parent process may
++     * hide some of them already, but its mapping is not inherited. */
++    for (i = 0; i < MAXIMUM_PROCESSORS; i++) if (sample_cpu_tsc( i, &samples[count] )) cpus[count++] = i;
++    /* read the first CPU again at the end, to get the frequency of the TSC */
++    ret = count && sample_cpu_tsc( cpus[0], &last );
++    sched_setaffinity( 0, sizeof(old_set), &old_set );
++    if (count < 3) return;  /* no majority to tell which one is wrong */
++    if (!ret || last.ns <= samples[0].ns || last.tsc <= samples[0].tsc) return;
++
++    cycles_per_ns = (double)(last.tsc - samples[0].tsc) / (last.ns - samples[0].ns);
++    for (i = 0; i < count; i++)
++        skew[i] = (LONGLONG)(samples[i].tsc - samples[0].tsc) / cycles_per_ns
++                  - (LONGLONG)(samples[i].ns - samples[0].ns);
++
++    /* find the largest group of CPUs that agree with each other */
++    for (i = 0; i < count; i++)
++    {
++        for (j = n = 0; j < count; j++) if (llabs( skew[i] - skew[j] ) <= max_skew) n++;
++        if (n > best_count)
++        {
++            best = i;
++            best_count = n;
++        }
++    }
++    if (best_count == count || best_count * 2 <= count) return;
++
++    for (i = n = 0; i < count; i++)
++    {
++        if (llabs( skew[i] - skew[best] ) > max_skew)
++        {
++            ERR( "HACK: not using CPU %u, its TSC is %d us apart from the others.\n",
++                 cpus[i], (int)((skew[i] - skew[best]) / 1000) );
++            continue;
++        }
++        snprintf( name, sizeof(name), "/sys/devices/system/cpu/cpu%u/topology/thread_siblings", cpus[i] );
++        siblings[n] = 0;
++        sysfs_parse_bitmap( name, &siblings[n] );
++        cpu_override.mapping.host_cpu_id[n] = cpus[i];
++        cpu_override.siblings_mask[n] = (ULONG_PTR)1 << n;
++        for (j = 0; j < n; j++)
++        {
++            if (!(siblings[j] & siblings[n])) continue;
++            cpu_override.siblings_mask[j] |= (ULONG_PTR)1 << n;
++            cpu_override.siblings_mask[n] |= (ULONG_PTR)1 << j;
++        }
++        n++;
++    }
++    cpu_override.mapping.cpu_count = n;
++}
++
++#else
++
++static void avoid_unsynced_tsc_cpus(void)
++{
++}
++
++#endif
++
+ void fill_cpu_override(void)
+ {
+     const char *env_override = getenv("WINE_CPU_TOPOLOGY");
+@@ -864,7 +1001,10 @@
+     char *s;
+ 
+     if (!env_override)
++    {
++        avoid_unsynced_tsc_cpus();
+         return;
++    }
+ 
+ #ifdef _SC_NPROCESSORS_ONLN
+     host_cpu_count = sysconf(_SC_NPROCESSORS_ONLN);
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -299,6 +299,7 @@
+                                              data_size_t *ret_len );
+ extern NTSTATUS system_time_precise( void *args );
+ extern void init_coarse_monotonic_clock(void);
++extern BOOL kernel_clocksource_is_tsc(void);
+ 
+ extern void *steamclient_handle_fault( LPCVOID addr, DWORD err );
+ extern void *anon_mmap_fixed( void *start, size_t size, int prot, int flags );
