@@ -57,6 +57,9 @@ apply_all_in_dir() {
     git clean -xdf
     # Warcraft I and II: borderless instead of a mode change (picture shifted on Wayland), no window hooks in DOSBox.
     apply_patch "../patches/cnc-ddraw/config-add-warcraft-1-and-2-settings-for-wine.patch"
+    # Diablo and Hellfire: their title screen and menus were white (never-drawn Storm dialogs), borderless as well.
+    apply_patch "../patches/cnc-ddraw/ddraw-keep-storm-dialogs-drawn-on-wine.patch"
+    apply_patch "../patches/cnc-ddraw/config-add-diablo-and-hellfire-settings-for-wine.patch"
     popd
 
     pushd openvr
