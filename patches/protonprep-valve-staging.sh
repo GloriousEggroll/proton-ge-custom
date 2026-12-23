@@ -1220,6 +1220,14 @@ apply_all_in_dir() {
     echo "WINE: -WAYLAND- win32u: don't call the IME driver with the user lock held"
     apply_patch "../patches/wine-hotfixes/pending/win32u-dont-call-the-ime-driver-with-the-user-lock-held.patch"
 
+    # Wine-Wayland: hang when a program changes the display mode while another thread creates or moves a window, found with #1146
+    echo "WINE: -WAYLAND- winewayland: don't look up monitors with the output mutex held"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-dont-look-up-monitors-with-the-output-mutex-held.patch"
+
+    # Crash (looks like a freeze) when a program changes an emulated display mode while another thread presents a window, found with #1146
+    echo "WINE: -PENDING- win32u: lock a scaled surface while its target is replaced"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-lock-a-scaled-surface-while-its-target-is-replaced.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests

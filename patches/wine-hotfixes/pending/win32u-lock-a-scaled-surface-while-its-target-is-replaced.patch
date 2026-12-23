@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Wed, 23 Dec 2026 16:55:00 -0500
+Subject: [PATCH] win32u: lock a scaled surface while its target is replaced
+
+In an emulated display mode, or with DPI scaling, a window draws in a
+scaled surface, and each flush copies the changed part to a target
+surface of the driver. When the display mode changes and the window keeps
+its size, scaled_surface_set_target() gives the scaled surface a new
+target and releases the old one.
+
+It did that without a lock. Any thread that goes idle flushes the
+surfaces of all windows of the process, so another thread could still be
+copying to or presenting the old target. Its pixels were unmapped under
+that thread: an access violation in the unix code, and as the thread kept
+its locks, the program looked frozen.
+
+Take the lock of the scaled surface, which flushes hold as well, and
+release the old target afterwards. The border is painted with the lock
+held, in the same lock order as a flush.
+
+A test program that switches between two emulated modes while other
+threads paint and flush crashed in every run on X11, with GE-Proton11-14
+and 11-19, Proton 10 and Experimental. Upstream has the same code.
+---
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -834,17 +834,23 @@
+ static void scaled_surface_set_target( struct scaled_surface *surface, struct window_surface *target, UINT dpi_to,
+                                        const RECT *contents )
+ {
+-    BOOL changed = surface->target_surface != target || !EqualRect( &surface->contents, contents );
++    struct window_surface *previous;
+     RECT border[4];
++    BOOL changed;
+     HDC hdc;
+     UINT i;
+ 
+-    if (surface->target_surface) window_surface_release( surface->target_surface );
+-    window_surface_add_ref( (surface->target_surface = target) );
++    window_surface_add_ref( target );
++
++    /* another thread may be flushing the surface to its previous target */
++    window_surface_lock( &surface->header );
++    previous = surface->target_surface;
++    changed = previous != target || !EqualRect( &surface->contents, contents );
++    surface->target_surface = target;
+     surface->dpi_to = dpi_to;
+     surface->contents = *contents;
+ 
+-    if (!changed || IsRectEmpty( contents )) return;
++    if (!changed || IsRectEmpty( contents )) goto done;
+ 
+     /* Nothing in the window draws the border: paint it black, and mark it
+      * painted so that it is presented rather than left transparent. */
+@@ -867,6 +873,10 @@
+     }
+     window_surface_unlock( target );
+     if (hdc) NtGdiDeleteObjectApp( hdc );
++
++done:
++    window_surface_unlock( &surface->header );
++    if (previous) window_surface_release( previous );
+ }
+ 
+ static struct window_surface *scaled_surface_create( HWND hwnd, const RECT *surface_rect, UINT dpi_from, UINT dpi_to,
