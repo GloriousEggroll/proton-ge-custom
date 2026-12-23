@@ -1212,6 +1212,14 @@ apply_all_in_dir() {
     echo "WINE: -WAYLAND- winewayland: don't ask again and again to restore a window that can't be maximized"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-dont-ask-again-and-again-to-restore-a-window-that-cant-be-maximized.patch"
 
+    # Random freezes of programs with several window threads: icons were drawn with the user lock held, and a window surface flush in another thread can need that lock (#1146, reported and analyzed by SysOp-410)
+    echo "WINE: -PENDING- win32u: don't hold the user lock while drawing an icon"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-dont-hold-the-user-lock-while-drawing-an-icon.patch"
+
+    # Wine-Wayland: hang when a program switches the input context of a window while another thread moves one, found with #1146
+    echo "WINE: -WAYLAND- win32u: don't call the IME driver with the user lock held"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-dont-call-the-ime-driver-with-the-user-lock-held.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
