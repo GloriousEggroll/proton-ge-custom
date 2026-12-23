@@ -1228,6 +1228,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- win32u: lock a scaled surface while its target is replaced"
     apply_patch "../patches/wine-hotfixes/pending/win32u-lock-a-scaled-surface-while-its-target-is-replaced.patch"
 
+    # The wineserver looped forever and froze the whole prefix when a program used a window that was being destroyed in FindWindowEx() or SetWindowPos(), or listed windows at that moment, found with #1146
+    echo "WINE: -PENDING- server: don't walk the window list from a window that isn't in it"
+    apply_patch "../patches/wine-hotfixes/pending/server-dont-walk-the-window-list-from-a-window-that-isnt-in-it.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
