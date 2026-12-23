@@ -1204,9 +1204,9 @@ apply_all_in_dir() {
     echo "WINE: -WAYLAND- winewayland: add a switch for compositing owned windows of another process"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-add-a-switch-for-compositing-owned-windows-of-another-process.patch"
 
-    # X11 on labwc/Wayfire: wlroots' X window manager can leave the X focus on a Wine window after a focus offer to a destroyed window, and keys then keep going to the previous app (Battle.net login). Use input hint True instead of WM_TAKE_FOCUS there; WINE_USE_TAKE_FOCUS=0/1 overrides
-    echo "WINE: -PENDING- winex11: don't use WM_TAKE_FOCUS under wlroots' X window manager"
-    apply_patch "../patches/wine-hotfixes/pending/winex11-dont-use-wm-take-focus-under-wlroots-focus-offers.patch"
+    # X11 on labwc/Wayfire: wlroots' X window manager can leave the X focus on a Wine window after a focus offer to a destroyed window, and keys then keep going to the previous app (Battle.net login). Take the focus away and set it again in that case
+    echo "WINE: -PENDING- winex11: take the X focus again when wlroots left it on the window"
+    apply_patch "../patches/wine-hotfixes/pending/winex11-take-the-x-focus-again-when-wlroots-left-it-on-the-window.patch"
 
     # Wine-Wayland: endless maximize/restore loop of fixed-size windows on Hyprland, the screen flickered with several EVE Online clients (#1142, partly based on #1145 by Jeremy Attali)
     echo "WINE: -WAYLAND- winewayland: don't ask again and again to restore a window that can't be maximized"
