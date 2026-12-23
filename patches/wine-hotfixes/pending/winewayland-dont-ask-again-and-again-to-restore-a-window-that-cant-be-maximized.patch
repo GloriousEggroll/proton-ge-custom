@@ -1,0 +1,319 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Wed, 23 Dec 2026 01:34:06 -0500
+Subject: [PATCH] winewayland: Don't ask again and again to restore a window
+ that can't be maximized.
+
+Since "winewayland: Keep fixed-size windows at their size when a
+compositor maximizes them", every configure with the maximized state for
+such a window was answered with a request to restore it. On Hyprland
+that never ended: it sets the state for every window from when it is
+mapped, only to keep clients from drawing decorations, and takes the
+request for a toggle. A single 600x200 launcher window was maximized and
+restored thousands of times a second, and as a workspace has one
+fullscreen window at most, that also threw the other windows out of
+fullscreen: the screen flickered with several EVE Online clients.
+
+Recognise Hyprland by its own protocols, never send the request there,
+and only follow the size it gives the window. That needs some care:
+
+- Hyprland resizes a floating window to its size limits at every commit,
+  so the limits of a fixed-size window have to stay at the size that the
+  application gave it. With the size of the maximized window, it went
+  back and forth between the two once restored;
+- its answer to an earlier size of the window must not take back a size
+  that the application has set since;
+- the size in the opening configure is that of a tile, but the window is
+  going to float.
+
+The request that goes along with leaving fullscreen is a toggle as well,
+and left a borderless game maximized that went back to a window.
+
+Everywhere else, ask twice at most each time a compositor maximizes the
+window, so that one that keeps the state can't cause such a loop either.
+Not only once, as Umbriel can ignore a request that comes while the
+window opens.
+
+The limit for the requests is based on a patch by Jeremy Attali, who also
+found the cause:
+https://github.com/GloriousEggroll/proton-ge-custom/pull/1145
+
+Issue: https://github.com/GloriousEggroll/proton-ge-custom/issues/1142
+Co-authored-by: Jeremy Attali <contact@jtheoof.me>
+---
+--- a/dlls/winewayland.drv/wayland.c
++++ b/dlls/winewayland.drv/wayland.c
+@@ -615,6 +615,10 @@
+                                                       feedback);
+         }
+     }
++    else if (!strncmp(interface, "hyprland_", strlen("hyprland_")))
++    {
++        process_wayland.is_hyprland = TRUE;
++    }
+ }
+ 
+ static void registry_handle_global_remove(void *data, struct wl_registry *registry,
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -2308,6 +2308,7 @@
+ 
+         surface->requested_output = NULL;
+         surface->fullscreen_requested = FALSE;
++        surface->restore_requests = 0;
+         /* a WM_WAYLAND_MINIMIZE on its way finds no toplevel */
+         surface->minimize_posted = FALSE;
+         wayland_surface_end_leaving_fullscreen(surface);
+@@ -2769,6 +2770,81 @@
+     return TRUE;
+ }
+ 
++/**********************************************************************
++ *          wayland_surface_track_own_size
++ *
++ * Remembers which size the application gave its window, as opposed to one that
++ * came with a configure.
++ *
++ * Hyprland resizes a floating window to its size limits at every commit and
++ * sends the size back. The limits of a fixed-size window can thus only be its
++ * own size: with one that Hyprland chose, for a tile or while the window is
++ * maximized there, it went back and forth between the two once restored.
++ */
++void wayland_surface_track_own_size(struct wayland_surface *surface)
++{
++    SIZE size;
++
++    size.cx = surface->window.rect.right - surface->window.rect.left;
++    size.cy = surface->window.rect.bottom - surface->window.rect.top;
++
++    if (size.cx == surface->own_size.cx && size.cy == surface->own_size.cy) return;
++    if (size.cx == surface->configured_size.cx && size.cy == surface->configured_size.cy)
++    {
++        if (surface->window.resizeable) surface->own_size = size;
++        return;
++    }
++
++    /* only a size that Hyprland got as a limit can come back */
++    if (surface->toplevel_size_limits.min_width) surface->previous_own_size = surface->own_size;
++    else memset(&surface->previous_own_size, 0, sizeof(surface->previous_own_size));
++    surface->own_size = size;
++    memset(&surface->configured_size, 0, sizeof(surface->configured_size));
++}
++
++static BOOL wayland_surface_rect_has_size(struct wayland_surface *surface, const RECT *rect, SIZE size)
++{
++    int rect_width, rect_height, width, height;
++
++    wayland_surface_coords_from_window(surface, rect->right - rect->left, rect->bottom - rect->top,
++                                       &rect_width, &rect_height);
++    wayland_surface_coords_from_window(surface, size.cx, size.cy, &width, &height);
++    /* a scaled size also depends on the position of the window */
++    return abs(rect_width - width) <= 1 && abs(rect_height - height) <= 1;
++}
++
++/**********************************************************************
++ *          wayland_surface_check_configured_size
++ *
++ * Decides which size of a Hyprland configure is applied to a fixed-size window,
++ * before it is.
++ */
++void wayland_surface_check_configured_size(struct wayland_surface *surface, BOOL fixed_size)
++{
++    RECT *rect = &surface->processing.rect;
++
++    if (fixed_size && !surface->current.serial)
++    {
++        /* The size of a tile, from before Hyprland knows the size limits. The
++         * window is going to float. */
++        SetRectEmpty(rect);
++    }
++    else if (fixed_size && wayland_surface_rect_has_size(surface, rect, surface->own_size))
++    {
++        /* exactly the window's own size, not what scaling made of it */
++        SetRect(rect, 0, 0, surface->own_size.cx, surface->own_size.cy);
++    }
++    else if (fixed_size && wayland_surface_rect_has_size(surface, rect, surface->previous_own_size))
++    {
++        /* The answer to a size that the application has changed since, which
++         * would take that back. The one to the new size is still to come. */
++        SetRectEmpty(rect);
++        return;
++    }
++    if (!IsRectEmpty(rect))
++        memset(&surface->previous_own_size, 0, sizeof(surface->previous_own_size));
++}
++
+ static void wayland_surface_apply_toplevel_size_limits(struct wayland_surface *surface,
+                                                        int width, int height, BOOL cut_down)
+ {
+@@ -2795,6 +2871,10 @@
+      * stayed that small. */
+     else if (!cut_down)
+     {
++        if (process_wayland.is_hyprland &&
++            !wayland_surface_rect_has_size(surface, &surface->window.rect, surface->own_size))
++            wayland_surface_coords_from_window(surface, surface->own_size.cx, surface->own_size.cy,
++                                               &width, &height);
+         limits.min_width = limits.max_width = width;
+         limits.min_height = limits.max_height = height;
+     }
+@@ -4802,6 +4882,7 @@
+         surface->current = surface->requested;
+         memset(&surface->processing, 0, sizeof(surface->processing));
+         memset(&surface->requested, 0, sizeof(surface->requested));
++        memset(&surface->previous_own_size, 0, sizeof(surface->previous_own_size));
+         xdg_surface_ack_configure(surface->xdg_surface, surface->current.serial);
+ 
+         /* Acking a fullscreen configure from the requested state bypasses
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -344,6 +344,11 @@
+     LONG input_serial;
+     BOOL supports_win_scrgb;
+     BOOL supports_win_pq;
++    /* Hyprland sets the maximized state for every window from when it is
++     * mapped, whatever its size, to keep clients from drawing decorations. It
++     * takes both requests about the state for a toggle, and the configures
++     * that follow still have it. */
++    BOOL is_hyprland;
+ };
+ 
+ struct wayland_output_mode
+@@ -457,6 +462,7 @@
+     BOOL visible;
+     BOOL managed;
+     BOOL resizeable;
++    BOOL fixed_size; /* can't be maximized either */
+     BOOL minimized;
+ };
+ 
+@@ -567,6 +573,7 @@
+             enum zxdg_toplevel_decoration_v1_mode decoration_mode; /* the last one the compositor sent */
+             const struct wl_output *requested_output;
+             BOOL fullscreen_requested; /* we asked for the fullscreen state, the compositor did not choose it */
++            unsigned int restore_requests; /* sent since the compositor maximized a window that can't be */
+             BOOL minimize_posted; /* WM_WAYLAND_MINIMIZE is on its way, see wayland_surface_minimize() */
+             DWORD minimize_post_time; /* when it was posted, see wayland_minimize_overdue() */
+             /* we asked the compositor to leave the fullscreen state, see
+@@ -601,6 +608,9 @@
+     struct wl_list output_list;
+     struct wayland_surface_config pending, requested, processing, current;
+     struct wayland_toplevel_size_limits toplevel_size_limits;
++    /* only used on Hyprland, see wayland_surface_track_own_size() */
++    SIZE own_size, previous_own_size; /* the last ones the application set */
++    SIZE configured_size; /* the last one a configure set */
+     BOOL resizing;
+     UINT resize_edge; /* WMSZ_* for a resize initiated through WM_SYSCOMMAND */
+     /* TODO: We can remove this once FSHack is implemented in opengl and vulkan upstream for all drivers.
+@@ -672,6 +682,8 @@
+                                                 const struct wayland_surface_config *conf);
+ void wayland_surface_leave_fullscreen(struct wayland_surface *surface);
+ void wayland_surface_end_leaving_fullscreen(struct wayland_surface *surface);
++void wayland_surface_track_own_size(struct wayland_surface *surface);
++void wayland_surface_check_configured_size(struct wayland_surface *surface, BOOL fixed_size);
+ BOOL wayland_surface_config_is_compatible(struct wayland_surface_config *conf, RECT rect,
+                                           enum wayland_surface_config_state state);
+ void wayland_surface_update_toplevel_parent(struct wayland_surface *surface);
+--- a/dlls/winewayland.drv/window.c
++++ b/dlls/winewayland.drv/window.c
+@@ -609,6 +609,7 @@
+         conf->client_rect = conf->window_rect;
+ 
+     conf->resizeable = (style & WS_THICKFRAME) && !fullscreen;
++    conf->fixed_size = !(style & (WS_MAXIMIZEBOX | WS_THICKFRAME | WS_MAXIMIZE | WS_CHILD));
+     conf->state = window_state;
+     conf->managed = data->managed;
+ }
+@@ -893,6 +894,7 @@
+         surface->window.minimized = TRUE;
+     }
+     else wayland_win_data_get_config(data, &surface->window);
++    wayland_surface_track_own_size(surface);
+ 
+     /* If the window is a visible toplevel make it a wayland
+      * xdg_toplevel. Otherwise keep it role-less to avoid polluting the
+@@ -990,6 +992,12 @@
+          * again after the configure (Battle.net on Hyprland dropped out of
+          * fullscreen on the first toggle). Leave the compositor's choice alone. */
+         BOOL compositor_fullscreen = wayland_surface_has_compositor_fullscreen(surface);
++        /* Hyprland would maximize a window that can't be, or that enters or
++         * leaves fullscreen */
++        BOOL keep_maximized = process_wayland.is_hyprland &&
++                              (surface->window.fixed_size ||
++                               ((surface->window.state | surface->current.state) &
++                                WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN));
+ 
+         if (compositor_fullscreen)
+             TRACE("hwnd=%p keeping the fullscreen state the compositor chose\n", surface->hwnd);
+@@ -998,7 +1006,7 @@
+             (surface->current.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
+             !(surface->window.state & surface->current.state &
+               WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+-            !compositor_fullscreen)
++            !compositor_fullscreen && !keep_maximized)
+         {
+             xdg_toplevel_unset_maximized(surface->xdg_toplevel);
+         }
+@@ -1995,17 +2003,40 @@
+      * we set their minimum and maximum size to their size: the Guild Wars 2
+      * launcher then became a blank screen-sized window. Unless the
+      * application maximized the window itself, keep its size and ask the
+-     * compositor to restore it. */
++     * compositor to restore it. It may keep the state, so only ask twice each
++     * time: Umbriel can ignore a request that comes while the window opens.
++     *
++     * On Hyprland the state says nothing, see is_hyprland, and asking it to
++     * restore such a window went on forever: every request maximized or
++     * restored the window, and ended the fullscreen state of the others on its
++     * workspace. Only the size counts there, as for a tiled window. */
+     style = NtUserGetWindowLongW(hwnd, GWL_STYLE);
+-    if ((surface->processing.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED) &&
+-        !(surface->processing.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN) &&
+-        !(style & (WS_MAXIMIZEBOX | WS_THICKFRAME | WS_MAXIMIZE | WS_CHILD)) &&
+-        surface->xdg_toplevel)
+-    {
+-        TRACE("hwnd=%p can't be maximized, asking the compositor to restore it\n", hwnd);
+-        surface->processing.state &= ~WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
+-        SetRectEmpty(&surface->processing.rect);
+-        xdg_toplevel_unset_maximized(surface->xdg_toplevel);
++    if (wayland_surface_is_toplevel(surface))
++    {
++        BOOL fixed_size = !(style & (WS_MAXIMIZEBOX | WS_THICKFRAME | WS_MAXIMIZE | WS_CHILD)) &&
++                          !(surface->processing.state & WAYLAND_SURFACE_CONFIG_STATE_FULLSCREEN);
++
++        if (process_wayland.is_hyprland)
++        {
++            if (fixed_size) surface->processing.state &= ~WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
++            wayland_surface_check_configured_size(surface, fixed_size);
++        }
++        else if (!(surface->processing.state & WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED))
++        {
++            surface->restore_requests = 0;
++        }
++        else if (fixed_size)
++        {
++            surface->processing.state &= ~WAYLAND_SURFACE_CONFIG_STATE_MAXIMIZED;
++            SetRectEmpty(&surface->processing.rect);
++            if (surface->restore_requests < 2)
++            {
++                TRACE("hwnd=%p can't be maximized, asking the compositor to restore it\n", hwnd);
++                xdg_toplevel_unset_maximized(surface->xdg_toplevel);
++                surface->restore_requests++;
++            }
++            else TRACE("hwnd=%p can't be maximized, keeping its size\n", hwnd);
++        }
+     }
+ 
+     state = surface->processing.state;
+@@ -2088,6 +2119,11 @@
+ 
+     flags |= SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOMOVE;
+     if (window_width == 0 || window_height == 0) flags |= SWP_NOSIZE;
++    if (!(flags & SWP_NOSIZE))
++    {
++        surface->configured_size.cx = window_width;
++        surface->configured_size.cy = window_height;
++    }
+     SetRect(&rect, 0, 0, window_width, window_height);
+     OffsetRect(&rect, data->rects.window.left, data->rects.window.top);
+     if (!IsRectEmpty(&rect)) rect = window_rect_from_visible(&data->rects, rect);

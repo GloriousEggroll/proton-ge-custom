@@ -1208,6 +1208,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- winex11: don't use WM_TAKE_FOCUS under wlroots' X window manager"
     apply_patch "../patches/wine-hotfixes/pending/winex11-dont-use-wm-take-focus-under-wlroots-focus-offers.patch"
 
+    # Wine-Wayland: endless maximize/restore loop of fixed-size windows on Hyprland, the screen flickered with several EVE Online clients (#1142, partly based on #1145 by Jeremy Attali)
+    echo "WINE: -WAYLAND- winewayland: don't ask again and again to restore a window that can't be maximized"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-dont-ask-again-and-again-to-restore-a-window-that-cant-be-maximized.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
