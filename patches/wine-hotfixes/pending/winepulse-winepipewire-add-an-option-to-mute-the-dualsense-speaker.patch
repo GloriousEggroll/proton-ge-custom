@@ -1,0 +1,397 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Wed, 23 Dec 2026 17:27:00 -0500
+Subject: [PATCH] winepulse, winepipewire: add an option to mute the DualSense
+ speaker
+
+Games can play sounds on the speaker of a DualSense, and some have no
+setting to turn that off (reported for Silent Hill 2 in #1148).
+
+PROTON_DUALSENSE_SPEAKER=0 mutes the speaker of a DualSense or DualSense
+Edge. Haptics and headphones plugged into the controller keep playing.
+Nothing changes when the variable isn't set.
+
+Bluetooth: leave the speaker part out while no headphones are plugged in.
+Only haptics reports are sent then, which also need less airtime.
+
+USB: silence the data as the game hands it over, that is the first two
+channels of the four-channel endpoint and everything that goes to the
+speaker sink, and don't select the internal speaker through HID. The jack
+state comes from the ALSA control that follows it since Linux 6.18. Older
+kernels don't report it, so there headphones in a wired controller are
+muted as well.
+---
+--- a/dlls/winepipewire.drv/bluetooth.c
++++ b/dlls/winepipewire.drv/bluetooth.c
+@@ -516,6 +516,15 @@ static void bt_dualsense_update_jack(struct bt_dualsense_mixer *mixer)
+     }
+ }
+ 
++/* PROTON_DUALSENSE_SPEAKER=0 mutes the speaker of a DualSense or DualSense
++ * Edge. Haptics and headphones plugged into the controller keep playing. */
++BOOL dualsense_speaker_muted(void)
++{
++    const char *env = getenv("PROTON_DUALSENSE_SPEAKER");
++
++    return env && env[0] == '0' && !env[1];
++}
++
+ static BOOL bt_dualsense_encode_speaker(struct bt_dualsense_mixer *mixer,
+         const int16_t (*src)[4], BYTE *out)
+ {
+@@ -580,6 +589,12 @@ static void bt_dualsense_send_chunk(struct bt_dualsense_mixer *mixer, const int1
+             ++mixer->spk_idle_chunks;
+         speaker = mixer->spk_idle_chunks < 16;
+     }
++    if (speaker)
++    {
++        bt_dualsense_update_jack(mixer);
++        if (!mixer->headphones && dualsense_speaker_muted())
++            speaker = FALSE;
++    }
+ 
+     /* Keep sending a few silent chunks so the actuators settle, then stop
+      * until the game plays haptics again. */
+@@ -591,12 +606,8 @@ static void bt_dualsense_send_chunk(struct bt_dualsense_mixer *mixer, const int1
+     if (!silent)
+         mixer->silent_chunks = 0;
+ 
+-    if (speaker)
+-    {
+-        bt_dualsense_update_jack(mixer);
+-        if (!bt_dualsense_encode_speaker(mixer, pcm, report + 144))
+-            speaker = FALSE;
+-    }
++    if (speaker && !bt_dualsense_encode_speaker(mixer, pcm, report + 144))
++        speaker = FALSE;
+ 
+     if (speaker)
+     {
+--- a/dlls/winepipewire.drv/bluetooth.h
++++ b/dlls/winepipewire.drv/bluetooth.h
+@@ -41,6 +41,7 @@ extern unsigned int bt_hidraw_signature(void);
+ extern void bt_latch_windows_names(void);
+ extern BOOL bt_windows_audio_mode(void);
+ extern BOOL bt_use_windows_names(void);
++extern BOOL dualsense_speaker_muted(void);
+ extern BOOL bt_is_device(const char *device);
+ extern HRESULT bt_is_format_supported(const char *device, EDataFlow flow, const WAVEFORMATEX *fmt);
+ 
+--- a/dlls/winepipewire.drv/pipewire.c
++++ b/dlls/winepipewire.drv/pipewire.c
+@@ -58,8 +58,12 @@
+ #include <fcntl.h>
+ #include <errno.h>
+ #include <dirent.h>
++#include <sys/ioctl.h>
+ #include <sys/random.h>
+ #include <sys/resource.h>
++#ifdef __linux__
++#include <sound/asound.h>
++#endif
+ 
+ /* The SPA headers use VLAs, which the Wine build turns into errors. */
+ #pragma GCC diagnostic push
+@@ -250,6 +254,9 @@ struct pipewire_stream
+     BOOL haptic;                /* four channels to the DualSense hardware node */
+     BOOL speaker_selected;      /* the USB speaker route was set */
+     UINT64 speaker_retry_ns;    /* next attempt after a failed selection */
++    BOOL mute_speaker;          /* PROTON_DUALSENSE_SPEAKER=0 */
++    UINT32 muted_channels;      /* render thread only, like the next one */
++    UINT64 mute_check_ns;
+     enum pw_stream_flags connect_flags;
+     struct list entry;          /* g_streams */
+     struct list period_entry;
+@@ -4160,6 +4167,7 @@ static NTSTATUS pipewire_create_stream_pw(void *args)
+     stream->dataflow = params->flow;
+     stream->target = route.target;
+     stream->sony = route.sony;
++    stream->mute_speaker = stream->sony && stream->dataflow == eRender && dualsense_speaker_muted();
+     for (i = 0; i < ARRAY_SIZE(stream->vol); ++i)
+         stream->vol[i] = 1.f;
+ 
+@@ -5253,6 +5261,75 @@ static BOOL sony_haptic_prepare(struct pipewire_stream *stream, BYTE *buffer, UI
+     return TRUE;
+ }
+ 
++/* Since Linux 6.18 this ALSA control follows the headphone jack of a wired
++ * DualSense. */
++static BOOL sony_headphones_plugged(int card)
++{
++    BOOL plugged = FALSE;
++#ifdef __linux__
++    struct snd_ctl_elem_value value;
++    char path[32];
++    int fd;
++
++    snprintf(path, sizeof(path), "/dev/snd/controlC%d", card);
++    if (card < 0 || (fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)) == -1)
++        return FALSE;
++    memset(&value, 0, sizeof(value));
++    value.id.iface = SNDRV_CTL_ELEM_IFACE_CARD;
++    strcpy((char *)value.id.name, "Headphone Jack");
++    plugged = ioctl(fd, SNDRV_CTL_IOCTL_ELEM_READ, &value) != -1 && value.value.integer.value[0];
++    close(fd);
++#endif
++    return plugged;
++}
++
++/* The speaker plays the first two channels of the four-channel hardware node,
++ * and all channels sent to the speaker sink.  Called without the loop lock,
++ * which never nests with device_lists_mutex. */
++static void sony_update_muted_channels(struct pipewire_stream *stream)
++{
++    BOOL dualsense = FALSE, speaker_sink = FALSE;
++    struct pw_phys_device *dev;
++    struct timespec ts;
++    int card = -1;
++    UINT64 now;
++
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    now = (UINT64)ts.tv_sec * 1000000000 + ts.tv_nsec;
++    if (now < stream->mute_check_ns)
++        return;
++    stream->mute_check_ns = now + 250000000;
++
++    pthread_mutex_lock(&device_lists_mutex);
++    if ((dev = find_device(eRender, stream->device)))
++    {
++        dualsense = dev->sony_usb && !sony_is_dualshock(dev);
++        speaker_sink = !stream->haptic && sony_is_speaker_sink(dev);
++        card = dev->alsa_card;
++    }
++    pthread_mutex_unlock(&device_lists_mutex);
++
++    if (!dev)
++        return;
++    if (!dualsense || sony_headphones_plugged(card))
++        stream->muted_channels = 0;
++    else if (speaker_sink)
++        stream->muted_channels = stream->info.channels;
++    else
++        stream->muted_channels = stream->haptic ? 2 : 0;
++}
++
++static void sony_mute_speaker(struct pipewire_stream *stream, BYTE *buffer, UINT32 frames)
++{
++    UINT32 size = stream->muted_channels * spa_format_bytes(stream->info.format), i;
++
++    if (size == stream->frame_size)
++        silence_buffer(stream->info.format, buffer, frames * size);
++    else if (size)
++        for (i = 0; i < frames; i++)
++            memset(buffer + i * stream->frame_size, 0, size);
++}
++
+ static NTSTATUS pipewire_release_render_buffer_pw(void *args)
+ {
+     struct release_render_buffer_params *params = args;
+@@ -5261,6 +5338,9 @@ static NTSTATUS pipewire_release_render_buffer_pw(void *args)
+     UINT32 written_bytes;
+     BYTE *buffer;
+ 
++    if (stream->mute_speaker)
++        sony_update_muted_channels(stream);
++
+     pw_thread_loop_lock(pw_loop_global);
+     if (!stream->locked || !params->written_frames)
+     {
+@@ -5289,6 +5369,8 @@ static NTSTATUS pipewire_release_render_buffer_pw(void *args)
+     written_bytes = params->written_frames * stream->frame_size;
+     if (params->flags & AUDCLNT_BUFFERFLAGS_SILENT)
+         silence_buffer(stream->info.format, buffer, written_bytes);
++    else if (stream->mute_speaker)
++        sony_mute_speaker(stream, buffer, params->written_frames);
+     else if (stream->haptic)
+         select_speaker = sony_haptic_prepare(stream, buffer, params->written_frames);
+ 
+--- a/dlls/winepulse.drv/pulse.c
++++ b/dlls/winepulse.drv/pulse.c
+@@ -171,6 +171,10 @@ struct pulse_stream
+     pa_usec_t sony_speaker_signal_time;
+     pa_usec_t sony_actuator_signal_time;
+     BOOL speaker_route_selected;
++    /* PROTON_DUALSENSE_SPEAKER=0 on a wired controller. */
++    BOOL mute_speaker;
++    UINT32 muted_channels;
++    pa_usec_t mute_check_time;
+ };
+ 
+ static void pulse_write(struct pulse_stream *stream);
+@@ -1619,6 +1623,15 @@ static BOOL use_dualsense_split_audio(void)
+     return (env && env[0] == '1' && !env[1]) || use_death_stranding_controller_effects();
+ }
+ 
++/* PROTON_DUALSENSE_SPEAKER=0 mutes the speaker of a DualSense or DualSense
++ * Edge. Haptics and headphones plugged into the controller keep playing. */
++static BOOL dualsense_speaker_muted(void)
++{
++    const char *env = getenv("PROTON_DUALSENSE_SPEAKER");
++
++    return env && env[0] == '0' && !env[1];
++}
++
+ static char *make_pipewire_dualsense_haptic_path(const char *target)
+ {
+     static const char prefix[] = "pipewire:NODE=";
+@@ -3928,7 +3941,7 @@ static BOOL pulse_select_dualsense_usb_speaker(void)
+     BOOL found = FALSE, selected = FALSE;
+     int fd;
+ 
+-    if (!use_pipewire_dualsense_haptic_target())
++    if (!use_pipewire_dualsense_haptic_target() || dualsense_speaker_muted())
+         return FALSE;
+ 
+     for (i = 0; i < 64; ++i)
+@@ -4405,6 +4418,12 @@ static void bt_dualsense_send_chunk(struct bt_dualsense_mixer *mixer, const int1
+             ++mixer->spk_idle_chunks;
+         speaker = mixer->spk_idle_chunks < 16;
+     }
++    if (speaker)
++    {
++        bt_dualsense_update_jack(mixer);
++        if (!mixer->headphones && dualsense_speaker_muted())
++            speaker = FALSE;
++    }
+ 
+     /* Keep sending a few silent chunks so the actuators settle, then stop
+      * until the game plays haptics again. */
+@@ -4416,12 +4435,8 @@ static void bt_dualsense_send_chunk(struct bt_dualsense_mixer *mixer, const int1
+     if (!silent)
+         mixer->silent_chunks = 0;
+ 
+-    if (speaker)
+-    {
+-        bt_dualsense_update_jack(mixer);
+-        if (!bt_dualsense_encode_speaker(mixer, pcm, report + 144))
+-            speaker = FALSE;
+-    }
++    if (speaker && !bt_dualsense_encode_speaker(mixer, pcm, report + 144))
++        speaker = FALSE;
+ 
+     if (speaker)
+     {
+@@ -5659,7 +5674,7 @@ static void pulse_haptic_write(struct pulse_stream *stream)
+     /* Automatic mode can be selected after winebus initialized the HID, so
+      * retain and route AUX1 here when no private speaker stream owns it. */
+     raw_speaker = use_pipewire_dualsense_haptic_target() && !split_speaker &&
+-            stream->ss.channels >= 2;
++            !stream->mute_speaker && stream->ss.channels >= 2;
+     if (stream->ss.format == PA_SAMPLE_FLOAT32LE)
+     {
+         const float *float_src = (const float *)src;
+@@ -5891,6 +5906,8 @@ static NTSTATUS pulse_create_stream(void *args)
+                 debugstr_a(connect_device), stream->ss.channels);
+         dualsense_mono_candidate = TRUE;
+     }
++    stream->mute_speaker = ((haptic_candidate && !bt_haptics) || dualsense_mono_candidate) &&
++            dualsense_speaker_muted();
+ 
+     if (bt_dualshock4_path)
+     {
+@@ -5974,7 +5991,7 @@ static NTSTATUS pulse_create_stream(void *args)
+             }
+         }
+         stream->device = strdup(connect_device);
+-        if (haptic_candidate && !bt_haptics && use_dualsense_split_audio() &&
++        if (haptic_candidate && !bt_haptics && !stream->mute_speaker && use_dualsense_split_audio() &&
+                 !use_death_stranding_controller_effects() && haptic_alsa_path &&
+                 stream->ss.format == PA_SAMPLE_FLOAT32LE)
+         {
+@@ -7064,6 +7081,87 @@ static void pulse_wrap_buffer(struct pulse_stream *stream, BYTE *buffer, UINT32
+     }
+ }
+ 
++/* Since Linux 6.18 this control follows the headphone jack of a wired DualSense. */
++static BOOL dualsense_headphones_plugged(int card)
++{
++    snd_ctl_elem_value_t *value;
++    BOOL plugged = FALSE;
++    char name[32];
++    snd_ctl_t *ctl;
++
++    /* alsa-lib prints an error each time it can't open a card. */
++    snprintf(name, sizeof(name), "/dev/snd/controlC%d", card);
++    if (card < 0 || access(name, R_OK))
++        return FALSE;
++    snprintf(name, sizeof(name), "hw:%d", card);
++    if (snd_ctl_open(&ctl, name, SND_CTL_NONBLOCK | SND_CTL_READONLY) < 0)
++        return FALSE;
++    snd_ctl_elem_value_alloca(&value);
++    snd_ctl_elem_value_set_interface(value, SND_CTL_ELEM_IFACE_CARD);
++    snd_ctl_elem_value_set_name(value, "Headphone Jack");
++    if (snd_ctl_elem_read(ctl, value) >= 0)
++        plugged = snd_ctl_elem_value_get_boolean(value, 0);
++    snd_ctl_close(ctl);
++    return plugged;
++}
++
++/* The speaker plays the first two channels of a wired DualSense's four-channel
++ * endpoint, and all channels sent to its speaker sink. */
++static void pulse_update_muted_channels(struct pulse_stream *stream)
++{
++    BOOL found = FALSE, dualsense = FALSE, speaker_sink = FALSE;
++    PhysDevice *dev;
++    int card = -1;
++
++    g_phys_lock();
++    LIST_FOR_EACH_ENTRY(dev, &g_phys_speakers, PhysDevice, entry)
++    {
++        /* Haptics streams move between controllers, see
++         * pulse_route_sony_effect_to_active_controller(). */
++        if (pulse_stream_haptic(stream) && stream->sony_controller_container_valid)
++            found = IsEqualGUID(&dev->container_id, &stream->sony_controller_container_id);
++        else
++            found = pulse_device_matches(dev, stream->device);
++        if (!found)
++            continue;
++
++        dualsense = is_dualsense_audio_device(dev) && !is_dualshock_audio_device(dev);
++        speaker_sink = !pulse_stream_haptic(stream) && is_dualsense_speaker_sink(dev);
++        card = dev->alsa_card;
++        break;
++    }
++    g_phys_unlock();
++
++    if (!found)
++        return;
++    if (!dualsense || dualsense_headphones_plugged(card))
++        stream->muted_channels = 0;
++    else if (speaker_sink)
++        stream->muted_channels = stream->ss.channels;
++    else
++        stream->muted_channels = is_dualsense_haptic_format(stream) ? 2 : 0;
++}
++
++static void pulse_mute_dualsense_speaker(struct pulse_stream *stream, BYTE *buffer, UINT32 frames)
++{
++    SIZE_T frame_size = pa_frame_size(&stream->ss), size;
++    pa_usec_t now = pa_rtclock_now();
++    UINT32 i;
++
++    if (now >= stream->mute_check_time)
++    {
++        pulse_update_muted_channels(stream);
++        stream->mute_check_time = now + 250000;
++    }
++
++    size = stream->muted_channels * pa_sample_size(&stream->ss);
++    if (size == frame_size)
++        silence_buffer(stream->ss.format, buffer, frames * frame_size);
++    else if (size)
++        for (i = 0; i < frames; ++i)
++            memset(buffer + i * frame_size, 0, size);
++}
++
+ static NTSTATUS pulse_release_render_buffer(void *args)
+ {
+     struct release_render_buffer_params *params = args;
+@@ -7096,6 +7194,8 @@ static NTSTATUS pulse_release_render_buffer(void *args)
+     written_bytes = params->written_frames * pa_frame_size(&stream->ss);
+     if (params->flags & AUDCLNT_BUFFERFLAGS_SILENT)
+         silence_buffer(stream->ss.format, buffer, written_bytes);
++    else if (stream->mute_speaker)
++        pulse_mute_dualsense_speaker(stream, buffer, params->written_frames);
+ 
+     /* Keep controller-speaker delivery on the application's render cadence.
+      * The raw actuator PCM may temporarily report no writable frames, but it

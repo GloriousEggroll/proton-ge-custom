@@ -1232,6 +1232,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- server: don't walk the window list from a window that isn't in it"
     apply_patch "../patches/wine-hotfixes/pending/server-dont-walk-the-window-list-from-a-window-that-isnt-in-it.patch"
 
+    # DualSense: PROTON_DUALSENSE_SPEAKER=0 mutes the controller's speaker over USB and Bluetooth, haptics and plugged-in headphones keep playing (#1148)
+    echo "WINE: -PENDING- winepulse, winepipewire: add an option to mute the DualSense speaker"
+    apply_patch "../patches/wine-hotfixes/pending/winepulse-winepipewire-add-an-option-to-mute-the-dualsense-speaker.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
