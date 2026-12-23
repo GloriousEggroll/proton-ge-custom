@@ -25,6 +25,7 @@ from ctypes import CFUNCTYPE
 from ctypes import POINTER
 from ctypes import Structure
 from ctypes import addressof
+from ctypes import byref
 from ctypes import cast
 from ctypes import get_errno
 from ctypes import sizeof
@@ -32,6 +33,7 @@ from ctypes import c_int
 from ctypes import c_int64
 from ctypes import c_uint
 from ctypes import c_long
+from ctypes import c_ulong
 from ctypes import c_char_p
 from ctypes import c_void_p
 from ctypes import c_size_t
@@ -2485,6 +2487,42 @@ class Session:
 
         return app_config
 
+    def get_x11_window_manager(self):
+        """Returns the name of the window manager on the X server, None without one"""
+        try:
+            x11 = CDLL("libX11.so.6")
+        except OSError:
+            return None
+        x11.XOpenDisplay.restype = c_void_p
+        display = c_void_p(x11.XOpenDisplay(None))
+        if not display:
+            return None
+        # Xlib ends the process on an error otherwise.
+        ignore_errors = CFUNCTYPE(c_int, c_void_p, c_void_p)(lambda display, event: 0)
+        x11.XSetErrorHandler(ignore_errors)
+        x11.XDefaultRootWindow.restype = c_ulong
+        x11.XInternAtom.restype = c_ulong
+
+        def get_property(window, name, bits):
+            kind, count, remaining = c_ulong(), c_ulong(), c_ulong()
+            width, data, value = c_int(), c_void_p(), None
+            atom = c_ulong(x11.XInternAtom(display, name, 0))
+            x11.XGetWindowProperty(display, c_ulong(window), atom, c_long(0), c_long(64), 0, c_ulong(0),
+                                   byref(kind), byref(width), byref(count), byref(remaining), byref(data))
+            if data:
+                if count.value and width.value == bits:
+                    if bits == 32:
+                        value = cast(data, POINTER(c_ulong))[0]
+                    else:
+                        value = cast(data, c_char_p).value.decode(errors="replace")
+                x11.XFree(data)
+            return value
+
+        window = get_property(x11.XDefaultRootWindow(display), b"_NET_SUPPORTING_WM_CHECK", 32)
+        name = get_property(window, b"_NET_WM_NAME", 8) if window else None
+        x11.XCloseDisplay(display)
+        return name
+
     def get_primary_monitor(self):
         try:
             result = subprocess.run(
@@ -2500,14 +2538,33 @@ class Session:
             print(f"Error: failed to run xrandr: {e}", file=sys.stderr)
             return None
 
+        output = primary = None
+        modes = {}
         for line in result.stdout.splitlines():
             # Example:
             # HDMI-A-1 connected primary 3840x2160+3840+0 ...
-            match = re.match(r"^(\S+)\s+connected\s+primary\b", line)
+            #    3840x2160     59.98*+
+            match = re.match(r"^(\S+)\s+connected\b(\s+primary\b)?", line)
             if match:
-                return match.group(1)
+                output = match.group(1)
+                if match.group(2):
+                    primary = output
+                continue
+            match = re.match(r"^\s+(\d+)x(\d+)\s.*?([\d.]+)\*", line)
+            if match:
+                modes[output] = (round(float(match.group(3))), int(match.group(1)) * int(match.group(2)))
 
-        return None
+        # xwayland-satellite, which runs the X11 programs on Niri, has no primary monitor to tell. It marks the
+        # monitor where an X11 window last had the focus, usually where Steam was when the game started. A game
+        # that a window rule opens on a faster monitor would be limited to the refresh rate of the slower one.
+        rate, pixels = modes.get(primary, (0, 0))
+        faster = [name for name in modes if modes[name][0] > rate and modes[name][1] >= pixels]
+        if primary and faster and self.get_x11_window_manager() == "xwayland-satellite":
+            best = max(faster, key=modes.get)
+            log("Using " + best + " as the primary monitor, " + primary + " is slower and only has the X11 focus.")
+            return best
+
+        return primary
 
     def init_session(self, update_prefix_files):
         self.env["WINEPREFIX"] = g_compatdata.prefix_dir
