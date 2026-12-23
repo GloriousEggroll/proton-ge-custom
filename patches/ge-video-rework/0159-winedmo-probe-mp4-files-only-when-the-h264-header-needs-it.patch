@@ -1,0 +1,172 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] winedmo: Probe MP4 files only when the H.264 header needs it.
+
+"winedmo: probe codec-aligned H.264 display dimensions" runs
+avformat_find_stream_info() on every MP4 file with H.264 video whose width
+and height are multiples of 16. It is there for files like Grandia's
+mov01.mp4: the container gives the coded size, 1920x1088, and only the
+sequence parameter set says that 8 lines of it are cropped. But 1280x720,
+2560x1440 and 3840x2160 are multiples of 16 too. Every such file is probed,
+which decodes several frames and changes nothing: a 1280x720 file takes
+17 ms to open here instead of 0.3 ms.
+
+KID A MNESIA Exhibition depends on that time (GE issue 1134). It opens the
+1280x720 video of a projector room 16 times within one frame, on four
+threads, and every open that finishes shuts down the source of the one
+before. In the reporter's log each open spends 12 to 19 ms in the probe, so
+the opens go on for about 50 ms. The game has built a topology from one of
+the first sources by then and starts it when it is already shut down, and
+the room stays dark. Its 1920x1080 and 1534x1534 videos are not probed and
+take 0 to 1 ms at the same place. They did not fail in any of the logs.
+
+Read the sequence parameter set from the avcC box, and do not probe when it
+has the size of the container and crops nothing. Everything else is probed
+as before: a cropped picture, another size, no or more than one sequence
+parameter set, a scaling matrix, and data that can not be parsed.
+---
+ dlls/winedmo/unix_demuxer.c    |   4 +-
+ dlls/winedmo/unix_media_type.c | 106 ++++++++++++++++++++++++++++++++++
+ dlls/winedmo/unix_private.h    |   1 +
+ 3 files changed, 110 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/winedmo/unix_demuxer.c b/dlls/winedmo/unix_demuxer.c
+--- a/dlls/winedmo/unix_demuxer.c
++++ b/dlls/winedmo/unix_demuxer.c
+@@ -422,7 +422,9 @@
+             continue;
+         if (par->width <= 0 || par->height <= 0)
+             continue;
+-        if (!(par->width & 15) && !(par->height & 15))
++        /* Probing decodes several frames. That takes longer than everything else that is done to
++         * open the file, so do it only if it may give other dimensions. */
++        if (!(par->width & 15) && !(par->height & 15) && !h264_sps_confirms_dimensions( par ))
+         {
+             TRACE( "Probing codec-aligned H.264 dimensions %dx%d.\n", par->width, par->height );
+             return TRUE;
+diff --git a/dlls/winedmo/unix_media_type.c b/dlls/winedmo/unix_media_type.c
+--- a/dlls/winedmo/unix_media_type.c
++++ b/dlls/winedmo/unix_media_type.c
+@@ -368,6 +368,112 @@
+     return FALSE;
+ }
+ 
++/* Unsigned Exp-Golomb code. */
++static BOOL bitreader_read_ue( struct bitreader *reader, UINT32 *value )
++{
++    UINT32 bit = 0, zeros = 0;
++
++    while (bitreader_read( reader, 1, &bit ) && !bit) zeros++;
++    if (!bit || zeros > 31 || !bitreader_read( reader, zeros, value ))
++        return FALSE;
++
++    *value += (1u << zeros) - 1;
++    return TRUE;
++}
++
++static BOOL bitreader_skip_ue( struct bitreader *reader, UINT32 count )
++{
++    UINT32 value;
++
++    while (count--)
++    {
++        if (!bitreader_read_ue( reader, &value ))
++            return FALSE;
++    }
++
++    return TRUE;
++}
++
++/* Check if the sequence parameter set in the avcC box of an MP4 file has the dimensions of the
++ * container and crops nothing. FALSE means that decoding the stream may give other dimensions. */
++BOOL h264_sps_confirms_dimensions( const AVCodecParameters *params )
++{
++    UINT32 i, size, profile, value, width, height, zeros = 0;
++    const BYTE *data = params->extradata;
++    struct bitreader reader = {0};
++    BYTE sps[128];
++
++    if (!data || params->extradata_size < 9 || data[0] != 1 /* configurationVersion */
++            || (data[5] & 0x1f) != 1 /* numOfSequenceParameterSets */)
++        return FALSE;
++
++    size = (data[6] << 8) | data[7];
++    data += 8;
++    if (size > (UINT32)params->extradata_size - 8 || (data[0] & 0x1f) != 7 /* nal_unit_type */)
++        return FALSE;
++
++    /* Drop the emulation prevention bytes. */
++    for (i = 1; i < size && reader.bit_size < sizeof(sps) * 8; ++i)
++    {
++        if (zeros >= 2 && data[i] == 3)
++        {
++            zeros = 0;
++            continue;
++        }
++        zeros = data[i] ? 0 : zeros + 1;
++        sps[reader.bit_size / 8] = data[i];
++        reader.bit_size += 8;
++    }
++    reader.data = sps;
++
++    if (!bitreader_read( &reader, 8, &profile )
++            || !bitreader_skip( &reader, 16 ) /* constraint flags, level_idc */
++            || !bitreader_skip_ue( &reader, 1 ) /* seq_parameter_set_id */)
++        return FALSE;
++
++    switch (profile)
++    {
++    case 44: case 83: case 86: case 100: case 110: case 118: case 122:
++    case 128: case 134: case 135: case 138: case 139: case 244:
++        if (!bitreader_read_ue( &reader, &value ) /* chroma_format_idc */
++                || (value == 3 && !bitreader_skip( &reader, 1 )) /* separate_colour_plane_flag */
++                || !bitreader_skip_ue( &reader, 2 ) /* bit_depth_luma_minus8, bit_depth_chroma_minus8 */
++                || !bitreader_skip( &reader, 1 ) /* qpprime_y_zero_transform_bypass_flag */
++                || !bitreader_read( &reader, 1, &value ) /* seq_scaling_matrix_present_flag */
++                || value)
++            return FALSE;
++        break;
++    }
++
++    if (!bitreader_skip_ue( &reader, 1 ) /* log2_max_frame_num_minus4 */
++            || !bitreader_read_ue( &reader, &value ) /* pic_order_cnt_type */)
++        return FALSE;
++    if (value == 0 && !bitreader_skip_ue( &reader, 1 ) /* log2_max_pic_order_cnt_lsb_minus4 */)
++        return FALSE;
++    if (value == 1 && (!bitreader_skip( &reader, 1 ) /* delta_pic_order_always_zero_flag */
++            || !bitreader_skip_ue( &reader, 2 ) /* offset_for_non_ref_pic, offset_for_top_to_bottom_field */
++            || !bitreader_read_ue( &reader, &value ) /* num_ref_frames_in_pic_order_cnt_cycle */
++            || !bitreader_skip_ue( &reader, value ) /* offset_for_ref_frame */))
++        return FALSE;
++
++    if (!bitreader_skip_ue( &reader, 1 ) /* max_num_ref_frames */
++            || !bitreader_skip( &reader, 1 ) /* gaps_in_frame_num_value_allowed_flag */
++            || !bitreader_read_ue( &reader, &width ) /* pic_width_in_mbs_minus1 */
++            || !bitreader_read_ue( &reader, &height ) /* pic_height_in_map_units_minus1 */
++            || !bitreader_read( &reader, 1, &value ) /* frame_mbs_only_flag */
++            || (!value && !bitreader_skip( &reader, 1 )) /* mb_adaptive_frame_field_flag */)
++        return FALSE;
++    width = (width + 1) * 16;
++    height = (height + 1) * (value ? 16 : 32);
++
++    if (!bitreader_skip( &reader, 1 ) /* direct_8x8_inference_flag */
++            || !bitreader_read( &reader, 1, &value ) /* frame_cropping_flag */
++            || value)
++        return FALSE;
++
++    return width == params->width && height == params->height;
++}
++
+ static void mf_video_format_init( const AVCodecParameters *params, MFVIDEOFORMAT *format, UINT32 format_size,
+                                   const AVRational *sar, const AVRational *fps, UINT32 align )
+ {
+diff --git a/dlls/winedmo/unix_private.h b/dlls/winedmo/unix_private.h
+--- a/dlls/winedmo/unix_private.h
++++ b/dlls/winedmo/unix_private.h
+@@ -83,6 +83,7 @@
+ /* unix_media_type.c */
+ extern NTSTATUS media_type_from_codec_params( const AVCodecParameters *params, const AVRational *sar, const AVRational *fps,
+                                               UINT32 align, struct media_type *media_type );
++extern BOOL h264_sps_confirms_dimensions( const AVCodecParameters *params );
+ 
+ /* unix_muxer.c */
+ extern NTSTATUS muxer_create( void * );
