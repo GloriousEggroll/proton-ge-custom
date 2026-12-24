@@ -1,0 +1,96 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] wineopenxr: Let other threads wait for the initialization.
+
+DXVK, vkd3d-proton and the application's OpenXR loader all go through
+wine_openxr_init_once(). The first call creates a test instance. A call
+from another thread did not wait for that:
+
+- It found no extension lists yet and failed. The application then saw no
+  OpenXR runtime (XR_ERROR_RUNTIME_UNAVAILABLE), or DXVK created its
+  Vulkan device without the extensions OpenXR needs.
+- Or it succeeded, and the application's own xrCreateInstance failed with
+  XR_ERROR_LIMIT_REACHED. The native loader allows one instance per
+  process, and the test instance still existed.
+
+Let one thread do the work and the others wait for its result. Give up
+after 15 seconds, once per process, and fail as before: a runtime can
+block the test instance until a headset is connected (WiVRn), and a
+waiting thread can hold the loader lock, which the initialization needs.
+
+Tested with Monado's simulated headset and a program that starts OpenXR
+while another thread creates a D3D12 device: 43 of 56 runs worked before,
+56 of 56 now. With the runtime frozen for six seconds the program now
+waits and then runs; it used to fail at once.
+
+https://github.com/GloriousEggroll/proton-ge-custom/issues/1169
+---
+--- a/openxr_loader.c
++++ b/openxr_loader.c
+@@ -381,25 +381,58 @@
+   return InitOnceExecuteOnce(&init_once, wine_openxr_unix_init, NULL, NULL);
+ }
+ 
+-static XrResult wine_openxr_init_once(void) {
+-  if (g_instance_extensions || g_device_extensions) {
+-    /* already done */
+-    return XR_SUCCESS;
+-  }
+-
++static BOOL wine_openxr_init(void) {
+   init_registry(INIT_FROM_QUERY);
+ 
+   if (!wine_openxr_unix_init_once()) {
+-    return XR_ERROR_INITIALIZATION_FAILED;
++    return FALSE;
+   }
+ 
+   if (!get_vulkan_extensions()) {
+-    return XR_ERROR_INITIALIZATION_FAILED;
++    return FALSE;
+   }
+ 
+   TRACE("g_device_extensions %s.\n", g_device_extensions);
+   __wine_set_unix_env(WINE_VULKAN_DEVICE_VARIABLE, g_device_extensions);
+-  return XR_SUCCESS;
++  return TRUE;
++}
++
++/* DXVK, vkd3d-proton and the application's OpenXR loader can all get here
++ * first, from different threads. One of them creates the test instance and the
++ * others wait for its result. The native loader allows only one instance per
++ * process, so the application must not get past the negotiation while the test
++ * instance exists.
++ *
++ * Don't wait forever: a runtime can block the test instance until a headset is
++ * connected, and a waiting thread may hold the loader lock, which the other one
++ * needs. Give up once per process and fail then. */
++static XrResult wine_openxr_init_once(void) {
++  static CONDITION_VARIABLE finished = CONDITION_VARIABLE_INIT;
++  static SRWLOCK lock = SRWLOCK_INIT;
++  static BOOL running, done, gave_up;
++  BOOL ret;
++
++  AcquireSRWLockExclusive(&lock);
++  while (running && !gave_up) {
++    if (!SleepConditionVariableSRW(&finished, &lock, 15000, 0)) {
++      WARN("Another thread is still initializing OpenXR, giving up.\n");
++      gave_up = TRUE;
++    }
++  }
++
++  if (!running && !done) {
++    running = TRUE;
++    ReleaseSRWLockExclusive(&lock);
++    ret = wine_openxr_init();
++    AcquireSRWLockExclusive(&lock);
++    done = ret;
++    running = FALSE;
++    WakeAllConditionVariable(&finished);
++  }
++  ret = done;
++  ReleaseSRWLockExclusive(&lock);
++
++  return ret ? XR_SUCCESS : XR_ERROR_INITIALIZATION_FAILED;
+ }
+ 
+ static int get_extensions(HKEY vr_key, char **ret_instance_extensions, char **ret_device_extensions,
