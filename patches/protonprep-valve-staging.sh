@@ -1288,6 +1288,10 @@ apply_all_in_dir() {
     echo "WINE: -SPATIAL AUDIO- mmdevapi: play static spatial audio objects on the right channels"
     apply_all_in_dir "../patches/wine-hotfixes/spatial-audio/"
 
+    # Tray icons: a property that Wine doesn't have was answered with an empty string, budgie-panel aborted on it
+    echo "WINE: -PENDING- win32u: return an error for SNI properties that don't exist"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-return-an-error-for-sni-properties-that-do-not-exist.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
