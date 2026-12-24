@@ -1,9 +1,22 @@
 #!/bin/bash
 
+# Stop at the first failed patch instead of producing a partial build.
+set -eo pipefail
+
 # patch functions
 apply_patch() {
     local patch_path="$1"
-    patch -Np1 < "$patch_path"
+    case "$patch_path" in
+        */game-patches/layered-overlay-*.patch|*/dxvk/layered-overlay-dxvk.patch|*/game-patches/ace-*) ;; # Generic Windows driver compatibility.
+        */pending/ddraw-*|*/pending/*winedmo*|*/pending/winemidisynth-*|*/pending/*-for-le-mans-ultimate.patch|*/pending/winebus-*|*/pending/xinput-*|*/pending/hidclass-*|*/pending/hid-*|*/pending/dinput-*|*/pending/winepulse-*|*/proton-ds5-haptic/*|*dualsense*|*dualshock*|*sony*|*/game-patches/*|*/discordrpc/*|*/d7vk/*|*/cnc-ddraw/*|*/openvr/*|*/wineopenxr/*|*/ge-video-rework/*)
+            echo "BLOODSTRIKE: omit $patch_path"; return 0 ;;
+        */dxvk/*black-desert*|*/dxvk/*assassins-creed*|*/dxvk/*starcraft2*|*/dxvk/*layered-overlay*|*/dxvk/*ffxiv*|*/dxvk/dxgi-keep-fullscreen-on-focus-loss.patch)
+            echo "BLOODSTRIKE: omit $patch_path"; return 0 ;;
+        *ntdll-use-coarse-monotonic-clock-for-bo3.patch|*winex11-keep-forza-background-windows-unmapped-on-wlroots.patch|*winebus-diablo-iv-dualsense-edge-identity.patch)
+            echo "BLOODSTRIKE: omit $patch_path"; return 0 ;;
+    esac
+    echo "BLOODSTRIKE: apply $patch_path"
+    patch --batch -Np1 < "$patch_path"
 }
 
 apply_all_in_dir() {
@@ -16,14 +29,14 @@ apply_all_in_dir() {
 ### (1) PREP SECTION ###
 
     # Wine-Mono is reset from its pinned release archive rather than a Git submodule.
-    bash ./patches/wine-mono/prepare.sh || exit 1
+    # Native Blood Strike build omits Mono and Xalia.
 
     pushd dxvk
     git reset --hard HEAD
     git clean -xdf
     # Some patches touch the dxbc-spirv subproject, so reset it too.
     git submodule foreach --recursive 'git reset --hard HEAD && git clean -xdf'
-    patch -Np1 < ../patches/dxvk/layered-overlay-dxvk.patch
+    apply_patch "../patches/dxvk/layered-overlay-dxvk.patch"
     # Keep child-rendering backpressure from repeatedly recreating launcher swapchains.
     apply_patch "../patches/dxvk/dxvk-preserve-swapchain-on-acquire-backpressure.patch"
     apply_patch "../patches/dxvk/dxgi-defer-initial-fullscreen-for-probe-swapchains.patch"
@@ -41,38 +54,16 @@ apply_all_in_dir() {
     apply_patch "../patches/dxvk/dxgi-auto-detect-hdr.patch"
     # StarCraft II: avoid GPU hangs with D3D9 constant buffer streaming on Navi 10 (#790, #845).
     apply_patch "../patches/dxvk/starcraft2-disable-constant-buffer-streaming-on-navi10.patch"
+    for xan_patch in cache-reads cache-tail trace compact; do
+        patch --batch -Np1 < "../bloodstrike/$xan_patch.patch"
+    done
     popd
 
-    pushd d7vk
-    git reset --hard HEAD
-    git clean -xdf
-    # Peggle Deluxe on widescreen monitors: top left 800x600 of the screen shown enlarged (#1056).
-    apply_patch "../patches/d7vk/d3d7-use-the-flip-chain-for-the-back-buffer-with-an-off-screen-render-target.patch"
-    # Gabriel Knight 3: the software cursor leaves trails in the main menu (Flip didn't swap the buffers).
-    apply_patch "../patches/d7vk/ddraw-swap-the-buffers-on-flip-with-an-emulated-front-buffer.patch"
-    popd
+    # d7vk is excluded from the Blood Strike distribution.
 
-    pushd cnc-ddraw
-    git reset --hard HEAD
-    git clean -xdf
-    # Warcraft I and II: borderless instead of a mode change (picture shifted on Wayland), no window hooks in DOSBox.
-    apply_patch "../patches/cnc-ddraw/config-add-warcraft-1-and-2-settings-for-wine.patch"
-    # Diablo and Hellfire: their title screen and menus were white (never-drawn Storm dialogs), borderless as well.
-    apply_patch "../patches/cnc-ddraw/ddraw-keep-storm-dialogs-drawn-on-wine.patch"
-    apply_patch "../patches/cnc-ddraw/config-add-diablo-and-hellfire-settings-for-wine.patch"
-    # Diablo and Hellfire: submenu items missing until hovered (Storm draws its controls only on an erase).
-    apply_patch "../patches/cnc-ddraw/ddraw-ask-storm-dialogs-for-an-erase-on-wine.patch"
-    # Diablo and Hellfire: small window and flickering menus after the intro, Battle.net screens included.
-    apply_patch "../patches/cnc-ddraw/ddraw-show-storm-dialogs-through-the-game-window-on-wine.patch"
-    # All cnc-ddraw games: renderer=auto uses Direct3D 9 (DXVK, Vulkan) instead of OpenGL.
-    apply_patch "../patches/cnc-ddraw/renderer-prefer-direct3d9-on-proton.patch"
-    popd
+    # cnc-ddraw is excluded from the Blood Strike distribution.
 
-    pushd openvr
-    git reset --hard HEAD
-    git clean -xdf
-    apply_patch "../patches/openvr/openvr-no-msvc-assumption.patch"
-    popd
+    # openvr is excluded from the Blood Strike distribution.
 
     pushd vkd3d-proton
     git reset --hard HEAD
@@ -89,17 +80,9 @@ apply_all_in_dir() {
     apply_all_in_dir "../patches/vkd3d-proton/"
     popd
 
-    pushd dxvk-nvapi
-    git reset --hard HEAD
-    git clean -xdf
-    popd
+    # dxvk-nvapi is excluded from the Blood Strike distribution.
 
-    pushd wineopenxr
-    git checkout .
-    git clean -xdf
-    echo "WINEOPENXR: patch wineopenxr so it can be built as part of wine"
-    apply_all_in_dir "../patches/wineopenxr/"
-    popd
+    # wineopenxr is excluded from the Blood Strike distribution.
 
     pushd vklayers/low_latency_layer
     git reset --hard HEAD
@@ -120,7 +103,7 @@ apply_all_in_dir() {
 
     # Ubisoft games stayed "Running" in Steam after quitting: https://github.com/ValveSoftware/Proton/pull/10356
     echo "STEAM_HELPER: close Ubisoft Connect after the game exits"
-    apply_all_in_dir "patches/steam_helper"
+    # Omit Ubisoft launcher session workarounds.
 
     git checkout -- \
         lsteamclient/Makefile.in \
@@ -135,15 +118,7 @@ apply_all_in_dir() {
         lsteamclient/winISteamInput.c
 
     echo "LSTEAMCLIENT: apply Steam Input and initialization fixes"
-    apply_all_in_dir "patches/lsteamclient"
-
-    git checkout -- \
-        vrclient_x64/json_converter.cpp \
-        vrclient_x64/unix_private.h \
-        vrclient_x64/unixlib.cpp
-
-    echo "VRCLIENT: apply build fixes"
-    apply_all_in_dir "patches/vrclient"
+    # Use Valve Steam Input without GE per-title controller fallback patches.
 
 ### (2) WINE PATCHING ###
 
@@ -166,8 +141,7 @@ apply_all_in_dir() {
     # Import and exclusion details: wine-hotfixes/wine-wayland/README.md
 
     echo "WINE: -WINEOPENXR- copy files into wine"
-    mkdir -p dlls/wineopenxr
-    cp -R ../wineopenxr/* dlls/wineopenxr/
+    # VR is excluded from this build.
 
     echo "WINE: -CUSTOM- ETAASH WINE-WAYLAND+ PATCHES"
     apply_all_in_dir "../patches/wine-hotfixes/wine-wayland/"
@@ -558,7 +532,7 @@ apply_all_in_dir() {
     # Separate OpenXR steam reliance
     # https://github.com/GloriousEggroll/proton-ge-custom/issues/214
     echo "WINE: -PENDING- add OpenXR patches"
-    apply_patch "../patches/wine-hotfixes/pending/0001-decouple-wineopenxr-from-steamvr-and-integrate-it-in.patch"
+    # No Wine OpenXR module is added.
 
     echo "WINE: -CUSTOM- Dynamically relocate .exes, improving compatibility with modding / hooking tools"
     apply_patch "../patches/wine-hotfixes/pending/0001-server-Dynamically-relocate-.exes-by-default-too.patch"

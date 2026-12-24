@@ -17,12 +17,12 @@ $(eval $(call rules-cmake,steam-overlay-wayland,i386,unix))
 $(eval $(call rules-cmake,steam-overlay-wayland,x86_64,unix))
 $(eval $(call rules-cmake,steam-overlay-wayland,aarch64,unix))
 
-$(OBJ)/.steam-overlay-wayland-post-source: dxvk-nvapi-source $(MAKEFILE_LIST)
+$(OBJ)/.steam-overlay-wayland-post-source: $(SRCDIR)/dxvk-nvapi/external/vkroots/vkroots.h $(SRCDIR)/dxvk-nvapi/external/Vulkan-Headers/include/vulkan/vulkan.h $(MAKEFILE_LIST)
 	mkdir -p $(STEAM_OVERLAY_WAYLAND_SRC)/external/vkroots \
 		$(STEAM_OVERLAY_WAYLAND_SRC)/external/Vulkan-Headers
-	cp -a $(DXVK_NVAPI_SRC)/external/vkroots/vkroots.h \
+	cp -a $(SRCDIR)/dxvk-nvapi/external/vkroots/vkroots.h \
 		$(STEAM_OVERLAY_WAYLAND_SRC)/external/vkroots/vkroots.h
-	rsync -arx $(DXVK_NVAPI_SRC)/external/Vulkan-Headers/include/ \
+	rsync -arx $(SRCDIR)/dxvk-nvapi/external/Vulkan-Headers/include/ \
 		$(STEAM_OVERLAY_WAYLAND_SRC)/external/Vulkan-Headers/include/
 	touch $@
 

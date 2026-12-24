@@ -1,0 +1,361 @@
+--- a/src/d3d11/d3d11_context.cpp
++++ b/src/d3d11/d3d11_context.cpp
+@@ -3,6 +3,8 @@
+ #include "d3d11_context.h"
+ #include "d3d11_context_def.h"
+ #include "d3d11_context_imm.h"
++
++#include "../dxvk/xan_trace.h"
+ 
+ namespace dxvk {
+ 
+@@ -973,6 +975,7 @@
+     const void*                             pSrcData,
+           UINT                              SrcRowPitch,
+           UINT                              SrcDepthPitch) {
++    xan::Timer timer(xan::Upload);
+     if (IsDeferred && unlikely(pDstBox != nullptr) && unlikely(!m_parent->GetOptions()->exposeDriverCommandLists)) {
+       // If called from a deferred context and native command list support is not
+       // exposed, we need to apply the destination box to the source pointer. This
+@@ -1015,6 +1018,7 @@
+           UINT                              SrcRowPitch,
+           UINT                              SrcDepthPitch,
+           UINT                              CopyFlags) {
++    xan::Timer timer(xan::Upload);
+     UpdateResource(pDstResource, DstSubresource, pDstBox,
+       pSrcData, SrcRowPitch, SrcDepthPitch, CopyFlags);
+   }
+@@ -2350,6 +2354,10 @@
+     }
+ 
+     if (BlendFactor != nullptr) {
++      if (!IsDeferred && !std::memcmp(m_state.om.blendFactor, BlendFactor, sizeof(FLOAT)*4)) {
++        xan::count(xan::BlendSkip);
++        return;
++      }
+       for (uint32_t i = 0; i < 4; i++)
+         m_state.om.blendFactor[i] = BlendFactor[i];
+ 
+@@ -2513,14 +2521,15 @@
+     for (uint32_t i = 0; i < NumViewports; i++) {
+       const D3D11_VIEWPORT& vp = m_state.rs.viewports[i];
+ 
+-      dirty |= vp.TopLeftX != pViewports[i].TopLeftX
+-            || vp.TopLeftY != pViewports[i].TopLeftY
+-            || vp.Width    != pViewports[i].Width
+-            || vp.Height   != pViewports[i].Height
+-            || vp.MinDepth != pViewports[i].MinDepth
+-            || vp.MaxDepth != pViewports[i].MaxDepth;
+-      
+-      m_state.rs.viewports[i] = pViewports[i];
++      // The state is six contiguous floats. Compare the full representation
++      // once, including signed zero, and avoid re-storing unchanged state.
++      static_assert(sizeof(vp) == 6 * sizeof(FLOAT));
++      if (std::memcmp(&vp, &pViewports[i], sizeof(vp))) {
++        m_state.rs.viewports[i] = pViewports[i];
++        dirty = true;
++      } else {
++        xan::count(xan::ViewSkip);
++      }
+     }
+ 
+     if (dirty)
+@@ -2545,12 +2554,13 @@
+        && pRects[i].right  >= pRects[i].left) {
+         const D3D11_RECT& sr = m_state.rs.scissors[i];
+ 
+-        dirty |= sr.top    != pRects[i].top
+-              || sr.left   != pRects[i].left
+-              || sr.bottom != pRects[i].bottom
+-              || sr.right  != pRects[i].right;
+-
+-        m_state.rs.scissors[i] = pRects[i];
++        static_assert(sizeof(sr) == 4 * sizeof(LONG));
++        if (std::memcmp(&sr, &pRects[i], sizeof(sr))) {
++          m_state.rs.scissors[i] = pRects[i];
++          dirty = true;
++        } else {
++          xan::count(xan::ScissorSkip);
++        }
+       }
+     }
+ 
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -9,6 +9,8 @@
+ constexpr static uint32_t MinFlushIntervalUs = 750;
+ constexpr static uint32_t IncFlushIntervalUs = 250;
+ constexpr static uint32_t MaxPendingSubmits  = 6;
++
++#include "../dxvk/xan_trace.h"
+ 
+ namespace dxvk {
+   
+@@ -289,6 +291,7 @@
+           D3D11_MAP                   MapType,
+           UINT                        MapFlags,
+           D3D11_MAPPED_SUBRESOURCE*   pMappedResource) {
++    xan::count(xan::MapCall);
+     D3D10DeviceLock lock = LockContext();
+ 
+     if (unlikely(!pResource))
+@@ -881,6 +884,7 @@
+           uint64_t                          SequenceNumber,
+           D3D11_MAP                         MapType,
+           UINT                              MapFlags) {
++    xan::Timer timer(xan::Resource);
+     // Determine access type to wait for based on map mode
+     DxvkAccess access = MapType == D3D11_MAP_READ
+       ? DxvkAccess::Write
+@@ -1083,6 +1087,7 @@
+           GpuFlushType                FlushType,
+           HANDLE                      hEvent,
+           BOOL                        Synchronize) {
++    xan::Timer timer(xan::Flush);
+     // Exit early if there's nothing to do
+     if (!GetPendingCsChunks() && !hEvent) {
+       if (Synchronize)
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include <d3d11_composition_vert.h>
+ #include <d3d11_composition_frag.h>
++
++#include "../dxvk/xan_trace.h"
+ 
+ namespace dxvk {
+ 
+@@ -275,6 +277,7 @@
+       return hr;
+     }
+ 
++    auto start = xan::enabled ? xan::now() : 0;
+     try {
+       hr = PresentImage(SyncInterval, pPresentParameters);
+     } catch (const DxvkError& e) {
+@@ -287,6 +290,8 @@
+     // applications using the semaphore may deadlock. This works because
+     // we do not increment the frame ID in those situations.
+     SyncFrameLatency();
++    if (xan::enabled)
++      xan::frame(this, start, hr, m_device->getStatCounters());
+     return hr;
+   }
+ 
+@@ -458,7 +463,10 @@
+     PresenterSync sync;
+     Rc<DxvkImage> backBuffer;
+ 
+-    VkResult status = m_presenter->acquireNextImage(sync, backBuffer);
++    VkResult status;
++    { xan::Timer timer(xan::Acquire);
++      status = m_presenter->acquireNextImage(sync, backBuffer);
++    }
+ 
+     if (status < 0)
+       return E_FAIL;
+@@ -711,6 +719,7 @@
+ 
+ 
+   void D3D11SwapChain::SyncFrameLatency() {
++    xan::Timer timer(xan::FrameWait);
+     // Wait for the sync event so that we respect the maximum frame latency
+     m_frameLatencySignal->wait(m_frameId - GetActualFrameLatency());
+ 
+--- a/src/dxvk/dxvk_cs.cpp
++++ b/src/dxvk/dxvk_cs.cpp
+@@ -1,4 +1,6 @@
+ #include "dxvk_cs.h"
++
++#include "../dxvk/xan_trace.h"
+ 
+ namespace dxvk {
+   
+@@ -18,6 +20,7 @@
+ 
+ 
+   void DxvkCsChunk::executeAll(DxvkContext* ctx) {
++    xan::Timer timer(xan::Chunk);
+     auto cmd = m_head;
+     
+     if (m_flags.test(DxvkCsChunkFlag::SingleUse)) {
+--- a/src/dxvk/dxvk_pipemanager.cpp
++++ b/src/dxvk/dxvk_pipemanager.cpp
+@@ -2,6 +2,8 @@
+ 
+ #include "dxvk_device.h"
+ #include "dxvk_pipemanager.h"
++
++#include "../dxvk/xan_trace.h"
+ 
+ namespace dxvk {
+   
+@@ -161,6 +163,7 @@
+           break;
+       }
+ 
++      xan::Timer timer(xan::Pipeline);
+       if (entry.pipelineLibrary) {
+         entry.pipelineLibrary->compilePipeline();
+       } else if (entry.graphicsPipeline) {
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -1,5 +1,7 @@
+ #include "dxvk_device.h"
+ #include "dxvk_queue.h"
++
++#include "../dxvk/xan_trace.h"
+ 
+ namespace dxvk {
+   
+@@ -154,10 +156,12 @@
+           m_callback(true);
+ 
+         if (entry.submit.cmdList != nullptr) {
++          xan::Timer timer(xan::Submit);
+           status = entry.submit.cmdList->submit(
+             m_semaphores, m_timelines);
+           entry.timelines = m_timelines;
+         } else if (entry.present.presenter != nullptr) {
++          xan::Timer timer(xan::QueuePresent);
+           status = entry.present.presenter->presentImage(entry.present.frameId,
+             entry.present.latencyFrameId, entry.present.rects.size(),
+             entry.present.rects.data());
+--- a/src/dxvk/dxvk_shader_cache.cpp
++++ b/src/dxvk/dxvk_shader_cache.cpp
+@@ -4,6 +4,8 @@
+ #include "dxvk_shader_cache.h"
+ 
+ #include "../util/util_time.h"
++
++#include "../dxvk/xan_trace.h"
+ 
+ namespace dxvk {
+ 
+@@ -30,6 +32,7 @@
+   Rc<DxvkIrShader> DxvkShaderCache::lookupShader(
+     const std::string&                name,
+     const DxvkIrShaderCreateInfo&     options) {
++    xan::Timer timer(xan::CacheRead);
+     if (!ensureStatus(Status::OpenReadWrite))
+       return nullptr;
+ 
+@@ -40,6 +43,7 @@
+     auto entry = m_lut.find(k);
+ 
+     if (entry == m_lut.end()) {
++      xan::count(xan::Miss);
+       if (Logger::logLevel() <= LogLevel::Debug)
+         Logger::debug(str::format("Shader cache miss: ", name));
+ 
+@@ -66,6 +70,7 @@
+       m_status.store(Status::OpenWriteOnly);
+     }
+ 
++    xan::count(shader ? xan::Hit : xan::Miss);
+     return shader;
+   }
+ 
+@@ -313,6 +318,7 @@
+ 
+ 
+   bool DxvkShaderCache::writeShaderToCache(DxvkIrShader& shader) {
++    xan::Timer timer(xan::CacheWrite);
+     auto entry = writeShaderBinary(m_binFile, shader);
+ 
+     if (!entry)
+--- /dev/null
++++ b/src/dxvk/xan_trace.h
+@@ -0,0 +1,91 @@
++#pragma once
++#include <atomic>
++#include <chrono>
++#include <charconv>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include "dxvk_stats.h"
++
++namespace dxvk::xan {
++  enum Slot { CacheRead, CacheWrite, Pipeline, Submit, QueuePresent, Acquire,
++              FrameWait, Flush, Resource, Chunk, Upload, Hit, Miss, MapCall,
++              BlendSkip, ViewSkip, ScissorSkip, Count };
++  inline const bool enabled = std::getenv("XAN_TRACE_DIR") != nullptr;
++  using Clock = std::chrono::steady_clock;
++  inline uint64_t now() {
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(
++      Clock::now().time_since_epoch()).count();
++  }
++  struct alignas(64) Metric {
++    std::atomic<uint64_t> calls{0}, ns{0};
++  };
++  inline Metric metrics[Count];
++  inline void count(Slot slot) {
++    if (enabled) metrics[slot].calls.fetch_add(1, std::memory_order_relaxed);
++  }
++  struct Timer {
++    Slot slot;
++    uint64_t start;
++    explicit Timer(Slot s) : slot(s), start(enabled ? now() : 0) { }
++    ~Timer() {
++      if (start) {
++        metrics[slot].ns.fetch_add(now()-start, std::memory_order_relaxed);
++        count(slot);
++      }
++    }
++  };
++  inline void frame(const void* chain, uint64_t begin, int32_t status, const DxvkStatCounters& stats) {
++    if (!enabled) return;
++    static std::mutex guard;
++    std::lock_guard<std::mutex> lock(guard);
++    static FILE* file = [] {
++      char path[1024];
++      int n=std::snprintf(path,sizeof(path),"%s\\frames-%lu.csv",std::getenv("XAN_TRACE_DIR"),
++        static_cast<unsigned long>(GetCurrentProcessId()));
++      if (n<=0 || size_t(n)>=sizeof(path)) return static_cast<FILE*>(nullptr);
++      FILE* f=std::fopen(path,"wb");
++      if (f) {
++        std::setvbuf(f,nullptr,_IOFBF,65536);
++        std::fputs("chain,start_ns,present_ns,status",f);
++        for (auto s: {"cache_read","cache_write","pipeline","submit","queue_present","acquire",
++                      "frame_wait","flush","resource","chunk","upload"})
++          std::fprintf(f,",%s_count,%s_ns",s,s);
++        std::fputs(",hits,misses,maps,blend_skips,viewport_skips,scissor_skips,draws,merged,dispatches,passes,barriers,tasks_done,tasks_total,cs_wait_us,gpu_wait_us,submits\n",f);
++      }
++      return f;
++    }();
++    if (!file) return;
++    static unsigned serial=0;
++    if (serial >= 180000) return;
++    // Keep swapchain addresses local. One contiguous write per frame.
++    static const void* ids[16] = {};
++    unsigned id=0;
++    while (id<16 && ids[id] && ids[id]!=chain) ++id;
++    if (id<16) ids[id]=chain;
++    char row[2048];
++    char* out=row;
++    auto field = [&] (auto value) {
++      if (out > row+sizeof(row)-24) return;
++      if (out!=row) *out++=',';
++      out=std::to_chars(out,out+21,value).ptr;
++    };
++    field(id+1);
++    field(begin);
++    field(now()-begin);
++    field(status);
++    for (int i=0;i<Count;i++) {
++      field(metrics[i].calls.load(std::memory_order_relaxed));
++      if (i<Hit) field(metrics[i].ns.load(std::memory_order_relaxed));
++    }
++    using C=DxvkStatCounter;
++    for (C c:{C::CmdDrawCalls,C::CmdDrawsMerged,C::CmdDispatchCalls,C::CmdRenderPassCount,
++              C::CmdBarrierCount,C::PipeTasksDone,C::PipeTasksTotal,C::CsSyncTicks,C::GpuSyncTicks,C::QueueSubmitCount})
++      field(stats.getCtr(c));
++    if (out >= row+sizeof(row)) return;
++    *out++='\n';
++    std::fwrite(row,1,out-row,file);
++    if (++serial%60==0 || serial==1) std::fflush(file);
++  }
++}

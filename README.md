@@ -1,3 +1,7 @@
+# xan!Proton for Blood Strike
+
+See the [xan!Proton build guide and compatibility notes](README.bloodstrike.md) for this branch. The upstream documentation follows.
+
 > [!Caution]
 >  **Myself (GloriousEggroll) and this project (GE-Proton) are not affiliated with any other websites related to GE-Proton. There is no existing website for GE-Proton other than this GitHub repository.**
 
