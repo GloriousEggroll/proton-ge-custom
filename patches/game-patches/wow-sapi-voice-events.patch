@@ -1,0 +1,574 @@
+diff --git a/dlls/sapi/tts.c b/dlls/sapi/tts.c
+index 11de8a7..5e193c1 100644
+--- a/dlls/sapi/tts.c
++++ b/dlls/sapi/tts.c
+@@ -61,9 +61,24 @@ struct speech_voice
+     ULONG last_stream_num;
+     HRESULT last_hr;
+     SPVPRIORITY priority;
++    ULONGLONG event_interest;
++    ULONGLONG queued_interest;
++    struct list events;
++    HANDLE notify_event;
++    ISpNotifySink *notify_sink;
++    HWND notify_hwnd;
++    UINT notify_msg;
++    WPARAM notify_wparam;
++    LPARAM notify_lparam;
+     CRITICAL_SECTION cs;
+ };
+ 
++struct voice_event
++{
++    struct list entry;
++    SPEVENT event;
++};
++
+ static inline struct speech_voice *impl_from_ISpeechVoice(ISpeechVoice *iface)
+ {
+     return CONTAINING_RECORD(iface, struct speech_voice, ISpeechVoice_iface);
+@@ -89,6 +104,10 @@ struct tts_engine_site
+     BOOL use_resampler;
+     IMFSample *out_sample;
+     IMFMediaBuffer *out_buf;
++    ULONGLONG audio_offset;
++    DWORD engine_bytes_per_sec;
++    DWORD output_bytes_per_sec;
++    WORD output_block_align;
+ };
+ 
+ static inline struct tts_engine_site *impl_from_ISpTTSEngineSite(ISpTTSEngineSite *iface)
+@@ -153,6 +172,118 @@ done:
+     return hr;
+ }
+ 
++static void clear_event(SPEVENT *event)
++{
++    switch (event->elParamType)
++    {
++    case SPET_LPARAM_IS_TOKEN:
++    case SPET_LPARAM_IS_OBJECT:
++        if (event->lParam) IUnknown_Release((IUnknown *)event->lParam);
++        break;
++    case SPET_LPARAM_IS_POINTER:
++    case SPET_LPARAM_IS_STRING:
++        CoTaskMemFree((void *)event->lParam);
++        break;
++    }
++    memset(event, 0, sizeof(*event));
++}
++
++static HRESULT copy_event(SPEVENT *dst, const SPEVENT *src)
++{
++    size_t size;
++
++    *dst = *src;
++
++    switch (src->elParamType)
++    {
++    case SPET_LPARAM_IS_UNDEFINED:
++        break;
++    case SPET_LPARAM_IS_TOKEN:
++    case SPET_LPARAM_IS_OBJECT:
++        if (src->lParam) IUnknown_AddRef((IUnknown *)src->lParam);
++        break;
++    case SPET_LPARAM_IS_POINTER:
++    case SPET_LPARAM_IS_STRING:
++        if (!src->lParam) break;
++        /* For SPET_LPARAM_IS_POINTER, wParam holds the size of the data. */
++        if (src->elParamType == SPET_LPARAM_IS_POINTER)
++            size = src->wParam;
++        else
++            size = (wcslen((const WCHAR *)src->lParam) + 1) * sizeof(WCHAR);
++        if (!(dst->lParam = (LPARAM)CoTaskMemAlloc(size)))
++            return E_OUTOFMEMORY;
++        memcpy((void *)dst->lParam, (const void *)src->lParam, size);
++        break;
++    default:
++        WARN("Invalid lParam type %u.\n", src->elParamType);
++        return E_INVALIDARG;
++    }
++
++    return S_OK;
++}
++
++static void free_events(struct speech_voice *voice)
++{
++    struct voice_event *entry, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE(entry, next, &voice->events, struct voice_event, entry)
++    {
++        list_remove(&entry->entry);
++        clear_event(&entry->event);
++        free(entry);
++    }
++}
++
++static void reset_notify(struct speech_voice *voice)
++{
++    if (voice->notify_event) CloseHandle(voice->notify_event);
++    if (voice->notify_sink) ISpNotifySink_Release(voice->notify_sink);
++    voice->notify_event = NULL;
++    voice->notify_sink = NULL;
++    voice->notify_hwnd = NULL;
++}
++
++static HRESULT queue_event(struct speech_voice *voice, const SPEVENT *event)
++{
++    ULONGLONG mask = (ULONGLONG)1 << event->eEventId;
++    struct voice_event *entry;
++    HRESULT hr = S_OK;
++
++    TRACE("(%p, %u, %lu, %s).\n", voice, event->eEventId, event->ulStreamNum,
++          wine_dbgstr_longlong(event->ullAudioStreamOffset));
++
++    EnterCriticalSection(&voice->cs);
++
++    if (!(voice->event_interest & mask))
++        goto done;
++
++    if (voice->queued_interest & mask)
++    {
++        if (!(entry = malloc(sizeof(*entry))))
++        {
++            hr = E_OUTOFMEMORY;
++            goto done;
++        }
++        if (FAILED(hr = copy_event(&entry->event, event)))
++        {
++            free(entry);
++            goto done;
++        }
++        list_add_tail(&voice->events, &entry->entry);
++    }
++
++    if (voice->notify_event)
++        SetEvent(voice->notify_event);
++    else if (voice->notify_sink)
++        ISpNotifySink_Notify(voice->notify_sink);
++    else if (voice->notify_hwnd)
++        PostMessageW(voice->notify_hwnd, voice->notify_msg, voice->notify_wparam, voice->notify_lparam);
++
++done:
++    LeaveCriticalSection(&voice->cs);
++    return hr;
++}
++
+ /* ISpeechVoice interface */
+ static HRESULT WINAPI speech_voice_QueryInterface(ISpeechVoice *iface, REFIID iid, void **obj)
+ {
+@@ -203,6 +334,8 @@ static ULONG WINAPI speech_voice_Release(ISpeechVoice *iface)
+         if (This->resampler) IMFTransform_Release(This->resampler);
+         if (This->engine_token) ISpObjectToken_Release(This->engine_token);
+         if (This->engine) ISpTTSEngine_Release(This->engine);
++        reset_notify(This);
++        free_events(This);
+         DeleteCriticalSection(&This->cs);
+ 
+         free(This);
+@@ -607,17 +740,38 @@ static ULONG WINAPI spvoice_Release(ISpVoice *iface)
+ 
+ static HRESULT WINAPI spvoice_SetNotifySink(ISpVoice *iface, ISpNotifySink *sink)
+ {
+-    FIXME("(%p, %p): stub.\n", iface, sink);
++    struct speech_voice *This = impl_from_ISpVoice(iface);
+ 
+-    return E_NOTIMPL;
++    TRACE("(%p, %p).\n", iface, sink);
++
++    EnterCriticalSection(&This->cs);
++    reset_notify(This);
++    if ((This->notify_sink = sink))
++        ISpNotifySink_AddRef(sink);
++    LeaveCriticalSection(&This->cs);
++
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI spvoice_SetNotifyWindowMessage(ISpVoice *iface, HWND hwnd, UINT msg,
+                                                      WPARAM wparam, LPARAM lparam)
+ {
+-    FIXME("(%p, %p, %u, %Ix, %Ix): stub.\n", iface, hwnd, msg, wparam, lparam);
++    struct speech_voice *This = impl_from_ISpVoice(iface);
+ 
+-    return E_NOTIMPL;
++    TRACE("(%p, %p, %u, %Ix, %Ix).\n", iface, hwnd, msg, wparam, lparam);
++
++    if (!IsWindow(hwnd))
++        return E_INVALIDARG;
++
++    EnterCriticalSection(&This->cs);
++    reset_notify(This);
++    This->notify_hwnd   = hwnd;
++    This->notify_msg    = msg;
++    This->notify_wparam = wparam;
++    This->notify_lparam = lparam;
++    LeaveCriticalSection(&This->cs);
++
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI spvoice_SetNotifyCallbackFunction(ISpVoice *iface, SPNOTIFYCALLBACK *callback,
+@@ -638,44 +792,116 @@ static HRESULT WINAPI spvoice_SetNotifyCallbackInterface(ISpVoice *iface, ISpNot
+ 
+ static HRESULT WINAPI spvoice_SetNotifyWin32Event(ISpVoice *iface)
+ {
+-    FIXME("(%p): stub.\n", iface);
++    struct speech_voice *This = impl_from_ISpVoice(iface);
++    HANDLE event;
+ 
+-    return E_NOTIMPL;
++    TRACE("(%p).\n", iface);
++
++    if (!(event = CreateEventW(NULL, FALSE, FALSE, NULL)))
++        return HRESULT_FROM_WIN32(GetLastError());
++
++    EnterCriticalSection(&This->cs);
++    reset_notify(This);
++    This->notify_event = event;
++    LeaveCriticalSection(&This->cs);
++
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI spvoice_WaitForNotifyEvent(ISpVoice *iface, DWORD milliseconds)
+ {
+-    FIXME("(%p, %ld): stub.\n", iface, milliseconds);
++    struct speech_voice *This = impl_from_ISpVoice(iface);
++    HANDLE event;
++    DWORD ret;
+ 
+-    return E_NOTIMPL;
++    TRACE("(%p, %ld).\n", iface, milliseconds);
++
++    EnterCriticalSection(&This->cs);
++    event = This->notify_event;
++    LeaveCriticalSection(&This->cs);
++
++    if (!event)
++        return SPERR_UNINITIALIZED;
++
++    ret = WaitForSingleObject(event, milliseconds);
++    if (ret == WAIT_OBJECT_0) return S_OK;
++    else if (ret == WAIT_TIMEOUT) return S_FALSE;
++    return HRESULT_FROM_WIN32(GetLastError());
+ }
+ 
+ static HANDLE WINAPI spvoice_GetNotifyEventHandle(ISpVoice *iface)
+ {
+-    FIXME("(%p): stub.\n", iface);
++    struct speech_voice *This = impl_from_ISpVoice(iface);
++    HANDLE event;
+ 
+-    return NULL;
++    TRACE("(%p).\n", iface);
++
++    EnterCriticalSection(&This->cs);
++    event = This->notify_event;
++    LeaveCriticalSection(&This->cs);
++
++    return event;
+ }
+ 
+ static HRESULT WINAPI spvoice_SetInterest(ISpVoice *iface, ULONGLONG event, ULONGLONG queued)
+ {
+-    FIXME("(%p, %s, %s): stub.\n", iface, wine_dbgstr_longlong(event), wine_dbgstr_longlong(queued));
++    struct speech_voice *This = impl_from_ISpVoice(iface);
+ 
+-    return E_NOTIMPL;
++    TRACE("(%p, %s, %s).\n", iface, wine_dbgstr_longlong(event), wine_dbgstr_longlong(queued));
++
++    if (queued & ~event)
++        return E_INVALIDARG;
++
++    EnterCriticalSection(&This->cs);
++    This->event_interest = event;
++    This->queued_interest = queued;
++    LeaveCriticalSection(&This->cs);
++
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI spvoice_GetEvents(ISpVoice *iface, ULONG count, SPEVENT *array, ULONG *fetched)
+ {
+-    FIXME("(%p, %lu, %p, %p): stub.\n", iface, count, array, fetched);
++    struct speech_voice *This = impl_from_ISpVoice(iface);
++    struct voice_event *entry;
++    struct list *head;
++    ULONG i = 0;
+ 
+-    return E_NOTIMPL;
++    TRACE("(%p, %lu, %p, %p).\n", iface, count, array, fetched);
++
++    if (!array)
++        return E_POINTER;
++
++    EnterCriticalSection(&This->cs);
++    while (i < count && (head = list_head(&This->events)))
++    {
++        entry = LIST_ENTRY(head, struct voice_event, entry);
++        list_remove(head);
++        array[i++] = entry->event;
++        free(entry);
++    }
++    LeaveCriticalSection(&This->cs);
++
++    if (fetched) *fetched = i;
++    return i == count ? S_OK : S_FALSE;
+ }
+ 
+ static HRESULT WINAPI spvoice_GetInfo(ISpVoice *iface, SPEVENTSOURCEINFO *info)
+ {
+-    FIXME("(%p, %p): stub.\n", iface, info);
++    struct speech_voice *This = impl_from_ISpVoice(iface);
+ 
+-    return E_NOTIMPL;
++    TRACE("(%p, %p).\n", iface, info);
++
++    if (!info)
++        return E_POINTER;
++
++    EnterCriticalSection(&This->cs);
++    info->ullEventInterest  = This->event_interest;
++    info->ullQueuedInterest = This->queued_interest;
++    info->ulCount           = list_count(&This->events);
++    LeaveCriticalSection(&This->cs);
++
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI spvoice_SetOutput(ISpVoice *iface, IUnknown *unk, BOOL allow_format_changes)
+@@ -905,8 +1131,8 @@ done:
+     return hr;
+ }
+ 
+-static HRESULT set_output_format(struct speech_voice *voice, GUID *fmtid, WAVEFORMATEX **engine_wfx,
+-                                 BOOL *use_resampler)
++static HRESULT set_output_format(struct speech_voice *voice, struct tts_engine_site *site, GUID *fmtid,
++                                 WAVEFORMATEX **engine_wfx)
+ {
+     GUID output_fmtid;
+     WAVEFORMATEX *output_wfx = NULL;
+@@ -923,7 +1149,7 @@ static HRESULT set_output_format(struct speech_voice *voice, GUID *fmtid, WAVEFO
+         goto done;
+     }
+ 
+-    *use_resampler = FALSE;
++    site->use_resampler = FALSE;
+ 
+     if (memcmp(output_wfx, *engine_wfx, sizeof(WAVEFORMATEX)) ||
+         memcmp(output_wfx + 1, *engine_wfx + 1, output_wfx->cbSize))
+@@ -933,13 +1159,18 @@ static HRESULT set_output_format(struct speech_voice *voice, GUID *fmtid, WAVEFO
+         {
+             hr = ISpAudio_SetFormat(audio, &SPDFID_WaveFormatEx, *engine_wfx);
+             if (hr == SPERR_UNSUPPORTED_FORMAT)
+-                *use_resampler = TRUE;
++                site->use_resampler = TRUE;
+         }
+         else
+-            *use_resampler = TRUE;
++            site->use_resampler = TRUE;
+ 
+-        if (*use_resampler)
++        if (site->use_resampler)
++        {
++            site->engine_bytes_per_sec = (*engine_wfx)->nAvgBytesPerSec;
++            site->output_bytes_per_sec = output_wfx->nAvgBytesPerSec;
++            site->output_block_align   = output_wfx->nBlockAlign;
+             hr = setup_resampler(voice, *engine_wfx, output_wfx);
++        }
+     }
+ 
+ done:
+@@ -948,6 +1179,18 @@ done:
+     return hr;
+ }
+ 
++static void queue_stream_event(struct tts_engine_site *site, SPEVENTENUM id)
++{
++    SPEVENT event = {0};
++
++    event.eEventId             = id;
++    event.elParamType          = SPET_LPARAM_IS_UNDEFINED;
++    event.ulStreamNum          = site->stream_num;
++    event.ullAudioStreamOffset = site->audio_offset;
++
++    queue_event(site->voice, &event);
++}
++
+ static void speak_proc(struct async_task *task)
+ {
+     struct speak_task *speak_task = (struct speak_task *)task;
+@@ -974,7 +1217,7 @@ static void speak_proc(struct async_task *task)
+         goto done;
+     }
+ 
+-    if (FAILED(hr = set_output_format(This, &fmtid, &wfx, &site->use_resampler)))
++    if (FAILED(hr = set_output_format(This, site, &fmtid, &wfx)))
+     {
+         LeaveCriticalSection(&This->cs);
+         ERR("failed setting output format: %#lx.\n", hr);
+@@ -988,6 +1231,8 @@ static void speak_proc(struct async_task *task)
+ 
+     LeaveCriticalSection(&This->cs);
+ 
++    queue_stream_event(site, SPEI_START_INPUT_STREAM);
++
+     hr = ISpTTSEngine_Speak(speak_task->engine, speak_task->flags, &fmtid, wfx, speak_task->frag_list, speak_task->site);
+     if (SUCCEEDED(hr))
+     {
+@@ -998,6 +1243,8 @@ static void speak_proc(struct async_task *task)
+     else
+         WARN("ISpTTSEngine_Speak failed: %#lx.\n", hr);
+ 
++    queue_stream_event(site, SPEI_END_INPUT_STREAM);
++
+ done:
+     if (audio)
+     {
+@@ -1496,18 +1743,62 @@ static ULONG WINAPI ttsenginesite_Release(ISpTTSEngineSite *iface)
+     return ref;
+ }
+ 
++static ULONGLONG engine_to_output_offset(struct tts_engine_site *This, ULONGLONG offset)
++{
++    if (!This->use_resampler || !This->engine_bytes_per_sec)
++        return offset;
++
++    offset = offset * This->output_bytes_per_sec / This->engine_bytes_per_sec;
++    offset -= offset % This->output_block_align;
++    /* The resampler holds back some audio, so don't point past what was written. */
++    return min(offset, This->audio_offset);
++}
++
+ static HRESULT WINAPI ttsenginesite_AddEvents(ISpTTSEngineSite *iface, const SPEVENT *events, ULONG count)
+ {
+-    FIXME("(%p, %p, %ld): stub.\n", iface, events, count);
++    struct tts_engine_site *This = impl_from_ISpTTSEngineSite(iface);
++    SPEVENT event;
++    HRESULT hr;
++    ULONG i;
++
++    TRACE("(%p, %p, %ld).\n", iface, events, count);
++
++    if (!events)
++        return E_POINTER;
++
++    for (i = 0; i < count; i++)
++    {
++        if (events[i].eEventId < SPEI_MIN_TTS || events[i].eEventId > SPEI_MAX_TTS)
++            return E_INVALIDARG;
++    }
++
++    for (i = 0; i < count; i++)
++    {
++        event = events[i];
++        event.ulStreamNum = This->stream_num;
++        event.ullAudioStreamOffset = engine_to_output_offset(This, event.ullAudioStreamOffset);
++
++        if (FAILED(hr = queue_event(This->voice, &event)))
++            return hr;
++    }
+ 
+     return S_OK;
+ }
+ 
+ static HRESULT WINAPI ttsenginesite_GetEventInterest(ISpTTSEngineSite *iface, ULONGLONG *interest)
+ {
+-    FIXME("(%p, %p): stub.\n", iface, interest);
++    struct tts_engine_site *This = impl_from_ISpTTSEngineSite(iface);
+ 
+-    return E_NOTIMPL;
++    TRACE("(%p, %p).\n", iface, interest);
++
++    if (!interest)
++        return E_POINTER;
++
++    EnterCriticalSection(&This->voice->cs);
++    *interest = This->voice->event_interest & SPFEI_ALL_TTS_EVENTS;
++    LeaveCriticalSection(&This->voice->cs);
++
++    return S_OK;
+ }
+ 
+ static DWORD WINAPI ttsenginesite_GetActions(ISpTTSEngineSite *iface)
+@@ -1575,6 +1866,8 @@ static HRESULT resample_engine_output(struct tts_engine_site *This, const void *
+ 
+         hr = ISpStreamFormat_Write(This->voice->output, out_data, out_len, NULL);
+         IMFMediaBuffer_Unlock(This->out_buf);
++        if (SUCCEEDED(hr))
++            This->audio_offset += out_len;
+     }
+ 
+ done:
+@@ -1590,6 +1883,8 @@ done:
+ static HRESULT WINAPI ttsenginesite_Write(ISpTTSEngineSite *iface, const void *buf, ULONG cb, ULONG *cb_written)
+ {
+     struct tts_engine_site *This = impl_from_ISpTTSEngineSite(iface);
++    ULONG written = 0;
++    HRESULT hr;
+ 
+     TRACE("(%p, %p, %ld, %p).\n", iface, buf, cb, cb_written);
+ 
+@@ -1599,7 +1894,10 @@ static HRESULT WINAPI ttsenginesite_Write(ISpTTSEngineSite *iface, const void *b
+     if (This->use_resampler)
+         return resample_engine_output(This, buf, cb, cb_written);
+ 
+-    return ISpStreamFormat_Write(This->voice->output, buf, cb, cb_written);
++    hr = ISpStreamFormat_Write(This->voice->output, buf, cb, &written);
++    This->audio_offset += written;
++    if (cb_written) *cb_written = written;
++    return hr;
+ }
+ 
+ static HRESULT WINAPI ttsenginesite_GetRate(ISpTTSEngineSite *iface, LONG *rate)
+@@ -1673,6 +1971,10 @@ static HRESULT ttsenginesite_create(struct speech_voice *voice, ULONG stream_num
+     This->use_resampler = FALSE;
+     This->out_sample = NULL;
+     This->out_buf = NULL;
++    This->audio_offset = 0;
++    This->engine_bytes_per_sec = 0;
++    This->output_bytes_per_sec = 0;
++    This->output_block_align = 0;
+ 
+     ISpeechVoice_AddRef(&This->voice->ISpeechVoice_iface);
+ 
+@@ -1757,6 +2059,12 @@ HRESULT speech_voice_create(IUnknown *outer, REFIID iid, void **obj)
+     This->last_stream_num = 0;
+     This->last_hr = S_OK;
+     This->priority = SPVPRI_NORMAL;
++    This->event_interest = 0;
++    This->queued_interest = 0;
++    list_init(&This->events);
++    This->notify_event = NULL;
++    This->notify_sink = NULL;
++    This->notify_hwnd = NULL;
+ 
+     memset(&This->state, 0, sizeof(This->state));
+     This->state.Volume = 100;
+diff --git a/include/sapi.idl b/include/sapi.idl
+index 3a8f66a..37f5b04 100644
+--- a/include/sapi.idl
++++ b/include/sapi.idl
+@@ -226,6 +226,21 @@ typedef [hidden] enum SPEVENTENUM
+     SPEI_RESERVED3           = 63
+ } SPEVENTENUM;
+ 
++cpp_quote("#define SPFEI_FLAGCHECK (((ULONGLONG)1 << SPEI_RESERVED1) | ((ULONGLONG)1 << SPEI_RESERVED2))")
++cpp_quote("#define SPFEI_ALL_TTS_EVENTS ((ULONGLONG)0x000000000000fffe | SPFEI_FLAGCHECK)")
++cpp_quote("#define SPFEI_ALL_SR_EVENTS ((ULONGLONG)0x003ffffc00000000 | SPFEI_FLAGCHECK)")
++cpp_quote("#define SPFEI_ALL_EVENTS ((ULONGLONG)0xefffffffffffffff)")
++cpp_quote("#define SPFEI(SPEI_ord) (((ULONGLONG)1 << (SPEI_ord)) | SPFEI_FLAGCHECK)")
++
++typedef [hidden] enum SPEVENTLPARAMTYPE
++{
++    SPET_LPARAM_IS_UNDEFINED = 0,
++    SPET_LPARAM_IS_TOKEN,
++    SPET_LPARAM_IS_OBJECT,
++    SPET_LPARAM_IS_POINTER,
++    SPET_LPARAM_IS_STRING
++} SPEVENTLPARAMTYPE;
++
+ typedef [hidden] enum SPCONTEXTSTATE
+ {
+     SPCS_DISABLED = 0,

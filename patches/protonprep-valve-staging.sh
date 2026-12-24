@@ -402,6 +402,13 @@ apply_all_in_dir() {
     apply_patch "../patches/game-patches/ace-lsass-samss-service-stub.patch"
     apply_patch "../patches/game-patches/ace-wineboot-start-samss-service.patch"
 
+    # World of Warcraft speaks "<bookmark mark='Start'/>text<bookmark mark='End'/>" through SAPI
+    # and needs the bookmark events (with winePlatformTTS=1). Only what WoW uses is implemented.
+    echo "WINE: -GAME FIXES- add SAPI voice events and SAPI XML bookmarks for World of Warcraft text to speech"
+    apply_patch "../patches/game-patches/wow-sapi-voice-events.patch"
+    apply_patch "../patches/game-patches/wow-sapi-xml-bookmarks.patch"
+    apply_patch "../patches/game-patches/wow-protontts-bookmarks-and-silence.patch"
+
 ### END GAME PATCH SECTION ###
 
 ### (2-5) WINE HOTFIX/BACKPORT SECTION ###

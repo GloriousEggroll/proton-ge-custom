@@ -1,0 +1,344 @@
+diff --git a/dlls/sapi/xml.c b/dlls/sapi/xml.c
+index e6fb9a1..2814721 100644
+--- a/dlls/sapi/xml.c
++++ b/dlls/sapi/xml.c
+@@ -105,6 +105,11 @@ static inline BOOL xmlstr_eq(const xmlstr_t* xmlstr, const WCHAR *str)
+     return !wcsncmp(xmlstr->ptr, str, xmlstr->len) && !str[xmlstr->len];
+ }
+ 
++static inline BOOL xmlstr_ieq(const xmlstr_t* xmlstr, const WCHAR *str)
++{
++    return !wcsnicmp(xmlstr->ptr, str, xmlstr->len) && !str[xmlstr->len];
++}
++
+ static inline BOOL xml_attr_eq(const struct xml_attr *attr, const WCHAR *name)
+ {
+     return xmlstr_eq(&attr->name, name);
+@@ -420,25 +425,11 @@ static BOOL next_text_or_xml_elem(struct xml_parser *parser, BOOL *is_text, stru
+     return FALSE;
+ }
+ 
+-static HRESULT add_sapi_text_fragment(struct xml_parser *parser, const SPVSTATE *state)
++static HRESULT add_sapi_fragment(struct xml_parser *parser, const SPVSTATE *state, const WCHAR *text, size_t len)
+ {
+-    const WCHAR *text, *ptr;
+     SPVTEXTFRAG *frag;
+-    size_t len;
+     WCHAR *buf;
+ 
+-    if (parser->error)
+-        return SPERR_UNSUPPORTED_FORMAT;
+-
+-    text = parser->ptr;
+-
+-    for (ptr = parser->ptr; ptr < parser->end; ptr++) if (*ptr == '<') break;
+-    len = ptr - parser->ptr;
+-    parser->ptr = ptr;
+-
+-    if (!len)
+-        return S_OK;
+-
+     if (!(frag = malloc(sizeof(*frag) + (len + 1) * sizeof(WCHAR))))
+         return E_OUTOFMEMORY;
+ 
+@@ -458,6 +449,26 @@ static HRESULT add_sapi_text_fragment(struct xml_parser *parser, const SPVSTATE
+     return S_OK;
+ }
+ 
++static HRESULT add_sapi_text_fragment(struct xml_parser *parser, const SPVSTATE *state)
++{
++    const WCHAR *text, *ptr;
++    size_t len;
++
++    if (parser->error)
++        return SPERR_UNSUPPORTED_FORMAT;
++
++    text = parser->ptr;
++
++    for (ptr = parser->ptr; ptr < parser->end; ptr++) if (*ptr == '<') break;
++    len = ptr - parser->ptr;
++    parser->ptr = ptr;
++
++    if (!len)
++        return S_OK;
++
++    return add_sapi_fragment(parser, state, text, len);
++}
++
+ struct string_value
+ {
+     const WCHAR *str;
+@@ -496,6 +507,24 @@ static HRESULT parse_double_value(const xmlstr_t *value, double *res, size_t *re
+     return S_OK;
+ }
+ 
++static HRESULT parse_long_value(const xmlstr_t *value, LONG *res)
++{
++    WCHAR *buf, *end;
++    BOOL valid;
++
++    if (!value->len)
++        return SPERR_UNSUPPORTED_FORMAT;
++
++    if (!(buf = xmlstrdupW(value)))
++        return E_OUTOFMEMORY;
++
++    *res = wcstol(buf, &end, 10);
++    valid = !*end;
++
++    free(buf);
++    return valid ? S_OK : SPERR_UNSUPPORTED_FORMAT;
++}
++
+ static inline long lclamp(long value, long value_min, long value_max)
+ {
+     if (value < value_min) return value_min;
+@@ -718,6 +747,221 @@ static HRESULT parse_ssml_speak_elem(struct xml_parser *parser, const struct xml
+     return parse_ssml_elems(parser, state, parent);
+ }
+ 
++static HRESULT parse_sapi_bookmark_elem(struct xml_parser *parser, const SPVSTATE *state, BOOL *end)
++{
++    SPVSTATE frag_state = *state;
++    struct xml_attr attr;
++    xmlstr_t mark;
++    BOOL has_mark = FALSE;
++
++    while (next_xml_attr(parser, &attr, end))
++    {
++        if (xmlstr_ieq(&attr.name, L"mark"))
++        {
++            mark = attr.value;
++            has_mark = TRUE;
++        }
++    }
++
++    if (!has_mark)
++    {
++        ERR("Missing mark attribute in <bookmark>.\n");
++        return SPERR_UNSUPPORTED_FORMAT;
++    }
++
++    frag_state.eAction = SPVA_Bookmark;
++    return add_sapi_fragment(parser, &frag_state, mark.ptr, mark.len);
++}
++
++static HRESULT parse_sapi_silence_elem(struct xml_parser *parser, const SPVSTATE *state, BOOL *end)
++{
++    SPVSTATE frag_state = *state;
++    struct xml_attr attr;
++    LONG msec = -1;
++    HRESULT hr;
++
++    while (next_xml_attr(parser, &attr, end))
++    {
++        if (xmlstr_ieq(&attr.name, L"msec") && FAILED(hr = parse_long_value(&attr.value, &msec)))
++            return hr;
++    }
++
++    if (msec < 0)
++    {
++        ERR("Missing or invalid msec attribute in <silence>.\n");
++        return SPERR_UNSUPPORTED_FORMAT;
++    }
++
++    frag_state.eAction = SPVA_Silence;
++    frag_state.SilenceMSecs = msec;
++    return add_sapi_fragment(parser, &frag_state, L"", 0);
++}
++
++static HRESULT parse_sapi_volume_elem(struct xml_parser *parser, SPVSTATE *state, BOOL *end)
++{
++    struct xml_attr attr;
++    LONG level;
++    HRESULT hr;
++
++    while (next_xml_attr(parser, &attr, end))
++    {
++        if (!xmlstr_ieq(&attr.name, L"level"))
++            continue;
++        if (FAILED(hr = parse_long_value(&attr.value, &level)))
++            return hr;
++        state->Volume = lclamp(level, 0, 100);
++    }
++
++    return S_OK;
++}
++
++static HRESULT parse_sapi_rate_elem(struct xml_parser *parser, SPVSTATE *state, BOOL *end)
++{
++    struct xml_attr attr;
++    LONG rate;
++    HRESULT hr;
++
++    while (next_xml_attr(parser, &attr, end))
++    {
++        if (xmlstr_ieq(&attr.name, L"absspeed"))
++        {
++            if (FAILED(hr = parse_long_value(&attr.value, &rate)))
++                return hr;
++            state->RateAdj = lclamp(rate, -10, 10);
++        }
++        else if (xmlstr_ieq(&attr.name, L"speed"))
++        {
++            if (FAILED(hr = parse_long_value(&attr.value, &rate)))
++                return hr;
++            state->RateAdj = lclamp(state->RateAdj + rate, -10, 10);
++        }
++    }
++
++    return S_OK;
++}
++
++static HRESULT parse_sapi_pitch_elem(struct xml_parser *parser, SPVSTATE *state, BOOL *end)
++{
++    struct xml_attr attr;
++    LONG pitch;
++    HRESULT hr;
++
++    while (next_xml_attr(parser, &attr, end))
++    {
++        if (xmlstr_ieq(&attr.name, L"absmiddle"))
++        {
++            if (FAILED(hr = parse_long_value(&attr.value, &pitch)))
++                return hr;
++            state->PitchAdj.MiddleAdj = lclamp(pitch, -10, 10);
++        }
++        else if (xmlstr_ieq(&attr.name, L"middle"))
++        {
++            if (FAILED(hr = parse_long_value(&attr.value, &pitch)))
++                return hr;
++            state->PitchAdj.MiddleAdj = lclamp(state->PitchAdj.MiddleAdj + pitch, -10, 10);
++        }
++    }
++
++    return S_OK;
++}
++
++static HRESULT parse_sapi_elems(struct xml_parser *parser, SPVSTATE *state, const struct xml_elem *parent)
++{
++    struct xml_attr attr;
++    struct xml_elem elem;
++    SPVSTATE elem_state;
++    BOOL is_text, end;
++    HRESULT hr = S_OK;
++
++    while (SUCCEEDED(hr) && next_text_or_xml_elem(parser, &is_text, &elem, parent))
++    {
++        if (is_text)
++        {
++            hr = add_sapi_text_fragment(parser, state);
++            continue;
++        }
++
++        elem_state = *state;
++        end = FALSE;
++
++        if (xmlstr_ieq(&elem.name, L"bookmark"))
++            hr = parse_sapi_bookmark_elem(parser, &elem_state, &end);
++        else if (xmlstr_ieq(&elem.name, L"silence"))
++            hr = parse_sapi_silence_elem(parser, &elem_state, &end);
++        else if (xmlstr_ieq(&elem.name, L"volume"))
++            hr = parse_sapi_volume_elem(parser, &elem_state, &end);
++        else if (xmlstr_ieq(&elem.name, L"rate"))
++            hr = parse_sapi_rate_elem(parser, &elem_state, &end);
++        else if (xmlstr_ieq(&elem.name, L"pitch"))
++            hr = parse_sapi_pitch_elem(parser, &elem_state, &end);
++        else
++        {
++            if (!xmlstr_ieq(&elem.name, L"sapi") && !xmlstr_ieq(&elem.name, L"p") &&
++                !xmlstr_ieq(&elem.name, L"s"))
++                FIXME("Ignoring element %s.\n", debugstr_xmlstr(&elem.name));
++            while (next_xml_attr(parser, &attr, &end)) ;
++        }
++
++        if (FAILED(hr))
++            break;
++
++        /* An empty element applies to the rest of its parent. */
++        if (end)
++            *state = elem_state;
++        else
++            hr = parse_sapi_elems(parser, &elem_state, &elem);
++    }
++
++    if (SUCCEEDED(hr) && parser->error)
++        return SPERR_UNSUPPORTED_FORMAT;
++    return hr;
++}
++
++static HRESULT parse_sapi_contents(const WCHAR *contents, const WCHAR *end, SPVSTATE *state, SPVTEXTFRAG **frag_list)
++{
++    struct xml_parser parser = {0};
++    struct xml_elem parent = {0};
++    SPVTEXTFRAG head_frag = {0}, *frag;
++    HRESULT hr;
++
++    parser.base = parser.ptr = contents;
++    parser.end = end;
++    parser.tail_frag = &head_frag;
++
++    if (FAILED(hr = parse_sapi_elems(&parser, state, &parent)))
++    {
++        while ((frag = head_frag.pNext))
++        {
++            head_frag.pNext = frag->pNext;
++            free(frag);
++        }
++        return hr;
++    }
++
++    *frag_list = head_frag.pNext;
++    return S_OK;
++}
++
++static BOOL is_ssml(const WCHAR *contents, const WCHAR *end)
++{
++    struct xml_parser parser = {0};
++    struct xml_elem parent = {0};
++    struct xml_elem elem;
++
++    parser.base = parser.ptr = contents;
++    parser.end = end;
++
++    for (;;)
++    {
++        if (!next_xml_elem(&parser, &elem, &parent))
++            return FALSE;
++        if (!is_special_xml_markup(&elem))
++            return xmlstr_eq(&elem.name, L"speak");
++        if (!skip_special_xml_markup(&parser, &elem))
++            return FALSE;
++    }
++}
++
+ static HRESULT parse_ssml_contents(const WCHAR *contents, const WCHAR *end, SPVSTATE *state, SPVTEXTFRAG **frag_list)
+ {
+     struct xml_parser parser = {0};
+@@ -774,18 +1018,19 @@ HRESULT parse_sapi_xml(const WCHAR *contents, DWORD parse_flag, BOOL persist, SP
+ 
+     TRACE("(%p, %#lx, %d, %p, %p).\n", contents, parse_flag, persist, global_state, frag_list);
+ 
+-    if (parse_flag == SPF_PARSE_SAPI)
+-    {
+-        FIXME("SAPI XML parsing is not implemented.\n");
+-        return E_NOTIMPL;
+-    }
+-
+     assert(!state.pPhoneIds);
+     assert(!state.Context.pCategory && !state.Context.pBefore && !state.Context.pAfter);
+ 
+     end = contents + wcslen(contents);
+ 
+-    if (FAILED(hr = parse_ssml_contents(contents, end, &state, frag_list)))
++    if (parse_flag == SPF_PARSE_AUTODETECT)
++        parse_flag = is_ssml(contents, end) ? SPF_PARSE_SSML : SPF_PARSE_SAPI;
++
++    if (parse_flag == SPF_PARSE_SAPI)
++        hr = parse_sapi_contents(contents, end, &state, frag_list);
++    else
++        hr = parse_ssml_contents(contents, end, &state, frag_list);
++    if (FAILED(hr))
+         return hr;
+ 
+     if (persist)
