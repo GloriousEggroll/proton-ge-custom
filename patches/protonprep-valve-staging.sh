@@ -46,8 +46,11 @@ apply_all_in_dir() {
     pushd d7vk
     git reset --hard HEAD
     git clean -xdf
-    # Peggle Deluxe on widescreen monitors: top left 800x600 of the screen shown enlarged (#1056).
-    apply_patch "../patches/d7vk/d3d7-use-the-flip-chain-for-the-back-buffer-with-an-off-screen-render-target.patch"
+    # Peggle Deluxe: enlarged picture on widescreen monitors, black flicker with custom cursors (#1056).
+    # https://github.com/WinterSnowfall/d7vk/pull/280, drop it when the submodule contains it.
+    apply_patch "../patches/d7vk/meta-work-around-resized-offscreen-rt-present-blits-pr280.patch"
+    # Goes with it, also after a merge unless their profile sets it: black picture when the mouse first moves in a static menu.
+    apply_patch "../patches/d7vk/util-emulate-the-front-buffer-for-popcap-games.patch"
     # Gabriel Knight 3: the software cursor leaves trails in the main menu (Flip didn't swap the buffers).
     apply_patch "../patches/d7vk/ddraw-swap-the-buffers-on-flip-with-an-emulated-front-buffer.patch"
     popd
