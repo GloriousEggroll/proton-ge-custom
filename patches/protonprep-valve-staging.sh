@@ -1243,6 +1243,10 @@ apply_all_in_dir() {
     echo "WINE: -WAYLAND- win32u, winewayland: discard a FIFO frame that lost its window"
     apply_patch "../patches/wine-hotfixes/pending/win32u-winewayland-discard-a-fifo-frame-that-lost-its-window.patch"
 
+    # Wine-Wayland: a key that was released while a program replaced its window stayed down and repeated (Alt+Enter in Peggle Deluxe switched twice), found with #1056
+    echo "WINE: -WAYLAND- winewayland: release keys that aren't held any more when a window gets the focus"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-release-keys-that-arent-held-any-more-when-a-window-gets-the-focus.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
