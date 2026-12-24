@@ -1239,6 +1239,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- winepulse, winepipewire: add an option to mute the DualSense speaker"
     apply_patch "../patches/wine-hotfixes/pending/winepulse-winepipewire-add-an-option-to-mute-the-dualsense-speaker.patch"
 
+    # Wine-Wayland: programs with vsync could hang when they hid or destroyed their window, on compositors without fifo-v1 like labwc (Peggle Deluxe when it switches to a window), found with #1056
+    echo "WINE: -WAYLAND- win32u, winewayland: discard a FIFO frame that lost its window"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-winewayland-discard-a-fifo-frame-that-lost-its-window.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests

@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Wed, 23 Dec 2026 19:20:00 -0500
+Subject: [PATCH] win32u, winewayland: discard a FIFO frame that lost its
+ window
+
+On compositors without wp_fifo_v1 a program could hang when it hid or
+destroyed its window while a vsynced frame was waiting. Mesa waits for
+the wl_surface.frame callback of the previous frame before it presents
+the next one, without a timeout, and a compositor doesn't send it for a
+surface that has no window. The thread that destroyed the window then
+usually waits for that present, to release the swapchain for example.
+
+"Discard FIFO frames the compositor does not show" waits for a callback
+of its own first, but cancelled it when the surface lost its window. The
+present took that for a frame that was shown and went on into the host.
+Keep the callback instead: the host's belongs to the same frame, so both
+come when the surface is shown again. If the window is hidden or gone,
+the frame is discarded at once. If it has a window again, that one has
+the rest of the 100 ms to show the old frame.
+
+A new swapchain doesn't wait for a frame of another one in the host, so
+let it start without a callback.
+
+Peggle Deluxe with D7VK froze this way when it was switched from
+fullscreen to a window. A D3D11 test program hung in 5 of 7 kinds of
+window changes on labwc and on Umbriel, and in none with this. The hang
+is older than the patch above, GE-Proton11-14 has it too. niri doesn't
+hang without wp_fifo_v1, and Hyprland has it.
+
+Link: https://github.com/GloriousEggroll/proton-ge-custom/issues/1056
+---
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -5908,6 +5908,8 @@
+     vulkan_object_init( &swapchain->obj.obj, host_swapchain );
+     swapchain->surface = surface;
+     swapchain->present_mode = create_info_host.presentMode;
++    /* it doesn't wait for the last frame of another swapchain */
++    client_surface_throttle_present_done( surface->client, FALSE );
+     swapchain->presentation_generation =
+         ReadAcquire( &surface->client->presentation_generation );
+     surface->swapchain = swapchain;
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -469,6 +469,9 @@
+     LONG attachment_generation;
+     RECT viewport_rect;
+     struct wl_callback *wl_callback;
++    /* wl_callback is that of a FIFO frame in host WSI, see
++     * wayland_client_surface_throttle_present() */
++    BOOL host_callback;
+     BOOL hwnd_dmabuf_producer;
+     RECT rect;
+     struct wl_surface *wl_surface;
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -6096,12 +6096,17 @@
+  * application keeps running, at a low rate, as it does behind an OpenGL
+  * drawable (see wayland_drawable_swap()).
+  *
++ * The same goes for a surface that loses its window while a frame is out: the
++ * callback comes when a window shows the surface again, if ever. A frame for a
++ * window that was hidden or destroyed in the meantime is discarded at once, as
++ * the thread that did that may be waiting for this one.
++ *
+  * With wp_fifo_v1 the compositor keeps a hidden surface going itself. */
+ static BOOL wayland_client_surface_throttle_present(struct client_surface *client, BOOL wait)
+ {
+-    static const LARGE_INTEGER timeout = {.QuadPart = PRESENT_FRAME_TIMEOUT_MS * -10000};
+     struct wayland_client_surface *surface = impl_from_client_surface(client);
+     struct wl_callback *callback;
++    LARGE_INTEGER timeout;
+     HANDLE event;
+ 
+     if (process_wayland.wp_fifo_manager_v1_id) return TRUE;
+@@ -6109,7 +6114,17 @@
+ 
+     if (ReadPointerAcquire((void **)&surface->wl_callback))
+     {
+-        if (surface->throttle) NtWaitForSingleObject(surface->throttle, FALSE, &timeout);
++        DWORD start = NtGetTickCount(), elapsed = 0;
++
++        /* the event is also set when the surface loses its window, which may be
++         * back already */
++        while (surface->throttle && elapsed < PRESENT_FRAME_TIMEOUT_MS && is_client_visible(client->hwnd))
++        {
++            timeout.QuadPart = (LONGLONG)(PRESENT_FRAME_TIMEOUT_MS - elapsed) * -10000;
++            if (NtWaitForSingleObject(surface->throttle, FALSE, &timeout)) break;
++            if (!ReadPointerAcquire((void **)&surface->wl_callback)) break;
++            elapsed = NtGetTickCount() - start;
++        }
+         if (ReadPointerAcquire((void **)&surface->wl_callback))
+         {
+             TRACE("hwnd=%p the compositor does not show %s, discarding the frame\n",
+@@ -6127,6 +6142,7 @@
+         if (InterlockedCompareExchangePointer(&surface->throttle, event, NULL)) NtClose(event);
+     }
+     NtResetEvent(surface->throttle, NULL);
++    surface->host_callback = TRUE;
+     pthread_mutex_lock(&present_frame_mutex);
+     callback = wl_surface_frame(surface->wl_surface);
+     wl_callback_add_listener(callback, &present_frame_listener, client);
+@@ -6375,7 +6391,12 @@
+ {
+     struct wl_callback *callback;
+ 
+-    if ((callback = InterlockedExchangePointer((void **)&client->wl_callback, NULL)))
++    /* Host WSI waits for a callback of the same frame, which the compositor
++     * sends when it shows the surface again: keep ours until then, or the next
++     * present would wait in the host. One that waits here looks at the window
++     * again. */
++    if (!client->host_callback &&
++        (callback = InterlockedExchangePointer((void **)&client->wl_callback, NULL)))
+         wl_callback_destroy(callback);
+     if (client->throttle) NtSetEvent(client->throttle, NULL);
+ }
