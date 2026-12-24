@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Thu, 24 Dec 2026 02:22:42 -0500
+Subject: [PATCH] mfmediaengine: Let late video samples catch up with the clock.
+
+The video frame sink requests samples until its queue of two is full, and
+goes on when the client asks for a frame. That is two samples for each frame
+of the game at most. A 60 fps video in a game that runs at less than 30 fps
+falls behind the sound, more and more as long as it plays: at 25 fps it is
+10 seconds late after a minute (GE issue 1166). At 30 fps the delay does not
+grow, but one that a seek or a hitch has left never goes away.
+
+Request the next sample at once when one is late on arrival. If the queue is
+full it drops its oldest sample then. The client would not have seen that one
+anyway, the sample after it is due as well.
+
+After a seek to an earlier position the clock goes on from the old one until
+the audio renderer plays the first new sample. The samples are not late then,
+and the ones that arrive in the meantime would be lost: wait until the clock
+has jumped back.
+---
+ dlls/mfmediaengine/video_frame_sink.c | 59 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 58 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/mfmediaengine/video_frame_sink.c b/dlls/mfmediaengine/video_frame_sink.c
+--- a/dlls/mfmediaengine/video_frame_sink.c
++++ b/dlls/mfmediaengine/video_frame_sink.c
+@@ -96,6 +96,7 @@ struct video_frame_sink
+     IMFMediaEventQueue *stream_event_queue;
+     IMFPresentationClock *clock;
+     IMFAsyncCallback *callback;
++    MFTIME old_clocktime;
+     float rate;
+     enum sink_state state;
+     unsigned int flags;
+@@ -391,19 +392,60 @@ static void video_frame_sink_notify(struct video_frame_sink *sink, unsigned int
+     IMFAsyncResult_Release(result);
+ }
+ 
++static MFTIME video_frame_sink_get_clocktime(struct video_frame_sink *sink)
++{
++    MFTIME clocktime = MINLONGLONG;
++    IMFPresentationClock *clock;
++
++    EnterCriticalSection(&sink->cs);
++    if ((clock = sink->clock))
++        IMFPresentationClock_AddRef(clock);
++    LeaveCriticalSection(&sink->cs);
++
++    if (clock)
++    {
++        if (FAILED(IMFPresentationClock_GetTime(clock, &clocktime)))
++            clocktime = MINLONGLONG;
++        IMFPresentationClock_Release(clock);
++    }
++
++    return clocktime;
++}
++
++static BOOL video_frame_sink_sample_is_late(struct video_frame_sink *sink, LONGLONG sampletime, MFTIME clocktime)
++{
++    if (sink->state != SINK_STATE_RUNNING || sink->rate <= 0.0f || clocktime == MINLONGLONG)
++        return FALSE;
++
++    /* After a seek to an earlier position the clock of the audio renderer goes on from the old one until
++     * the first new sample is played. */
++    if (sink->old_clocktime != MINLONGLONG)
++    {
++        if (clocktime >= sink->old_clocktime && clocktime < sink->old_clocktime + 10000000)
++            return FALSE;
++        sink->old_clocktime = MINLONGLONG;
++    }
++
++    return sampletime < clocktime;
++}
++
+ static HRESULT WINAPI video_frame_sink_stream_ProcessSample(IMFStreamSink *iface, IMFSample *sample)
+ {
+     struct video_frame_sink *sink = impl_from_IMFStreamSink(iface);
+     BOOL first_frame = FALSE;
+     BOOL requested;
+     LONGLONG sampletime;
++    MFTIME clocktime;
+     HRESULT hr = S_OK;
++    BOOL late;
+ 
+     TRACE("%p, %p.\n", iface, sample);
+ 
+     if (!sample)
+         return S_OK;
+ 
++    clocktime = video_frame_sink_get_clocktime(sink);
++
+     EnterCriticalSection(&sink->cs);
+ 
+     requested = sink->sample_request_pending;
+@@ -440,7 +482,11 @@ static HRESULT WINAPI video_frame_sink_stream_ProcessSample(IMFStreamSink *iface
+             else
+                 video_frame_sink_sample_queue_push(sink, sample, FALSE);
+ 
+-            if (sink->rate != 0.0f && sink->queue.used != ARRAY_SIZE(sink->queue.samples))
++            /* The client takes the samples out of the queue, at most two each time it asks for a frame. If it
++             * asks for less than half as many frames as the video has, or did not ask for a while, the samples
++             * are late when they arrive. Request more until one is not, or the video never catches up. */
++            late = video_frame_sink_sample_is_late(sink, sampletime, clocktime);
++            if (sink->rate != 0.0f && (late || sink->queue.used != ARRAY_SIZE(sink->queue.samples)))
+                 video_frame_sink_stream_request_sample(sink);
+         }
+     }
+@@ -1053,9 +1099,19 @@ static HRESULT video_frame_sink_set_state(struct video_frame_sink *sink, enum si
+ static HRESULT WINAPI video_frame_sink_clock_sink_OnClockStart(IMFClockStateSink *iface, MFTIME systime, LONGLONG offset)
+ {
+     struct video_frame_sink *sink = impl_from_IMFClockStateSink(iface);
++    MFTIME clocktime;
+ 
+     TRACE("%p, %s, %s.\n", iface, debugstr_time(systime), debugstr_time(offset));
+ 
++    if (offset != PRESENTATION_CURRENT_POSITION)
++    {
++        clocktime = video_frame_sink_get_clocktime(sink);
++
++        EnterCriticalSection(&sink->cs);
++        sink->old_clocktime = clocktime > offset + 500000 ? clocktime : MINLONGLONG;
++        LeaveCriticalSection(&sink->cs);
++    }
++
+     return video_frame_sink_set_state(sink, SINK_STATE_RUNNING, systime, offset);
+ }
+ 
+@@ -1206,6 +1262,7 @@ HRESULT create_video_frame_sink(IMFMediaType *media_type, IUnknown *device_manag
+     object->IMFGetService_iface.lpVtbl = &video_frame_sink_stream_get_service_vtbl;
+     object->refcount = 1;
+     object->rate = 1.0f;
++    object->old_clocktime = MINLONGLONG;
+     object->queue.back = ARRAY_SIZE(object->queue.samples) - 1;
+     if ((object->device_manager = device_manager))
+         IUnknown_AddRef(object->device_manager);
