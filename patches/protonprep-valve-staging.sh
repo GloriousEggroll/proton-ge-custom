@@ -1283,6 +1283,11 @@ apply_all_in_dir() {
     echo "WINE: ntdll: avoid an overflow in the +microsecs time stamps"
     apply_patch "../patches/wine-hotfixes/pending/ntdll-avoid-an-overflow-in-the-microsecs-time-stamps.patch"
 
+    # Windows Spatial Audio (ISpatialAudioClient), used by GTA V Enhanced: objects played on the wrong channels when a stream
+    # has both side and back objects, back centre or bottom objects, and the final frames of an ended object were dropped
+    echo "WINE: -SPATIAL AUDIO- mmdevapi: play static spatial audio objects on the right channels"
+    apply_all_in_dir "../patches/wine-hotfixes/spatial-audio/"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
