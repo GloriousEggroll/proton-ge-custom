@@ -1247,6 +1247,11 @@ apply_all_in_dir() {
     echo "WINE: -WAYLAND- winewayland: release keys that aren't held any more when a window gets the focus"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-release-keys-that-arent-held-any-more-when-a-window-gets-the-focus.patch"
 
+    # wine-staging's ws2_32-af_unix patchset (v11.0) resolves the path of every opened file twice and loses the first string (#1152)
+    # drop this when wine-staging is updated, its later versions don't do that
+    echo "WINE: -SERVER- don't leak the unix name of opened files"
+    apply_patch "../patches/wine-hotfixes/pending/server-dont-leak-the-unix-name-of-opened-files.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
