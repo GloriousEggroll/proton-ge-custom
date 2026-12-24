@@ -1279,6 +1279,10 @@ apply_all_in_dir() {
     echo "WINE: -CUSTOM- SoftDenchi fixes (crypt32, imagehlp, msi)"
     apply_all_in_dir "../patches/wine-hotfixes/softdenchi-fixes/"
 
+    # +microsecs time stamps in logs were wrong once the PC had been up for more than 10.67 days (64-bit overflow)
+    echo "WINE: ntdll: avoid an overflow in the +microsecs time stamps"
+    apply_patch "../patches/wine-hotfixes/pending/ntdll-avoid-an-overflow-in-the-microsecs-time-stamps.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
