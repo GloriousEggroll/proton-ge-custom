@@ -1,0 +1,175 @@
+From 1bd28991374f6371c4a391fb34f086588e282456 Mon Sep 17 00:00:00 2001
+From: enderice2 <enderice2@protonmail.com>
+Date: Tue, 15 Dec 2026 14:47:09 +0200
+Subject: [PATCH] server, ntdll: implement named pipe metadata queries
+
+Some pipe clients query file information on their handle right after
+opening it and abort on failure. Corporate Clash's Discord RPC client
+closes the pipe before sending its handshake because wineserver returns
+STATUS_NOT_IMPLEMENTED for basic/all/id/position information on pipe
+ends, and position sets fail in ntdll.
+
+Signed-off-by: enderice2 <enderice2@protonmail.com>
+---
+ dlls/ntdll/unix/file.c |  15 +++++++
+ server/named_pipe.c    | 100 +++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 115 insertions(+)
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 79daea3..c9d80d5 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -5452,7 +5452,22 @@ NTSTATUS WINAPI NtSetInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+             char *unix_name;
+ 
+             if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL )))
++            {
++                if (status == STATUS_BAD_DEVICE_TYPE)
++                {
++                    FILE_PIPE_INFORMATION pipe_info;
++                    IO_STATUS_BLOCK pipe_io;
++
++                    if (!NtQueryInformationFile( handle, &pipe_io, &pipe_info,
++                                                 sizeof(pipe_info), FilePipeInformation ))
++                    {
++                        io->Status = STATUS_SUCCESS;
++                        io->Information = 0;
++                        return STATUS_SUCCESS;
++                    }
++                }
+                 return io->Status = status;
++            }
+ 
+             if (server_get_unix_name( handle, &unix_name )) unix_name = NULL;
+ 
+diff --git a/server/named_pipe.c b/server/named_pipe.c
+index c88dc8b..a9f9a0e 100644
+--- a/server/named_pipe.c
++++ b/server/named_pipe.c
+@@ -64,6 +64,7 @@ struct pipe_end
+     process_id_t         client_pid; /* process that created the client */
+     process_id_t         server_pid; /* process that created the server */
+     data_size_t          buffer_size;/* size of buffered data that doesn't block caller */
++    unsigned long long             id;         /* unique pipe end id */
+     struct list          message_queue;
+     struct async_queue   read_q;     /* read queue */
+     struct async_queue   write_q;    /* write queue */
+@@ -936,6 +937,102 @@ static void pipe_end_get_file_info( struct fd *fd, obj_handle_t handle, unsigned
+             std_info->Directory               = 0;
+             break;
+         }
++    case FileBasicInformation:
++        {
++            FILE_BASIC_INFORMATION *basic_info;
++
++            if (get_reply_max_size() < sizeof(*basic_info))
++            {
++                set_error( STATUS_INFO_LENGTH_MISMATCH );
++                return;
++            }
++
++            if (!pipe)
++            {
++                set_error( STATUS_PIPE_DISCONNECTED );
++                return;
++            }
++
++            if (!(basic_info = set_reply_data_size( sizeof(*basic_info) ))) return;
++            memset( basic_info, 0, sizeof(*basic_info) );
++            basic_info->FileAttributes = FILE_ATTRIBUTE_NORMAL;
++            break;
++        }
++    case FileIdInformation:
++        {
++            FILE_ID_INFORMATION *id_info;
++            unsigned long long id;
++
++            if (get_reply_max_size() < sizeof(*id_info))
++            {
++                set_error( STATUS_INFO_LENGTH_MISMATCH );
++                return;
++            }
++
++            if (!pipe)
++            {
++                set_error( STATUS_PIPE_DISCONNECTED );
++                return;
++            }
++
++            if (!(id_info = set_reply_data_size( sizeof(*id_info) ))) return;
++            memset( id_info, 0, sizeof(*id_info) );
++            id_info->VolumeSerialNumber = 0;
++            id = pipe_end->id;
++            memcpy( id_info->FileId.Identifier, &id, sizeof(id) );
++            break;
++        }
++    case FileAllInformation:
++        {
++            FILE_ALL_INFORMATION *all_info;
++
++            if (get_reply_max_size() < sizeof(*all_info))
++            {
++                set_error( STATUS_INFO_LENGTH_MISMATCH );
++                return;
++            }
++
++            if (!pipe)
++            {
++                set_error( STATUS_PIPE_DISCONNECTED );
++                return;
++            }
++
++            if (!(all_info = set_reply_data_size( sizeof(*all_info) ))) return;
++            memset( all_info, 0, sizeof(*all_info) );
++            all_info->BasicInformation.FileAttributes = FILE_ATTRIBUTE_NORMAL;
++            all_info->StandardInformation.AllocationSize.QuadPart = pipe->outsize + pipe->insize;
++            all_info->StandardInformation.EndOfFile.QuadPart = pipe_end_get_avail( pipe_end );
++            all_info->StandardInformation.NumberOfLinks = 1;
++            all_info->InternalInformation.IndexNumber.QuadPart = (LONGLONG)pipe_end->id;
++            all_info->AccessInformation.AccessFlags = get_handle_access( current->process, handle );
++            all_info->ModeInformation.Mode = get_fd_options( fd ) & ( FILE_WRITE_THROUGH
++                                                               | FILE_SEQUENTIAL_ONLY
++                                                               | FILE_NO_INTERMEDIATE_BUFFERING
++                                                               | FILE_SYNCHRONOUS_IO_ALERT
++                                                               | FILE_SYNCHRONOUS_IO_NONALERT );
++            break;
++        }
++    case FilePositionInformation:
++        {
++            FILE_POSITION_INFORMATION *pos_info;
++
++            if (get_reply_max_size() < sizeof(*pos_info))
++            {
++                set_error( STATUS_INFO_LENGTH_MISMATCH );
++                return;
++            }
++
++            if (!pipe)
++            {
++                set_error( STATUS_PIPE_DISCONNECTED );
++                return;
++            }
++
++            if (!(pos_info = set_reply_data_size( sizeof(*pos_info) ))) return;
++            pos_info->CurrentByteOffset.QuadPart = 0;
++            break;
++        }
+     default:
+         default_fd_get_file_info( fd, handle, info_class );
+     }
+@@ -1434,9 +1531,12 @@ static void pipe_client_ioctl( struct fd *fd, ioctl_code_t code, struct async *a
+     }
+ }
+ 
++static unsigned long long next_pipe_id;
++
+ static void init_pipe_end( struct pipe_end *pipe_end, struct named_pipe *pipe,
+                            unsigned int pipe_flags, data_size_t buffer_size )
+ {
++    pipe_end->id = ++next_pipe_id;
+     pipe_end->pipe = (struct named_pipe *)grab_object( pipe );
+     pipe_end->fd = NULL;
+     pipe_end->flags = pipe_flags;
+-- 
+FEB6B8A8507BA62E
+
