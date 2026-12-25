@@ -1297,6 +1297,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- win32u: return an error for SNI properties that don't exist"
     apply_patch "../patches/wine-hotfixes/pending/win32u-return-an-error-for-sni-properties-that-do-not-exist.patch"
 
+    # Layered windows without attributes (helper windows of Tauri applications) were shown since the layered hit test patch
+    echo "WINE: -PENDING- win32u: don't treat the dummy surface as a layered surface"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-do-not-treat-the-dummy-surface-as-a-layered-surface.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
