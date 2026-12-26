@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gmoroz <https://github.com/gmoroz>
+Date: Sat, 26 Dec 2026 12:50:00 -0500
+Subject: [PATCH] winewayland: Don't repeat unchanged pointer constraint requests.
+
+Every ClipCursor() call sent the cursor position hint or the confine region
+again and committed the surface up to two times. Grand Theft Auto V Enhanced
+calls ClipCursor() in a loop while it loads, which sent up to 52000 hints per
+second. On the NVIDIA driver its Vulkan surface was then lost and the picture
+froze.
+
+Remember the hint and the confine region that were sent last, and only commit
+the surface when the constraint state changed.
+
+Adapted from the patch in the issue, without its check for repeated
+SetCursorPos() warps: wlroots doesn't send a motion event when it moves the
+pointer to the hint of a destroyed lock, so Wine can't tell from the last warp
+where the pointer is.
+
+Link: https://github.com/GloriousEggroll/proton-ge-custom/issues/1182
+---
+--- a/dlls/winewayland.drv/wayland_pointer.c
++++ b/dlls/winewayland.drv/wayland_pointer.c
+@@ -1273,20 +1273,21 @@
+  *           wayland_pointer_update_constraint
+  *
+  *  Enables/disables pointer confinement.
++ *  Returns whether any surface state that needs a commit has changed.
+  */
+-static void wayland_pointer_update_constraint(struct wl_surface *wl_surface,
++static BOOL wayland_pointer_update_constraint(struct wl_surface *wl_surface,
+                                               RECT *confine_rect,
+                                               BOOL force_lock)
+ {
+     struct wayland_pointer *pointer = &process_wayland.pointer;
+-    BOOL needs_lock, needs_confine, is_visible;
++    BOOL needs_lock, needs_confine, is_visible, changed = FALSE;
+     static unsigned int once;
+ 
+     if (!process_wayland.zwp_pointer_constraints_v1)
+     {
+         if (!once++)
+             ERR("This function requires zwp_pointer_constraints_v1\n");
+-        return;
++        return FALSE;
+     }
+ 
+     is_visible = pointer->cursor.wl_surface || pointer->wp_cursor_shape_device_v1;
+@@ -1302,6 +1303,7 @@
+         zwp_confined_pointer_v1_destroy(pointer->zwp_confined_pointer_v1);
+         pointer->zwp_confined_pointer_v1 = NULL;
+         pointer->constraint_hwnd = NULL;
++        changed = TRUE;
+     }
+ 
+     if (!needs_lock && pointer->zwp_locked_pointer_v1)
+@@ -1310,9 +1312,16 @@
+         zwp_locked_pointer_v1_destroy(pointer->zwp_locked_pointer_v1);
+         pointer->zwp_locked_pointer_v1 = NULL;
+         pointer->constraint_hwnd = NULL;
++        changed = TRUE;
+     }
+ 
+-    if (needs_confine)
++    if (needs_confine && pointer->zwp_confined_pointer_v1 &&
++        pointer->constraint_hwnd == wl_surface_get_user_data(wl_surface) &&
++        EqualRect(confine_rect, &pointer->sent_confine_rect))
++    {
++        TRACE("Already confined to hwnd=%p\n", pointer->constraint_hwnd);
++    }
++    else if (needs_confine)
+     {
+         HWND hwnd = wl_surface_get_user_data(wl_surface);
+         struct wl_region *region;
+@@ -1348,6 +1357,8 @@
+               confine_rect->bottom - confine_rect->top);
+ 
+         wl_region_destroy(region);
++        pointer->sent_confine_rect = *confine_rect;
++        changed = TRUE;
+     }
+     else if (needs_lock)
+     {
+@@ -1365,11 +1376,14 @@
+                     NULL,
+                     ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+             pointer->constraint_hwnd = hwnd;
++            pointer->sent_hint_valid = FALSE;
++            changed = TRUE;
+             TRACE("Locking to hwnd=%p\n", pointer->constraint_hwnd);
+         }
+     }
+ 
+-    TRACE("lock=%u confine=%u\n", needs_lock, needs_confine);
++    TRACE("lock=%u confine=%u changed=%u\n", needs_lock, needs_confine, changed);
++    return changed;
+ }
+ 
+ void wayland_pointer_clear_constraint(void)
+@@ -1457,7 +1471,7 @@
+     struct wayland_win_data *data;
+     RECT confine_rect;
+     POINT cursor_pos, warp;
+-    BOOL known_pos;
++    BOOL known_pos, changed = FALSE;
+ 
+     TRACE("clip=%s reset=%d\n", wine_dbgstr_rect(clip), reset);
+ 
+@@ -1488,12 +1502,15 @@
+     pthread_mutex_lock(&pointer->mutex);
+     if (wl_surface && pointer->pending_warp)
+     {
+-        wayland_pointer_update_constraint(wl_surface, NULL, TRUE);
++        changed = wayland_pointer_update_constraint(wl_surface, NULL, TRUE);
+         pointer->pending_warp = FALSE;
+     }
+ 
+-    if (wl_surface && known_pos && hwnd == pointer->constraint_hwnd && pointer->zwp_locked_pointer_v1)
++    if (wl_surface && known_pos && hwnd == pointer->constraint_hwnd && pointer->zwp_locked_pointer_v1 &&
++        !(pointer->sent_hint_valid && pointer->sent_hint.x == warp.x && pointer->sent_hint.y == warp.y))
+     {
++        pointer->sent_hint_valid = TRUE;
++        pointer->sent_hint = warp;
+         zwp_locked_pointer_v1_set_cursor_position_hint(
+                 pointer->zwp_locked_pointer_v1,
+                 wl_fixed_from_int(warp.x),
+@@ -1511,15 +1528,15 @@
+    /* Since we are running in the context of the foreground thread we know
+     * that the wl_surface of the foreground HWND will not be invalidated,
+     * so we can access it without having the win data lock. */
+-    wayland_pointer_update_constraint(wl_surface,
+-                                      (clip && wl_surface) ? &confine_rect : NULL,
+-                                      FALSE);
++    changed |= wayland_pointer_update_constraint(wl_surface,
++                                                 (clip && wl_surface) ? &confine_rect : NULL,
++                                                 FALSE);
+     pthread_mutex_unlock(&pointer->mutex);
+ 
+     /* Constraint state belongs to the parent surface, not the independently
+      * presented client. Flush alone does not apply double-buffered state.
+      * Keep the earlier hint commit before unlocking the pointer as well. */
+-    if (wl_surface && (data = wayland_win_data_get(hwnd)))
++    if (changed && wl_surface && (data = wayland_win_data_get(hwnd)))
+     {
+         if (data->wayland_surface && data->wayland_surface->wl_surface == wl_surface)
+             wl_surface_commit(wl_surface);
+--- a/dlls/winewayland.drv/waylanddrv.h
++++ b/dlls/winewayland.drv/waylanddrv.h
+@@ -196,6 +196,11 @@
+     HWND constraint_hwnd;
+     BOOL pending_warp;
+     POINT warp;
++    /* Last constraint state sent to the compositor. Applications may call ClipCursor
++     * in a loop, don't repeat the same requests and commits every time. */
++    BOOL sent_hint_valid;
++    POINT sent_hint;
++    RECT sent_confine_rect;
+     uint32_t enter_serial;
+     uint32_t button_serial;
+     uint32_t popup_serial;
