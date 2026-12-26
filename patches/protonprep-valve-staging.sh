@@ -1315,6 +1315,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- winewayland: don't repeat unchanged pointer constraint requests"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-dont-repeat-unchanged-pointer-constraint-requests.patch"
 
+    # Microsoft Office: OneDrive refused its requests, a namespace declaration was in them twice
+    echo "WINE: -PENDING- xmllite: don't write a namespace declaration twice"
+    apply_patch "../patches/wine-hotfixes/pending/xmllite-dont-write-a-namespace-declaration-twice.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
