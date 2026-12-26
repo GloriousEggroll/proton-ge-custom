@@ -911,8 +911,8 @@ apply_all_in_dir() {
     echo "WINE: -X11- wined3d: present the front buffer again while the X11 Steam overlay is open (overlay lag)"
     apply_patch "../patches/wine-hotfixes/pending/wined3d-present-the-front-buffer-again-while-the-x11-steam-overlay-is-open.patch"
 
-    echo "WINE: -WINED3D- defer the activation of minimized device windows (wrong size after restore)"
-    apply_patch "../patches/wine-hotfixes/pending/wined3d-defer-the-activation-of-minimized-device-windows.patch"
+    echo "WINE: -WINED3D- activate the device again after a minimized window is restored (wrong size after restore)"
+    apply_patch "../patches/wine-hotfixes/pending/wined3d-activate-the-device-again-after-a-minimized-window-is-restored.patch"
 
     echo "WINE: -X11- win32u, winex11: draw the child windows of exclusive fullscreen GL windows scaled (Star Wars Galactic Battlegrounds name prompt)"
     apply_patch "../patches/wine-hotfixes/pending/win32u-winex11-draw-the-child-windows-of-exclusive-fullscreen-gl-windows-scaled.patch"
