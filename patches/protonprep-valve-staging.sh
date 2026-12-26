@@ -408,6 +408,7 @@ apply_all_in_dir() {
     apply_patch "../patches/game-patches/wow-sapi-voice-events.patch"
     apply_patch "../patches/game-patches/wow-sapi-xml-bookmarks.patch"
     apply_patch "../patches/game-patches/wow-protontts-bookmarks-and-silence.patch"
+    apply_patch "../patches/game-patches/wow-protontts-reused-voice-hang.patch"
 
 ### END GAME PATCH SECTION ###
 
