@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Date: Fri, 25 Dec 2026 20:45:00 -0500
+Subject: [PATCH] wined3d: Don't access the swapchains of the device on the idle command stream thread.
+
+The command stream thread looks for a front buffer to present again when it
+runs out of commands, for the X11 Steam overlay and for front buffer drawing
+that winewayland held back. It read the swapchain array of the device for
+that, which the application thread allocates and frees at the same time.
+wined3d_device_set_implicit_swapchain() sets the swapchain count before it
+allocates the array: a command stream thread that became idle in between
+crashed on the NULL array.
+
+Keep the swapchain in the command stream instead, and only set and clear it
+with commands. wined3d_device_uninit_3d() already waits for the commands
+before the swapchain goes away.
+---
+--- a/dlls/wined3d/cs.c
++++ b/dlls/wined3d/cs.c
+@@ -3487,16 +3487,38 @@
+     return WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
+ }
+ 
+-static void wined3d_cs_refresh_steam_overlay(struct wined3d_cs *cs)
++static void wined3d_cs_set_idle_swapchain_cs(void *object)
+ {
+-    struct wined3d_device *device = cs->c.device;
++    struct wined3d_swapchain *swapchain = object;
++
++    swapchain->device->cs->idle_swapchain = swapchain;
++}
++
++static void wined3d_cs_clear_idle_swapchain_cs(void *object)
++{
++    struct wined3d_cs *cs = object;
++
++    cs->idle_swapchain = NULL;
++}
+ 
++/* The CS thread may not use the swapchains of the device while it's idle, the
++ * application thread may be destroying them. When setting a NULL swapchain,
++ * the caller has to finish the CS before destroying the previous one. */
++void wined3d_cs_set_idle_swapchain(struct wined3d_cs *cs, struct wined3d_swapchain *swapchain)
++{
++    if (swapchain)
++        wined3d_cs_init_object(cs, wined3d_cs_set_idle_swapchain_cs, swapchain);
++    else
++        wined3d_cs_init_object(cs, wined3d_cs_clear_idle_swapchain_cs, cs);
++}
++
++static void wined3d_cs_refresh_steam_overlay(struct wined3d_cs *cs)
++{
+     if (!wined3d_cs_queue_is_empty(cs, &cs->queue[WINED3D_CS_QUEUE_DEFAULT])
+             || !wined3d_cs_queue_is_empty(cs, &cs->queue[WINED3D_CS_QUEUE_MAP]))
+         return;
+-    if (!device->swapchain_count || !device->swapchains[0])
+-        return;
+-    wined3d_swapchain_refresh_front(device->swapchains[0]);
++    if (cs->idle_swapchain)
++        wined3d_swapchain_refresh_front(cs->idle_swapchain);
+ }
+ 
+ /* The graphics driver may hold front buffer drawing back to avoid waiting for
+@@ -3504,11 +3526,9 @@
+  * drawing to the front buffer, so its last contents get to the screen. */
+ static struct wined3d_swapchain *wined3d_cs_front_flush_swapchain(struct wined3d_cs *cs)
+ {
+-    struct wined3d_device *device = cs->c.device;
++    struct wined3d_swapchain *swapchain = cs->idle_swapchain;
+ 
+-    if (!device->swapchain_count || !device->swapchains[0])
+-        return NULL;
+-    return device->swapchains[0]->front_flush_pending ? device->swapchains[0] : NULL;
++    return swapchain && swapchain->front_flush_pending ? swapchain : NULL;
+ }
+ 
+ static void wined3d_cs_flush_front(struct wined3d_cs *cs)
+--- a/dlls/wined3d/device.c
++++ b/dlls/wined3d/device.c
+@@ -1627,6 +1627,8 @@
+     if (wined3d_settings.logo)
+         device_load_logo(device, wined3d_settings.logo);
+ 
++    wined3d_cs_set_idle_swapchain(device->cs, swapchain);
++
+     return WINED3D_OK;
+ 
+ err_out:
+@@ -1698,6 +1700,7 @@
+         return;
+     }
+ 
++    wined3d_cs_set_idle_swapchain(device->cs, NULL);
+     wined3d_cs_finish(device->cs, WINED3D_CS_QUEUE_DEFAULT);
+ 
+     device->swapchain_count = 0;
+--- a/dlls/wined3d/wined3d_private.h
++++ b/dlls/wined3d/wined3d_private.h
+@@ -3710,6 +3710,8 @@
+     void *data;
+     struct list query_poll_list;
+     BOOL queries_flushed;
++    /* swapchain to refresh while the queues are empty, only used on the CS thread */
++    struct wined3d_swapchain *idle_swapchain;
+ 
+     HANDLE event, present_event;
+     LONG waiting_for_event;
+@@ -3732,6 +3734,7 @@
+ struct wined3d_cs *wined3d_cs_create(struct wined3d_device *device,
+         const enum wined3d_feature_level *levels, unsigned int level_count);
+ void wined3d_cs_destroy(struct wined3d_cs *cs);
++void wined3d_cs_set_idle_swapchain(struct wined3d_cs *cs, struct wined3d_swapchain *swapchain);
+ void wined3d_cs_destroy_object(struct wined3d_cs *cs,
+         void (*callback)(void *object), void *object);
+ void wined3d_cs_emit_add_dirty_texture_region(struct wined3d_cs *cs,

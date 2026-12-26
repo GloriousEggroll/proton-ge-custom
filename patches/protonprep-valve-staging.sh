@@ -1306,6 +1306,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- wined3d: use a message-only window as the backup window"
     apply_patch "../patches/wine-hotfixes/pending/wined3d-use-a-message-only-window-as-the-backup-window.patch"
 
+    # Crash when a wined3d device is created, since the front buffer refresh patches above
+    echo "WINE: -PENDING- wined3d: don't access the swapchains of the device on the idle command stream thread"
+    apply_patch "../patches/wine-hotfixes/pending/wined3d-dont-access-the-swapchains-of-the-device-on-the-idle-command-stream-thread.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
