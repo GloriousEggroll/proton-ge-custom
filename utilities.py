@@ -8,7 +8,6 @@ from argparse import Namespace
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import cache
-from itertools import groupby
 from pathlib import Path
 
 from vulkan import (
@@ -184,18 +183,16 @@ def primary_gpu_supports_vulkan(
     if device_extensions is None:
         device_extensions = {}
 
-    gpus = get_vulkan_gpus()
     grouped: dict[VkPhysicalDeviceType, list[GPU]] = defaultdict(list)
-    for group_type, gpus in groupby(gpus, lambda x: x.deviceType):
-        grouped[group_type] = list(
-            gpu
-            for gpu in gpus
-            if (
-                not device_filter or
-                device_filter in gpu.deviceName or
-                device_filter in str(gpu.deviceUUID).replace('-', '')
-            )
-        )
+    for gpu in get_vulkan_gpus():
+        # Append instead of groupby(): groupby() only joins neighbouring devices of the same type, so with the
+        # enumeration order discrete, integrated, discrete the second assignment replaced the first discrete GPU.
+        if (
+            not device_filter or
+            device_filter in gpu.deviceName or
+            device_filter in str(gpu.deviceUUID).replace('-', '')
+        ):
+            grouped[gpu.deviceType].append(gpu)
     primary_category = (
             grouped[VkPhysicalDeviceType.DISCRETE_GPU] or
             grouped[VkPhysicalDeviceType.INTEGRATED_GPU] or
