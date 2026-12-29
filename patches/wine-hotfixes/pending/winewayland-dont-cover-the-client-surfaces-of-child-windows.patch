@@ -1,0 +1,115 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] winewayland: Don't cover the client surfaces of child windows.
+
+The client surface of a toplevel window that fills it is stacked above the
+parent surface, those of child windows always below it. A window that renders
+with OpenGL or Vulkan itself and has a child window doing the same hid the
+child. CHRONO TRIGGER plays its videos through the EVR in a child of the window
+it renders to with OpenGL, and showed a black screen instead of the intro.
+
+Put the toplevel's client surface below the parent as well while a child
+window shows one. They are kept in the Win32 Z order there. It goes back above
+when the last one is gone.
+
+Issue: https://github.com/GloriousEggroll/proton-ge-custom/issues/1191
+---
+--- a/dlls/winewayland.drv/wayland_surface.c
++++ b/dlls/winewayland.drv/wayland_surface.c
+@@ -2995,6 +2995,32 @@
+     surface->viewport_dest_height = dest_height;
+ }
+ 
++struct child_client_lookup
++{
++    struct wayland_surface *surface;
++    BOOL found;
++};
++
++static void child_client_lookup_callback(struct wayland_win_data *data, void *context)
++{
++    struct child_client_lookup *lookup = context;
++    struct wayland_client_surface *client = data->client_surface;
++
++    if (lookup->found || data->hwnd == lookup->surface->hwnd) return;
++    if (!client || !client->wl_subsurface || IsRectEmpty(&client->rect)) return;
++    lookup->found = client->toplevel_wl_surface == lookup->surface->wl_surface;
++}
++
++/* Whether a child window of a toplevel shows a client surface of its own. Must
++ * be called with win_data_mutex held. */
++static BOOL wayland_surface_has_child_client(struct wayland_surface *surface)
++{
++    struct child_client_lookup lookup = { .surface = surface };
++
++    wayland_win_data_for_each_nolock(child_client_lookup_callback, &lookup);
++    return lookup.found;
++}
++
+ /**********************************************************************
+  *          wayland_surface_reconfigure_client
+  *
+@@ -3026,6 +3052,10 @@
+         return FALSE;
+     if (surface->shaped) return FALSE;
+     if (wayland_surface_dmabuf_stack_bottom(surface)) return FALSE;
++    /* The client surfaces of child windows are below the parent. Join them
++     * there, where they are kept in the Win32 Z order, or this one hides them
++     * (CHRONO TRIGGER: videos in a child of the window it renders to). */
++    if (wayland_surface_has_child_client(surface)) return FALSE;
+     return TRUE;
+ }
+ 
+@@ -6499,6 +6529,35 @@
+     return owner->stack_above_parent && owner->toplevel_wl_surface == surface->wl_surface;
+ }
+ 
++/* A child window started or stopped showing a client surface: move the one of
++ * the toplevel itself below or above the parent. Must be called with
++ * win_data_mutex held. */
++static void wayland_surface_update_owner_stacking(struct wayland_win_data *toplevel_data,
++                                                  struct wayland_surface *surface)
++{
++    struct wayland_client_surface *owner = toplevel_data->client_surface;
++    BOOL stack_above_parent;
++
++    if (!owner || !owner->wl_subsurface || owner->toplevel_wl_surface != surface->wl_surface) return;
++    if (!wayland_surface_can_restack_clients(surface)) return;
++
++    stack_above_parent = wayland_client_surface_should_stack_above_parent(
++            surface, owner, toplevel_data->hwnd, toplevel_data->hwnd,
++            toplevel_data->content_over_producer);
++    if (owner->stack_above_parent == stack_above_parent) return;
++
++    TRACE("hwnd=%p moving %s %s the parent\n", toplevel_data->hwnd,
++          debugstr_client_surface(&owner->client), stack_above_parent ? "above" : "below");
++    wayland_client_surface_stack(surface, owner, stack_above_parent);
++    if (!stack_above_parent) wayland_surface_request_client_restack(toplevel_data);
++    if (!toplevel_data->window_contents)
++    {
++        if (stack_above_parent) wayland_surface_attach_opaque_carrier(surface);
++        else wayland_surface_attach_transparent_carrier(surface);
++    }
++    wl_surface_commit(surface->wl_surface);
++}
++
+ void wayland_client_surface_attach(struct wayland_client_surface *client, HWND toplevel)
+ {
+     wayland_client_surface_attach_info(client, toplevel, NULL);
+@@ -6541,6 +6600,8 @@
+             if (surface && surface->carrier_attached && surface->carrier_opaque &&
+                 !wayland_client_surface_carrier_opaque(toplevel_data, surface, client, FALSE))
+                 wayland_surface_attach_transparent_carrier(surface);
++            if (surface && hwnd != previous_toplevel)
++                wayland_surface_update_owner_stacking(toplevel_data, surface);
+             wayland_win_data_release(toplevel_data);
+         }
+         return;
+@@ -6658,6 +6719,8 @@
+                                            stack_above_parent))
+         wl_surface_commit(surface->wl_surface);
+ 
++    if (hwnd != toplevel) wayland_surface_update_owner_stacking(toplevel_data, surface);
++
+     if (!toplevel_data->window_contents)
+     {
+         if (wayland_client_surface_carrier_opaque(toplevel_data, surface, client, stack_above_parent))
