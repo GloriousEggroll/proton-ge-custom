@@ -217,6 +217,38 @@ Its cause has not been established; do not attribute it to Mono, which
 had not loaded. That earlier exception loop was not present in the new
 capture.
 
+## XNA 4.0 `BlendFunction.Min`/`Max` ABI
+
+`fna/0003-blendfunction-match-xna-4-0-enum-values.patch` fixes the
+`BlendFunction` enum ordering mismatch between Microsoft XNA 4.0
+(`Min = 3`, `Max = 4`) and upstream FNA (`Max = 3`, `Min = 4`;
+[FNA#893](https://github.com/FNA-XNA/FNA/issues/893),
+[wine-mono#243](https://github.com/wine-mono/wine-mono/issues/243)).
+Pre-compiled Windows XNA 4.0 binaries bake the raw integer enum values
+into CIL and resolve `Microsoft.Xna.Framework.Graphics.BlendFunction` via
+Wine-Mono's type-forwarding stubs to `WineMono.FNA.dll`, causing every
+`Min` and `Max` blend operation to invert at runtime.
+
+The patch updates `BlendFunction` in `WineMono.FNA` to match XNA 4.0
+(`Min = 3`, `Max = 4`), defines an internal `FNA3D.FNA3D_BlendFunction`
+matching the release `FNA3D.dll` C ABI (`Max = 3`, `Min = 4`), and
+translates in `BlendState.ColorBlendFunction` and
+`BlendState.AlphaBlendFunction`. Because `Effect.XNABlendOp` and
+`PipelineCache` reference `BlendFunction` symbolically and go through
+`BlendState`'s accessors, effect render states and pipeline cache hashing
+remain consistent without modifying the release `FNA3D.dll` or XNA ABI
+stub assemblies.
+
+`tests/fna-blendfunction-xna-abi.cs` verifies runtime enum values,
+`BlendState` native-ABI translation, `Effect.XNABlendOp`,
+`PipelineCache` hashing/merging, and live GPU RGBA pixel output for raw
+XNA `Min` (3), `Max` (4), and packed 4-channel `Min`/`Max`/`Min` passes.
+Verified on Wine-Mono 11.3.0 across 32-bit x86 and 64-bit x64 on
+`SDLGPU` (Vulkan), `D3D11` (DXVK), and `OpenGL` (stock `WineMono.FNA.dll`
+corrupts packed `(60, 160, 0, 0)` to `(60, 255, 255, 255)`; patched
+produces exact `(60, 160, 0, 0)` and passes `tests/fna-reference-stencil.cs`
+on `SDLGPU` and `D3D11`).
+
 ## Settings.exe Icon Failure
 
 `0003-drawing-resolve-default-icon-dimensions.patch` fixes the immediate
