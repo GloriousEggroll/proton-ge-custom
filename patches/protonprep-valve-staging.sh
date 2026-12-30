@@ -1319,6 +1319,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- winewayland: show videos and 3D content in child windows of a window that renders itself"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-dont-cover-the-client-surfaces-of-child-windows.patch"
 
+    # https://github.com/GloriousEggroll/proton-ge-custom/issues/1193
+    echo "WINE: -PENDING- win32u: wait for discarded frames on the presenting queue only"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-wait-for-discarded-frames-on-the-presenting-queue-only.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests

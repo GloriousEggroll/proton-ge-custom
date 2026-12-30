@@ -1,0 +1,112 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] win32u: Wait for discarded frames on the presenting queue only.
+
+Frames for windows that are hidden, or that the compositor does not show, are
+released instead of presented. That path used vkDeviceWaitIdle() to wait until
+the GPU was done with the image. The call needs all queues of the device to be
+externally synchronized, but the application can submit to its other queues
+from other threads at the same time, and doesn't know about the wait.
+
+Space Engineers 2 renders to its main window while that is still hidden behind
+the splash screen, and submits from several threads. On NVIDIA it lost the
+device with Xid 32 and 13 at startup, in 14 of 24 launches of the reporter.
+A test program that presents to a hidden window while another thread submits
+to a second queue makes the validation layer report the queue in simultaneous
+use every time, and not once with this patch.
+
+Submit the present waits with a fence to the queue that is presented to, which
+the application has to synchronize already, and wait for the fence. Do it
+before the host present: with several swapchains in one present, the host
+present may have consumed the waits, and a fence says nothing about it.
+
+Reported-by: Javiooli
+Issue: https://github.com/GloriousEggroll/proton-ge-custom/issues/1193
+---
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -6682,6 +6682,41 @@
+     return res;
+ }
+ 
++/* Consume the present waits, and wait until the GPU is done with the images of a
++ * present. This only uses the queue that is presented to. The application may be
++ * submitting to the others from other threads, so it can't be vkDeviceWaitIdle():
++ * that needs all the queues of the device to be externally synchronized. */
++static VkResult discarded_present_wait( struct vulkan_device *device, struct vulkan_queue *queue,
++                                        const VkSemaphore *semaphores, uint32_t count )
++{
++    PFN_vkWaitForFences p_vkWaitForFences = (void *)p_vkGetDeviceProcAddr( device->host.device, "vkWaitForFences" );
++    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++    VkSubmitInfo submit = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO};
++    VkPipelineStageFlags stack_stages[16], *stages = stack_stages;
++    VkFence fence;
++    VkResult res;
++
++    if (!p_vkWaitForFences) return VK_ERROR_INITIALIZATION_FAILED;
++    if (count > ARRAY_SIZE(stack_stages) && !(stages = malloc( count * sizeof(*stages) )))
++        return VK_ERROR_OUT_OF_HOST_MEMORY;
++    for (uint32_t i = 0; i < count; i++) stages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++    submit.waitSemaphoreCount = count;
++    submit.pWaitSemaphores = semaphores;
++    submit.pWaitDstStageMask = stages;
++
++    if (!(res = device->p_vkCreateFence( device->host.device, &fence_info, NULL, &fence )))
++    {
++        pthread_mutex_lock( &producer_device_lock );
++        res = device->p_vkQueueSubmit( queue->host.queue, 1, &submit, fence );
++        pthread_mutex_unlock( &producer_device_lock );
++        if (!res) res = p_vkWaitForFences( device->host.device, 1, &fence, VK_TRUE, UINT64_MAX );
++        device->p_vkDestroyFence( device->host.device, fence, NULL );
++    }
++
++    if (stages != stack_stages) free( stages );
++    return res;
++}
++
+ static void append_present_pnext( const void ***tail, void *entry )
+ {
+     VkBaseInStructure *header = entry;
+@@ -7025,6 +7060,7 @@
+     uint32_t host_count = 0, hidden_count = 0;
+     BOOL skip_managed = FALSE;
+     BOOL managed_present_waits_consumed = FALSE;
++    VkResult hidden_res = VK_SUCCESS;
+     PFN_vkReleaseSwapchainImagesKHR release_images = get_host_release_swapchain_images( device );
+     BOOL can_release = !!release_images;
+     struct client_surface **prepared;
+@@ -7207,6 +7243,15 @@
+         present_info->pWaitSemaphores = &blit_sema;
+     }
+ 
++    /* The images of hidden windows can be released once the GPU is done with them.
++     * Wait first: nothing is left to wait for then for the other swapchains. */
++    if (hidden_count && !(hidden_res = discarded_present_wait( device, queue, present_info->pWaitSemaphores,
++                                                               present_info->waitSemaphoreCount )))
++    {
++        present_info->waitSemaphoreCount = 0;
++        managed_present_waits_consumed = TRUE;
++    }
++
+     res = VK_SUCCESS;
+     /* Host present consumes waits for host swapchains. */
+     if (host_count)
+@@ -7280,18 +7325,9 @@
+         else managed_present_waits_consumed = TRUE;
+     }
+ 
+-    /* Release images presented to hidden windows once the GPU is done with them. */
++    /* Release images presented to hidden windows. */
+     if (hidden_count)
+     {
+-        VkResult hidden_res = res < VK_SUCCESS ? res : VK_SUCCESS;
+-
+-        if (hidden_res == VK_SUCCESS)
+-        {
+-            pthread_mutex_lock( &producer_device_lock );
+-            hidden_res = device->p_vkDeviceWaitIdle( device->host.device );
+-            pthread_mutex_unlock( &producer_device_lock );
+-        }
+-
+         for (uint32_t k = 0; k < hidden_count; k++)
+         {
+             uint32_t i = hidden_indices[k];
