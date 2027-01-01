@@ -1,0 +1,184 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] winedmo: Cancel network requests when the source shuts down.
+
+IMFMediaSource::Shutdown() waits for the demux thread, which can be in a
+network read. HLS had no timeout, so an application that closes its player
+while the server is silent was blocked until the server sent something or
+closed the connection (VRChat freezes when a stalled video is reloaded). Other
+streams have a timeout of 15 s, and FFmpeg can start another request after
+one timed out.
+
+Give FFmpeg an interrupt callback and set its flag before taking the source
+lock in Shutdown(): a seek that waits for the same read holds the lock. Clear
+it before the demuxer is destroyed, RTSP and RTMP still send a last command.
+
+Use the 15 s timeout for HLS as well. Playback continues with a later segment
+when a server never finishes one, instead of waiting for it forever.
+
+https://github.com/GloriousEggroll/proton-ge-custom/issues/1202
+---
+--- a/dlls/winedmo/main.c
++++ b/dlls/winedmo/main.c
+@@ -70,6 +70,7 @@
+     context->stream = (UINT_PTR)stream;
+     context->length = stream_size;
+     context->position = 0;
++    context->cancel_io = (UINT_PTR)&stream->cancel_io;
+     context->capacity = BUFFER_SIZE;
+     context->size = 0;
+ 
+--- a/dlls/winedmo/media_source.c
++++ b/dlls/winedmo/media_source.c
+@@ -2203,6 +2203,11 @@
+ 
+     TRACE("%p.\n", iface);
+ 
++    /* The demux thread can be in a network request that the server doesn't answer, and a seek
++     * that waits for it holds the lock: cancel the request first. */
++    source->demux_thread_shutdown = true;
++    InterlockedExchange(&source->demuxer_stream.stream.cancel_io, TRUE);
++
+     EnterCriticalSection(&source->cs);
+ 
+     if (source->state == SOURCE_SHUTDOWN)
+@@ -2214,7 +2219,6 @@
+     source->state = SOURCE_SHUTDOWN;
+ 
+     /* Signal demux thread and all waiting stream queues to unblock. */
+-    source->demux_thread_shutdown = true;
+     source->read_flushing = TRUE;
+ 
+     for (unsigned int i = 0; i < source->stream_count; i++)
+@@ -2233,6 +2237,8 @@
+         source->demux_thread = NULL;
+     }
+ 
++    /* Let the protocols say goodbye to the server (RTSP, RTMP). */
++    InterlockedExchange(&source->demuxer_stream.stream.cancel_io, FALSE);
+     winedmo_demuxer_destroy(&source->demuxer);
+ 
+     IMFMediaEventQueue_Shutdown(source->event_queue);
+--- a/dlls/winedmo/unix_demuxer.c
++++ b/dlls/winedmo/unix_demuxer.c
+@@ -1155,7 +1155,8 @@
+  * requesting it: cookies that a later response sets are not sent with the
+  * requests after it (the HLS demuxer does not track them when the input is not
+  * its own), and a playlist that is not reduced is requested a second time. */
+-static struct hls_playlist *hls_playlist_create( const char *url, AVDictionary *options, struct hls_variant *variant )
++static struct hls_playlist *hls_playlist_create( const char *url, AVDictionary *options, const AVIOInterruptCB *interrupt,
++                                                 struct hls_variant *variant )
+ {
+     static const int max_size = 1 << 20, buffer_size = 4096;
+     struct hls_playlist *playlist;
+@@ -1167,7 +1168,7 @@
+     if (!(playlist = calloc( 1, sizeof(*playlist) ))) return NULL;
+ 
+     av_dict_copy( &tmp, options, 0 );
+-    ret = avio_open2( &playlist->source, url, AVIO_FLAG_READ, NULL, &tmp );
++    ret = avio_open2( &playlist->source, url, AVIO_FLAG_READ, interrupt, &tmp );
+     av_dict_free( &tmp );
+     if (ret < 0) goto failed;
+ 
+@@ -1217,7 +1218,9 @@
+     AVDictionary *tmp = NULL;
+     int ret;
+ 
+-    if (!(demuxer->hls_playlist = hls_playlist_create( url, options, &variant ))) return AVERROR(ENOSYS);
++    if (!(demuxer->hls_playlist = hls_playlist_create( url, options, &demuxer->ctx->interrupt_callback,
++                                                         &variant )))
++        return AVERROR(ENOSYS);
+ 
+     av_dict_copy( &tmp, options, 0 );
+     demuxer->ctx->pb = demuxer->hls_playlist->pb;
+@@ -1261,6 +1264,26 @@
+     return url && (av_stristart( url, "rtmp://", NULL ) || av_stristart( url, "rtmps://", NULL ));
+ }
+ 
++static int demuxer_interrupt_callback( void *opaque )
++{
++    struct stream_context *context = opaque;
++    return !!__atomic_load_n( (LONG *)(UINT_PTR)context->cancel_io, __ATOMIC_ACQUIRE );
++}
++
++/* FFmpeg blocks in a network request for as long as the server is silent, and
++ * starts the next one when it times out: let the client cancel them. A failed
++ * avformat_open_input() frees the context, the callback has to be set again. */
++static int demuxer_open_url( struct demuxer *demuxer, const char *url, const AVInputFormat *format, AVDictionary **options )
++{
++    if (!demuxer->ctx)
++    {
++        if (!(demuxer->ctx = avformat_alloc_context())) return AVERROR(ENOMEM);
++        demuxer->ctx->interrupt_callback.callback = demuxer_interrupt_callback;
++        demuxer->ctx->interrupt_callback.opaque = demuxer->stream_context;
++    }
++    return avformat_open_input( &demuxer->ctx, url, format, options );
++}
++
+ static void demuxer_free_context( struct demuxer *demuxer )
+ {
+     if (demuxer->ctx && demuxer->direct_url) avformat_close_input( &demuxer->ctx );
+@@ -1307,6 +1330,8 @@
+         /* Keep the URL as the base for playlists and let FFmpeg probe HTTP
+          * media regardless of its extension, without waiting for HTTP EOF. */
+         demuxer->direct_url = TRUE;
++        demuxer->ctx->interrupt_callback.callback = demuxer_interrupt_callback;
++        demuxer->ctx->interrupt_callback.opaque = demuxer->stream_context;
+         if (!(url = strdup( params->url ))) goto failed;
+         for (p = url; *p && *p != ':'; ++p) *p = av_tolower( *p );
+         if (!strncmp( url, "rtspt://", 8 ) || !strncmp( url, "rtspu://", 8 ))
+@@ -1325,7 +1350,7 @@
+         }
+         /* The timeout option of the rtmp protocol makes it listen for a connection instead. */
+         if (rtsp) av_dict_set( &options, "timeout", "15000000", 0 );
+-        else if (!hls) av_dict_set( &options, "rw_timeout", "15000000", 0 );
++        else av_dict_set( &options, "rw_timeout", "15000000", 0 );
+         if (progressive)
+         {
+             /* Replayed byte-range requests can be reset before media EOF. */
+@@ -1336,14 +1361,14 @@
+         }
+ 
+         ret = hls && !progressive ? demuxer_open_hls_variant( demuxer, url, input_format, options ) : AVERROR(ENOSYS);
+-        if (ret < 0) ret = avformat_open_input( &demuxer->ctx, url, input_format, &options );
++        if (ret < 0) ret = demuxer_open_url( demuxer, url, input_format, &options );
+         if (!rtsp && ret == AVERROR_HTTP_FORBIDDEN && !av_dict_get( options, "user_agent", NULL, 0 ))
+         {
+             WARN( "HTTP source returned 403, retrying with the legacy media user agent.\n" );
+             /* A failed open frees the context but preserves the input options.
+              * HLS also forwards this user agent to playlists and segments. */
+             if ((ret = av_dict_set( &options, "user_agent", "GStreamer souphttpsrc", 0 )) >= 0)
+-                ret = avformat_open_input( &demuxer->ctx, url, input_format, &options );
++                ret = demuxer_open_url( demuxer, url, input_format, &options );
+         }
+         free( url );
+         av_dict_free( &options );
+@@ -1526,7 +1551,8 @@
+         }
+     } while (!ret || ret == AVERROR(EAGAIN));
+ 
+-    ERR( "Failed to read packet from demuxer %p, error %s.\n", demuxer, debugstr_averr( ret ) );
++    if (ret == AVERROR_EXIT) TRACE( "Reading from demuxer %p was cancelled.\n", demuxer );
++    else ERR( "Failed to read packet from demuxer %p, error %s.\n", demuxer, debugstr_averr( ret ) );
+     return STATUS_END_OF_FILE;
+ }
+ 
+--- a/dlls/winedmo/unixlib.h
++++ b/dlls/winedmo/unixlib.h
+@@ -43,6 +43,7 @@
+     UINT64 stream; /* client-side stream handle */
+     UINT64 length; /* total length of the stream */
+     UINT64 position; /* current position in the stream */
++    UINT64 cancel_io; /* client-side pointer to the stream's cancel_io */
+ 
+     UINT32 capacity; /* total allocated capacity for the buffer */
+     UINT32 size; /* current data size in the buffer */
+--- a/include/wine/winedmo.h
++++ b/include/wine/winedmo.h
+@@ -38,6 +38,7 @@
+ {
+     NTSTATUS (CDECL *p_seek)( struct winedmo_stream *stream, UINT64 *pos );
+     NTSTATUS (CDECL *p_read)( struct winedmo_stream *stream, BYTE *buffer, ULONG *size );
++    LONG cancel_io; /* set from any thread to make the demuxer's network requests fail at once */
+ };
+ 
+ struct winedmo_demuxer   { UINT64 handle; };
