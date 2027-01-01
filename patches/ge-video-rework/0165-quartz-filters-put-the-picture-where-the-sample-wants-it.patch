@@ -1,0 +1,598 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] winedmo, qasf: Put the picture where the downstream sample
+ wants it.
+
+An allocator can attach a media type to its samples to ask for another layout.
+amstream's samples are DirectDraw surfaces: biWidth is the length of the
+surface's rows, and rcTarget is the place of the picture in the surface. The
+surface can be larger than the video.
+
+The video transform filters ignored a type with another size and wrote tightly
+packed rows into the larger surface, which shows as diagonal stripes
+(Theocracy's videos: 608x300 on a 640x480 surface). The DMO wrapper passed the
+size of the surface to the decoder, and the ASF reader only compared the
+heights. The transform filters and the ASF reader also forgot the layout when
+the graph was stopped, although a sample carries its type only once: the next
+video on the same sample was upside down.
+
+Keep decoding in the connected format and copy the picture into the sample
+when its rows, height or position differ. Also do this when the rows of the
+video are not a multiple of 4 bytes, since the decoders return them unaligned.
+
+https://github.com/GloriousEggroll/proton-ge-custom/issues/1203
+---
+--- a/include/wine/strmbase.h
++++ b/include/wine/strmbase.h
+@@ -50,6 +50,94 @@
+     return wine_dbg_sprintf("%s", rev);
+ }
+ 
++/* Where a decoder has to put its picture in the samples of the downstream
++ * allocator. A sample can be larger than the picture (a DirectDraw surface):
++ * biWidth is then the length of its rows, and rcTarget is the picture. */
++struct strmbase_video_layout
++{
++    LONG width, height;
++    BOOL bottom_up;
++    BOOL copy; /* the rows of a tightly packed picture don't fit, copy them */
++    RECT target;
++};
++
++static inline LONG strmbase_video_stride(LONG width, WORD bit_count)
++{
++    return ((width * bit_count + 31) / 32) * 4;
++}
++
++/* Returns FALSE if the picture would have to be scaled or cropped. */
++static inline BOOL strmbase_video_layout_init(struct strmbase_video_layout *layout,
++        const BITMAPINFOHEADER *picture, const VIDEOINFOHEADER *format)
++{
++    LONG width = picture->biWidth, height = abs(picture->biHeight);
++    const RECT *source = &format->rcSource, *target = &format->rcTarget;
++
++    layout->width = format->bmiHeader.biWidth;
++    layout->height = abs(format->bmiHeader.biHeight);
++    layout->bottom_up = format->bmiHeader.biHeight > 0;
++
++    if (layout->width == width && layout->height == height)
++    {
++        layout->target.left = layout->target.top = 0;
++        layout->target.right = width;
++        layout->target.bottom = height;
++        layout->copy = !!((width * picture->biBitCount) % 32);
++        return TRUE;
++    }
++
++    if (width <= 0 || height <= 0 || layout->width > 0x10000 || layout->height > 0x10000
++            || format->bmiHeader.biBitCount != picture->biBitCount)
++        return FALSE;
++    if ((source->left || source->top || source->right || source->bottom)
++            && (source->left || source->top || source->right != width || source->bottom != height))
++        return FALSE;
++    if (!target->left && !target->top && !target->right && !target->bottom
++            && layout->height == height && layout->width > width)
++    {
++        /* only longer rows */
++        layout->target.left = layout->target.top = 0;
++        layout->target.right = width;
++        layout->target.bottom = height;
++        layout->copy = TRUE;
++        return TRUE;
++    }
++    if (target->left < 0 || target->top < 0 || target->right > layout->width || target->bottom > layout->height
++            || target->right - target->left != width || target->bottom - target->top != height)
++        return FALSE;
++
++    layout->target = *target;
++    layout->copy = TRUE;
++    return TRUE;
++}
++
++/* Copy a picture into a sample. Returns the used size of the sample, or 0 if
++ * the picture or the sample is too small. */
++static inline DWORD strmbase_video_layout_copy(const struct strmbase_video_layout *layout, WORD bit_count,
++        BYTE *dst, DWORD dst_size, const BYTE *src, DWORD src_size, BOOL src_bottom_up)
++{
++    LONG width = layout->target.right - layout->target.left, height = layout->target.bottom - layout->target.top;
++    LONG dst_stride = strmbase_video_stride(layout->width, bit_count), src_stride, y;
++    DWORD row_size = width * bit_count / 8;
++
++    /* some decoders align their rows to 4 bytes, others don't */
++    src_stride = height ? src_size / height : 0;
++    if (!row_size || src_stride < row_size || (ULONGLONG)dst_stride * layout->height > dst_size)
++        return 0;
++    src_stride = min(src_stride, strmbase_video_stride(width, bit_count));
++
++    for (y = 0; y < height; ++y)
++    {
++        LONG dst_row = layout->target.top + y, src_row = y;
++
++        if (layout->bottom_up) dst_row = layout->height - 1 - dst_row;
++        if (src_bottom_up) src_row = height - 1 - src_row;
++        memcpy(dst + dst_row * dst_stride + layout->target.left * bit_count / 8,
++                src + src_row * src_stride, row_size);
++    }
++    return dst_stride * layout->height;
++}
++
+ /* Pin functions */
+ 
+ struct strmbase_pin
+--- a/dlls/qasf/asfreader.c
++++ b/dlls/qasf/asfreader.c
+@@ -168,11 +168,9 @@
+     WORD number;
+     AM_MEDIA_TYPE compressed_mt;
+ 
++    /* the format that the downstream allocator attached to its samples */
+     BOOL allocator_layout_valid;
+-    BOOL flip_allocator_rows;
+-    DWORD source_stride;
+-    DWORD allocator_stride;
+-    DWORD frame_height;
++    struct strmbase_video_layout allocator_layout;
+ };
+ 
+ struct asf_reader
+@@ -603,7 +601,6 @@
+         if (!stream->source.pin.peer)
+             continue;
+ 
+-        stream->allocator_layout_valid = FALSE;
+         if (FAILED(hr = IWMReaderAdvanced2_SetReceiveStreamSamples(reader_advanced, stream->number, compressed)))
+         {
+             WARN("Failed to set compressed delivery for stream %u, hr %#lx\n", i, hr);
+@@ -737,6 +734,8 @@
+     DWORD max_size;
+     HRESULT hr;
+ 
++    stream->allocator_layout_valid = FALSE;
++
+     TRACE("iface %p, allocator %p, req_props %p.\n", iface, allocator, req_props);
+ 
+     if (asf_stream_is_compressed(stream, &stream->source.pin.mt))
+@@ -1095,52 +1094,37 @@
+     return S_OK;
+ }
+ 
+-static BOOL get_rgb_layout(const AM_MEDIA_TYPE *mt, LONG *height, DWORD *stride)
++static const BITMAPINFOHEADER *get_rgb_header(const AM_MEDIA_TYPE *mt)
+ {
+     const BITMAPINFOHEADER *bitmap;
+-    DWORD width;
+ 
+     if (!IsEqualGUID(&mt->majortype, &MEDIATYPE_Video)
+             || !IsEqualGUID(&mt->formattype, &FORMAT_VideoInfo)
+             || mt->cbFormat < sizeof(VIDEOINFOHEADER))
+-        return FALSE;
++        return NULL;
+ 
+     bitmap = &((const VIDEOINFOHEADER *)mt->pbFormat)->bmiHeader;
+     if ((bitmap->biCompression != BI_RGB && bitmap->biCompression != BI_BITFIELDS)
+             || bitmap->biWidth <= 0 || !bitmap->biHeight || !bitmap->biBitCount)
+-        return FALSE;
+-
+-    width = bitmap->biWidth;
+-    *height = bitmap->biHeight;
+-    *stride = ((width * bitmap->biBitCount + 31) & ~31) / 8;
+-    return TRUE;
++        return NULL;
++    return bitmap;
+ }
+ 
+ static void update_allocator_layout(struct asf_stream *stream, IMediaSample *sample)
+ {
+-    LONG source_height, allocator_height;
+-    DWORD source_stride, allocator_stride;
++    const BITMAPINFOHEADER *header;
+     AM_MEDIA_TYPE *sample_mt;
+-    HRESULT hr;
+ 
+-    if ((hr = IMediaSample_GetMediaType(sample, &sample_mt)) != S_OK)
++    if (IMediaSample_GetMediaType(sample, &sample_mt) != S_OK)
+         return;
+ 
+-    stream->allocator_layout_valid = FALSE;
+-    if (IsEqualGUID(&stream->source.pin.mt.subtype, &sample_mt->subtype)
+-            && get_rgb_layout(&stream->source.pin.mt, &source_height, &source_stride)
+-            && get_rgb_layout(sample_mt, &allocator_height, &allocator_stride)
+-            && labs(source_height) == labs(allocator_height))
+-    {
+-        stream->allocator_layout_valid = TRUE;
+-        stream->flip_allocator_rows = (source_height < 0) != (allocator_height < 0);
+-        stream->source_stride = source_stride;
+-        stream->allocator_stride = allocator_stride;
+-        stream->frame_height = labs(source_height);
+-        TRACE("Allocator RGB layout is %s, source stride %lu, allocator stride %lu, height %lu.\n",
+-                stream->flip_allocator_rows ? "inverted" : "matching",
+-                source_stride, allocator_stride, stream->frame_height);
+-    }
++    stream->allocator_layout_valid = IsEqualGUID(&stream->source.pin.mt.subtype, &sample_mt->subtype)
++            && (header = get_rgb_header(&stream->source.pin.mt)) && get_rgb_header(sample_mt)
++            && strmbase_video_layout_init(&stream->allocator_layout, header, (const VIDEOINFOHEADER *)sample_mt->pbFormat);
++    if (stream->allocator_layout_valid)
++        TRACE("Picture at %s of %ldx%ld samples, %s.\n", wine_dbgstr_rect(&stream->allocator_layout.target),
++                stream->allocator_layout.width, stream->allocator_layout.height,
++                stream->allocator_layout.bottom_up ? "bottom-up" : "top-down");
+ 
+     DeleteMediaType(sample_mt);
+ }
+@@ -1154,7 +1138,8 @@
+     IMediaSample *media_sample = NULL;
+     struct buffer *buffer;
+     DWORD buffer_len;
+-    BYTE *src, *dst, *src_row, *dst_row;
++    const BITMAPINFOHEADER *header;
++    BYTE *src, *dst;
+     HRESULT hr = S_OK;
+ 
+     TRACE("iface %p, output %lu, time %I64u, duration %I64u, flags %#lx, sample %p, context %p.\n",
+@@ -1197,21 +1182,15 @@
+             return hr;
+         }
+ 
+-        if (stream->allocator_layout_valid && stream->flip_allocator_rows
+-                && (ULONGLONG)stream->source_stride * stream->frame_height <= buffer_len
+-                && (ULONGLONG)stream->allocator_stride * stream->frame_height
+-                <= (DWORD)IMediaSample_GetSize(media_sample))
++        if (stream->allocator_layout_valid)
+         {
+-            DWORD copy_size = min(stream->source_stride, stream->allocator_stride);
+-            DWORD row;
+-
+-            src_row = src + stream->source_stride * (stream->frame_height - 1);
+-            dst_row = dst;
+-            for (row = 0; row < stream->frame_height; ++row)
++            header = get_rgb_header(&stream->source.pin.mt);
++            if (!(buffer_len = strmbase_video_layout_copy(&stream->allocator_layout, header->biBitCount, dst,
++                    IMediaSample_GetSize(media_sample), src, buffer_len, header->biHeight > 0)))
+             {
+-                memcpy(dst_row, src_row, copy_size);
+-                src_row -= stream->source_stride;
+-                dst_row += stream->allocator_stride;
++                WARN("The picture doesn't fit the sample.\n");
++                IMediaSample_Release(media_sample);
++                return VFW_E_BUFFER_OVERFLOW;
+             }
+         }
+         else
+--- a/dlls/qasf/dmowrapper.c
++++ b/dlls/qasf/dmowrapper.c
+@@ -27,6 +27,11 @@
+     IMediaBuffer IMediaBuffer_iface;
+     IMediaSample *sample;
+     DWORD len;
++
++    /* The DMO writes here when the sample has other rows than the picture. */
++    struct strmbase_video_layout layout;
++    BYTE *picture;
++    DWORD picture_size;
+ };
+ 
+ struct dmo_wrapper_source
+@@ -103,7 +108,7 @@
+ 
+     TRACE("iface %p, len %p.\n", iface, len);
+ 
+-    *len = IMediaSample_GetSize(buffer->sample);
++    *len = buffer->layout.copy ? buffer->picture_size : IMediaSample_GetSize(buffer->sample);
+     return S_OK;
+ }
+ 
+@@ -115,7 +120,9 @@
+ 
+     if (len)
+         *len = buffer->len;
+-    if (data)
++    if (data && buffer->layout.copy)
++        *data = buffer->picture;
++    else if (data)
+         return IMediaSample_GetPointer(buffer->sample, data);
+     return S_OK;
+ }
+@@ -225,6 +232,73 @@
+     }
+ }
+ 
++static const BITMAPINFOHEADER *get_rgb_video_header(const AM_MEDIA_TYPE *mt)
++{
++    if (!IsEqualGUID(&mt->majortype, &MEDIATYPE_Video) || !IsEqualGUID(&mt->formattype, &FORMAT_VideoInfo)
++            || mt->cbFormat < sizeof(VIDEOINFOHEADER) || !mt->pbFormat)
++        return NULL;
++    if (!IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_RGB24) && !IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_RGB32)
++            && !IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_RGB565) && !IsEqualGUID(&mt->subtype, &MEDIASUBTYPE_RGB555))
++        return NULL;
++    return &((const VIDEOINFOHEADER *)mt->pbFormat)->bmiHeader;
++}
++
++/* A sample can be a DirectDraw surface that is larger than the picture. The DMO
++ * would scale to a type with the size of the surface, so keep its frame size
++ * and copy the picture into the sample. */
++static BOOL set_sample_layout(struct dmo_wrapper_source *source, IMediaObject *dmo, DWORD index, const AM_MEDIA_TYPE *mt)
++{
++    const BITMAPINFOHEADER *header = get_rgb_video_header(&source->pin.pin.mt);
++    struct buffer *buffer = &source->buffer;
++    struct strmbase_video_layout layout;
++    AM_MEDIA_TYPE top_down_mt;
++    DWORD size;
++
++    buffer->layout.copy = FALSE;
++    if (!header || !get_rgb_video_header(mt) || !IsEqualGUID(&mt->subtype, &source->pin.pin.mt.subtype)
++            || !strmbase_video_layout_init(&layout, header, (const VIDEOINFOHEADER *)mt->pbFormat) || !layout.copy)
++        return FALSE;
++
++    size = strmbase_video_stride(header->biWidth, header->biBitCount) * abs(header->biHeight);
++    if (buffer->picture_size != size)
++    {
++        free(buffer->picture);
++        buffer->picture_size = 0;
++        if (!(buffer->picture = malloc(size)))
++            return FALSE;
++        buffer->picture_size = size;
++    }
++
++    if (header->biHeight > 0 && SUCCEEDED(CopyMediaType(&top_down_mt, &source->pin.pin.mt)))
++    {
++        ((VIDEOINFOHEADER *)top_down_mt.pbFormat)->bmiHeader.biHeight = -header->biHeight;
++        if (SUCCEEDED(IMediaObject_SetOutputType(dmo, index, (const DMO_MEDIA_TYPE *)&top_down_mt, 0)))
++        {
++            FreeMediaType(&source->pin.pin.mt);
++            source->pin.pin.mt = top_down_mt;
++        }
++        else
++            FreeMediaType(&top_down_mt);
++    }
++
++    TRACE("Picture at %s of %ldx%ld samples.\n", wine_dbgstr_rect(&layout.target), layout.width, layout.height);
++    buffer->layout = layout;
++    return TRUE;
++}
++
++static BOOL copy_picture_to_sample(struct dmo_wrapper_source *source)
++{
++    const BITMAPINFOHEADER *header = get_rgb_video_header(&source->pin.pin.mt);
++    struct buffer *buffer = &source->buffer;
++    BYTE *data;
++
++    if (!header || FAILED(IMediaSample_GetPointer(buffer->sample, &data)))
++        return FALSE;
++    buffer->len = strmbase_video_layout_copy(&buffer->layout, header->biBitCount, data,
++            IMediaSample_GetSize(buffer->sample), buffer->picture, buffer->len, header->biHeight > 0);
++    return !!buffer->len;
++}
++
+ static HRESULT get_output_samples(struct dmo_wrapper *filter, IMediaObject *dmo)
+ {
+     AM_MEDIA_TYPE *mt;
+@@ -248,7 +322,9 @@
+             {
+                 TRACE("Source %lu: dynamic format change.\n", i);
+                 strmbase_dump_media_type(mt);
+-                if (SUCCEEDED(hr = IMediaObject_SetOutputType(dmo, i, mt, 0)))
++                if (set_sample_layout(&filter->sources[i], dmo, i, mt))
++                    hr = S_OK;
++                else if (SUCCEEDED(hr = IMediaObject_SetOutputType(dmo, i, mt, 0)))
+                 {
+                     FreeMediaType(&filter->sources[i].pin.pin.mt);
+                     CopyMediaType(&filter->sources[i].pin.pin.mt, mt);
+@@ -313,6 +389,14 @@
+             if (!buffers[i].pBuffer)
+                 continue;
+ 
++            if (filter->sources[i].buffer.layout.copy && filter->sources[i].buffer.len
++                    && !copy_picture_to_sample(&filter->sources[i]))
++            {
++                WARN("The picture doesn't fit the sample.\n");
++                release_output_samples(filter);
++                return E_FAIL;
++            }
++
+             IMediaSample_SetActualDataLength(sample, filter->sources[i].buffer.len);
+ 
+             if (IMediaSample_GetActualDataLength(sample))
+@@ -701,6 +785,7 @@
+ 
+     IMediaObject_SetOutputType(dmo, impl_source_from_strmbase_pin(&iface->pin) - filter->sources,
+             NULL, DMO_SET_TYPEF_CLEAR);
++    impl_source_from_strmbase_pin(&iface->pin)->buffer.layout.copy = FALSE;
+ 
+     IMediaObject_Release(dmo);
+ }
+@@ -884,6 +969,7 @@
+     {
+         strmbase_passthrough_cleanup(&filter->sources[i].passthrough);
+         strmbase_source_cleanup(&filter->sources[i].pin);
++        free(filter->sources[i].buffer.picture);
+     }
+     free(filter->sinks);
+     free(filter->sources);
+--- a/dlls/winedmo/quartz_transform.c
++++ b/dlls/winedmo/quartz_transform.c
+@@ -54,6 +54,11 @@
+     bool have_video_input;
+     bool have_decoded_output;
+     bool output_bottom_up;
++    /* the format that the downstream allocator attached to its samples */
++    bool have_sample_layout;
++    struct strmbase_video_layout sample_layout;
++    BYTE *picture;
++    DWORD picture_size;
+     /* the codec data after a FORMAT_VideoInfo header goes to the decoder */
+     bool video_info_extradata;
+     REFERENCE_TIME next_output_time;
+@@ -162,6 +167,7 @@
+     strmbase_sink_cleanup(&filter->sink);
+     strmbase_filter_cleanup(&filter->filter);
+ 
++    free(filter->picture);
+     free(filter);
+ }
+ 
+@@ -242,7 +248,12 @@
+             output_fmt.guidFormat = source_mt->subtype;
+             output_fmt.videoInfo.dwWidth = vih->bmiHeader.biWidth;
+             output_fmt.videoInfo.dwHeight = abs(vih->bmiHeader.biHeight);
+-            filter->output_bottom_up = vih->bmiHeader.biHeight > 0 && is_rgb_video_subtype(&source_mt->subtype);
++            /* A sample carries its format only when it changes, so the last
++             * one stays valid after a stop. */
++            if (!filter->have_sample_layout && is_rgb_video_subtype(&source_mt->subtype))
++                strmbase_video_layout_init(&filter->sample_layout, &vih->bmiHeader, vih);
++            filter->output_bottom_up = is_rgb_video_subtype(&source_mt->subtype)
++                    && (filter->sample_layout.copy ? vih->bmiHeader.biHeight > 0 : filter->sample_layout.bottom_up);
+             if (filter->output_bottom_up)
+                 output_fmt.videoInfo.VideoFlags |= MFVideoFlag_BottomUpLinearRep;
+             if (vih->AvgTimePerFrame)
+@@ -457,11 +468,13 @@
+ 
+ /* Allocators such as amstream's DirectDraw stream attach a media type to the
+  * sample to request top-down output into surface memory, while the connected
+- * type stays bottom-up. Follow the requested row order. */
+-static void transform_update_output_orientation(struct transform *filter, IMediaSample *sample)
++ * type stays bottom-up. The surface can also be larger than the picture.
++ * Follow the requested row order, row length and position. */
++static void transform_update_sample_layout(struct transform *filter, IMediaSample *sample)
+ {
+     const AM_MEDIA_TYPE *source_mt = &filter->source.pin.mt;
+     const VIDEOINFOHEADER *vih, *new_vih;
++    struct strmbase_video_layout layout;
+     MFVIDEOFORMAT output_fmt = {0};
+     AM_MEDIA_TYPE *mt;
+     bool bottom_up;
+@@ -480,16 +493,20 @@
+ 
+     vih = (const VIDEOINFOHEADER *)source_mt->pbFormat;
+     new_vih = (const VIDEOINFOHEADER *)mt->pbFormat;
+-    if (new_vih->bmiHeader.biWidth != vih->bmiHeader.biWidth
+-            || abs(new_vih->bmiHeader.biHeight) != abs(vih->bmiHeader.biHeight))
++    if (!strmbase_video_layout_init(&layout, &vih->bmiHeader, new_vih))
+     {
+         FIXME("Ignoring dynamic format change to %ldx%ld.\n",
+                 new_vih->bmiHeader.biWidth, new_vih->bmiHeader.biHeight);
+         goto done;
+     }
+ 
+-    bottom_up = new_vih->bmiHeader.biHeight > 0;
+-    if (bottom_up == filter->output_bottom_up)
++    TRACE("Picture at %s of %ldx%ld samples.\n", wine_dbgstr_rect(&layout.target),
++            new_vih->bmiHeader.biWidth, new_vih->bmiHeader.biHeight);
++    filter->sample_layout = layout;
++    filter->have_sample_layout = true;
++
++    bottom_up = layout.bottom_up;
++    if (layout.copy || bottom_up == filter->output_bottom_up)
+         goto done;
+ 
+     TRACE("Switching output to %s rows.\n", bottom_up ? "bottom-up" : "top-down");
+@@ -517,6 +534,35 @@
+     DeleteMediaType(mt);
+ }
+ 
++/* The buffer for a picture that is copied into the sample afterwards, or NULL
++ * if the decoder can write into the sample. */
++static HRESULT transform_get_picture_buffer(struct transform *filter, BYTE **picture, UINT32 *size)
++{
++    const AM_MEDIA_TYPE *mt = &filter->source.pin.mt;
++    const BITMAPINFOHEADER *header;
++    DWORD needed;
++
++    *picture = NULL;
++    if (!IsEqualGUID(&mt->majortype, &MEDIATYPE_Video) || !is_rgb_video_subtype(&mt->subtype)
++            || !filter->sample_layout.copy)
++        return S_OK;
++
++    header = &((const VIDEOINFOHEADER *)mt->pbFormat)->bmiHeader;
++    needed = strmbase_video_stride(header->biWidth, header->biBitCount) * abs(header->biHeight);
++    if (filter->picture_size < needed)
++    {
++        free(filter->picture);
++        filter->picture_size = 0;
++        if (!(filter->picture = malloc(needed)))
++            return E_OUTOFMEMORY;
++        filter->picture_size = needed;
++    }
++
++    *picture = filter->picture;
++    *size = needed;
++    return S_OK;
++}
++
+ static HRESULT transform_drain_output(struct transform *filter, BOOL *delivered, BOOL drain_all)
+ {
+     DWORD out_flags;
+@@ -530,14 +576,14 @@
+     {
+         IMediaSample *output_sample;
+         INT64 out_pts, out_dur;
+-        BYTE *out_data;
++        BYTE *out_data, *picture;
+ 
+         hr = IMemAllocator_GetBuffer(filter->source.pAllocator, &output_sample, NULL, NULL, 0);
+         if (FAILED(hr))
+             return hr;
+ 
+         if (IsEqualGUID(&filter->source.pin.mt.majortype, &MEDIATYPE_Video))
+-            transform_update_output_orientation(filter, output_sample);
++            transform_update_sample_layout(filter, output_sample);
+ 
+         if (FAILED(hr = IMediaSample_GetPointer(output_sample, &out_data)))
+         {
+@@ -545,6 +591,11 @@
+             return hr;
+         }
+         out_size = IMediaSample_GetSize(output_sample);
++        if (FAILED(hr = transform_get_picture_buffer(filter, &picture, &out_size)))
++        {
++            IMediaSample_Release(output_sample);
++            return hr;
++        }
+ 
+         EnterCriticalSection(&filter->filter.stream_cs);
+         if (!filter->winedmo_transform.handle)
+@@ -553,7 +604,7 @@
+             IMediaSample_Release(output_sample);
+             break;
+         }
+-        status = winedmo_transform_get_output(filter->winedmo_transform, out_data, &out_size, &out_pts, &out_dur, &out_flags);
++        status = winedmo_transform_get_output(filter->winedmo_transform, picture ? picture : out_data, &out_size, &out_pts, &out_dur, &out_flags);
+         LeaveCriticalSection(&filter->filter.stream_cs);
+         if (status == STATUS_MORE_PROCESSING_REQUIRED || status == STATUS_END_OF_FILE)
+         {
+@@ -578,6 +629,15 @@
+             continue;
+         }
+ 
++        if (picture && !(out_size = strmbase_video_layout_copy(&filter->sample_layout,
++                ((const VIDEOINFOHEADER *)filter->source.pin.mt.pbFormat)->bmiHeader.biBitCount,
++                out_data, IMediaSample_GetSize(output_sample), picture, out_size, filter->output_bottom_up)))
++        {
++            WARN("The picture doesn't fit the sample.\n");
++            IMediaSample_Release(output_sample);
++            return E_FAIL;
++        }
++
+         IMediaSample_SetActualDataLength(output_sample, out_size);
+         if (filter->synthesize_video_timestamps
+                 && IsEqualGUID(&filter->source.pin.mt.formattype, &FORMAT_VideoInfo)
+@@ -903,6 +963,14 @@
+     return filter->ops->source_decide_buffer_size(filter, allocator, props);
+ }
+ 
++static void transform_source_disconnect(struct strmbase_source *pin)
++{
++    struct transform *filter = impl_from_strmbase_filter(pin->pin.filter);
++
++    filter->have_sample_layout = false;
++    memset(&filter->sample_layout, 0, sizeof(filter->sample_layout));
++}
++
+ static const struct strmbase_source_ops source_ops =
+ {
+     .base.pin_query_accept = transform_source_query_accept,
+@@ -911,6 +979,7 @@
+     .pfnAttemptConnection = BaseOutputPinImpl_AttemptConnection,
+     .pfnDecideAllocator = BaseOutputPinImpl_DecideAllocator,
+     .pfnDecideBufferSize = transform_source_DecideBufferSize,
++    .source_disconnect = transform_source_disconnect,
+ };
+ 
+ static struct transform *impl_from_sink_IQualityControl(IQualityControl *iface)
