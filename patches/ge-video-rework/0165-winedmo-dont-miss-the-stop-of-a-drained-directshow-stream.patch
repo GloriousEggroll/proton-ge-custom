@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Alexandre Derumier <aderumier@gmail.com>
+Date: Fri, 1 Jan 2027 09:00:00 +0100
+Subject: [PATCH] winedmo: Don't miss the stop of a drained DirectShow stream.
+
+After EndOfStream, a stream thread slept on eos_cv without checking any
+state. An application that stops the graph as soon as its sound ends could
+have dmo_parser_cleanup_stream() send all its wakes before that sleep: the
+thread never woke, and the stop waited for it forever. Sleep on
+flushing_cv instead, with the streaming state and the flush generation
+checked under streaming_cs; eos_cv is not needed anymore.
+
+The wait for a packet had the same race: the streaming state was only
+checked after the sleep, and queue_cv woken without queue_cs. The demuxer
+thread's wait at the end of the file could miss a whole seek: it checks
+the flush generation too.
+
+After Dark (UNIS's arcade gun game) plays its voices through amstream and
+stops each one at its end: the game froze at random, its last sound
+looping.
+---
+--- a/dlls/winedmo/winedmo_quartz_parser.c
++++ b/dlls/winedmo/winedmo_quartz_parser.c
+@@ -187,7 +187,6 @@
+ 
+     /* held during IMemInputPin_Receive; seeking acquires to serialize */
+     CRITICAL_SECTION flushing_cs;
+-    CONDITION_VARIABLE eos_cv;
+ 
+     bool eos;       /* demuxer reached end for this stream */
+     bool eos_sent;  /* EndOfStream sent downstream */
+@@ -251,6 +250,13 @@
+     LeaveCriticalSection(&filter->streaming_cs);
+ }
+ 
++static void dmo_parser_wake_stream_thread(struct dmo_parser_source *pin)
++{
++    EnterCriticalSection(&pin->queue_cs);
++    WakeConditionVariable(&pin->queue_cv);
++    LeaveCriticalSection(&pin->queue_cs);
++}
++
+ static void dmo_parser_source_flush_queue(struct dmo_parser_source *pin)
+ {
+     struct dmo_parser *filter = CONTAINING_RECORD(pin->pin.pin.filter, struct dmo_parser, filter);
+@@ -654,7 +660,7 @@
+ 
+     /* Wake stream threads that may be sleeping on queue_cv. */
+     for (i = 0; i < filter->source_count; ++i)
+-        WakeConditionVariable(&filter->sources[i]->queue_cv);
++        dmo_parser_wake_stream_thread(filter->sources[i]);
+ 
+     /* Flush downstream first: a stream thread holds its pin's flushing_cs during Receive, and
+      * a renderer may block in Receive until it is flushed (Windows parsers do the same). */
+@@ -697,7 +703,6 @@
+     {
+         if (dmo_parser_source_is_active(filter->sources[i]))
+         {
+-            WakeConditionVariable(&filter->sources[i]->eos_cv);
+             WakeConditionVariable(&filter->sources[i]->queue_cv);
+             LeaveCriticalSection(&filter->sources[i]->flushing_cs);
+         }
+@@ -1028,7 +1033,6 @@
+ 
+     InitializeCriticalSectionEx(&pin->flushing_cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
+     pin->flushing_cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": pin.flushing_cs");
+-    InitializeConditionVariable(&pin->eos_cv);
+     CopyMediaType(&pin->stream_mt, mt);
+     pin->selected = IsEqualGUID(&mt->majortype, &MEDIATYPE_Video)
+             || !dmo_parser_has_selected_stream_type(filter, &mt->majortype);
+@@ -1044,10 +1048,12 @@
+ 
+ static void dmo_parser_source_send_eos(struct dmo_parser_source *pin);
+ 
+-static void dmo_parser_wait_for_seek_or_stop(struct dmo_parser *filter)
++/* Wait until the stream stops, or a seek newer than flush_generation begins. The
++ * generation tells a seek that was already over before the wait started. */
++static void dmo_parser_wait_for_seek_or_stop(struct dmo_parser *filter, unsigned int flush_generation)
+ {
+     EnterCriticalSection(&filter->streaming_cs);
+-    while (filter->streaming && !filter->flushing)
++    while (filter->streaming && !filter->flushing && flush_generation == filter->read_flush_generation)
+         SleepConditionVariableCS(&filter->flushing_cv, &filter->streaming_cs, INFINITE);
+     LeaveCriticalSection(&filter->streaming_cs);
+ }
+@@ -1221,7 +1227,7 @@
+                         dmo_parser_source_send_eos(pin);
+                 }
+ 
+-                dmo_parser_wait_for_seek_or_stop(filter);
++                dmo_parser_wait_for_seek_or_stop(filter, flush_generation);
+                 continue;
+             }
+             else
+@@ -1369,6 +1375,7 @@
+ 
+     for (;;)
+     {
++        unsigned int flush_generation;
+         struct dmo_packet *pkt;
+         bool eos_now;
+ 
+@@ -1381,15 +1388,15 @@
+             LeaveCriticalSection(&filter->streaming_cs);
+             break;
+         }
++        flush_generation = filter->read_flush_generation;
+         LeaveCriticalSection(&filter->streaming_cs);
+ 
+         /* Wait for a packet or EOS. */
+         EnterCriticalSection(&pin->queue_cs);
+         while (list_empty(&pin->packet_queue) && !pin->eos)
+         {
+-            SleepConditionVariableCS(&pin->queue_cv, &pin->queue_cs, INFINITE);
+-
+-            /* Re-check streaming/flushing after wake. */
++            /* Check streaming/flushing before each sleep: they change before
++             * dmo_parser_wake_stream_thread() takes queue_cs, so the wake cannot be missed. */
+             EnterCriticalSection(&filter->streaming_cs);
+             if (!filter->streaming || filter->flushing)
+             {
+@@ -1398,6 +1405,8 @@
+                 goto next_iter;
+             }
+             LeaveCriticalSection(&filter->streaming_cs);
++
++            SleepConditionVariableCS(&pin->queue_cv, &pin->queue_cs, INFINITE);
+         }
+ 
+         eos_now = pin->eos && list_empty(&pin->packet_queue);
+@@ -1409,10 +1418,8 @@
+             WARN("Stream thread for pin %p reached drained EOS.\n", pin);
+             dmo_parser_source_send_eos(pin);
+ 
+-            /* Sleep until a seek resets things. */
+-            EnterCriticalSection(&pin->flushing_cs);
+-            SleepConditionVariableCS(&pin->eos_cv, &pin->flushing_cs, INFINITE);
+-            LeaveCriticalSection(&pin->flushing_cs);
++            /* Sleep until a seek resets things, or the stream stops. */
++            dmo_parser_wait_for_seek_or_stop(filter, flush_generation);
+             continue;
+         }
+ 
+@@ -1657,7 +1664,6 @@
+     for (i = 0; i < filter->source_count; ++i)
+     {
+         WakeConditionVariable(&filter->sources[i]->queue_cv);
+-        WakeConditionVariable(&filter->sources[i]->eos_cv);
+     }
+     WakeAllConditionVariable(&filter->flushing_cv);
+ 
+@@ -1690,8 +1696,7 @@
+     for (i = 0; i < filter->source_count; ++i)
+     {
+         struct dmo_parser_source *pin = filter->sources[i];
+-        WakeConditionVariable(&pin->queue_cv);
+-        WakeConditionVariable(&pin->eos_cv);
++        dmo_parser_wake_stream_thread(pin);
+     }
+ 
+     /* Wait for demux thread. */
+@@ -1711,8 +1716,6 @@
+         IMemAllocator_Decommit(pin->pin.pAllocator);
+         if (pin->thread)
+         {
+-            WakeConditionVariable(&pin->eos_cv);
+-            WakeConditionVariable(&pin->queue_cv);
+             WaitForSingleObject(pin->thread, INFINITE);
+             CloseHandle(pin->thread);
+             pin->thread = NULL;
+-- 
+2.51.0
