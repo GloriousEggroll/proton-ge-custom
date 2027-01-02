@@ -41,6 +41,8 @@ apply_all_in_dir() {
     apply_patch "../patches/dxvk/dxgi-auto-detect-hdr.patch"
     # StarCraft II: avoid GPU hangs with D3D9 constant buffer streaming on Navi 10 (#790, #845).
     apply_patch "../patches/dxvk/starcraft2-disable-constant-buffer-streaming-on-navi10.patch"
+    # Record the D3D11 texture mapping and UMA capabilities seen by the game.
+    apply_patch "../patches/dxvk/d3d11-log-options2.patch"
     popd
 
     pushd d7vk
