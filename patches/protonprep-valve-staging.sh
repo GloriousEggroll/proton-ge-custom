@@ -1334,6 +1334,11 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- win32u: let the helper window of Hunt: Showdown take the focus"
     apply_patch "../patches/wine-hotfixes/pending/win32u-let-hunt-showdowns-helper-window-take-the-focus.patch"
 
+    # Steam Flatpak on KDE with Wine-Wayland: games showed up as Steam in the taskbar, current KWin only accepts app IDs that start with the Flatpak's ID
+    # https://github.com/GloriousEggroll/proton-ge-custom/issues/1208
+    echo "WINE: -PENDING- Prefix the Wayland app ID with the Flatpak ID on KDE"
+    apply_patch "../patches/wine-hotfixes/pending/winewayland-prefix-the-app-id-with-the-flatpak-id-on-kde.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
