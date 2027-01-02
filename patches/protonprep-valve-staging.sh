@@ -1335,6 +1335,10 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- winewayland: capture the whole window on GNOME"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-capture-the-whole-window-on-gnome.patch"
 
+    # https://github.com/GloriousEggroll/proton-ge-custom/issues/1199
+    echo "WINE: -PENDING- win32u: let the helper window of Hunt: Showdown take the focus"
+    apply_patch "../patches/wine-hotfixes/pending/win32u-let-hunt-showdowns-helper-window-take-the-focus.patch"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
