@@ -1,0 +1,210 @@
+From f1301831c739c400b9923cc951657c28bcdf87c5 Mon Sep 17 00:00:00 2001
+From: David Szendrei <618011+pocker@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 12:14:40 +0100
+Subject: [PATCH] bluetoothapis, windows.devices.bluetooth: fix radio enumeration and
+ adapter capability getters
+
+
+diff --git a/dlls/bluetoothapis/main.c b/dlls/bluetoothapis/main.c
+index a25e9ce..c70214d 100644
+--- a/dlls/bluetoothapis/main.c
++++ b/dlls/bluetoothapis/main.c
+@@ -173,6 +173,52 @@ static BOOL device_find_next( struct bluetooth_find_device *find, BLUETOOTH_DEVI
+     return FALSE;
+ }
+ 
++/* Run the device query on every local radio and merge the results into one list. */
++static BTH_DEVICE_INFO_LIST *radio_get_all_devices( const BLUETOOTH_DEVICE_SEARCH_PARAMS *params )
++{
++    BLUETOOTH_FIND_RADIO_PARAMS radio_params = { sizeof( radio_params ) };
++    BTH_DEVICE_INFO_LIST *merged = NULL;
++    HBLUETOOTH_RADIO_FIND find;
++    HANDLE radio;
++
++    if (!(find = BluetoothFindFirstRadio( &radio_params, &radio )))
++        return NULL;
++
++    do
++    {
++        BTH_DEVICE_INFO_LIST *list;
++
++        if (params->fIssueInquiry && radio_set_inquiry( radio, TRUE ))
++        {
++            Sleep( params->cTimeoutMultiplier * 1280 );
++            radio_set_inquiry( radio, FALSE );
++        }
++        list = radio_get_devices( radio );
++        CloseHandle( radio );
++        if (!list) continue;
++
++        if (!merged) merged = list;
++        else
++        {
++            ULONG total = merged->numOfDevices + list->numOfDevices;
++            BTH_DEVICE_INFO_LIST *bigger = realloc( merged, offsetof( BTH_DEVICE_INFO_LIST, deviceList[max( total, 1 )] ) );
++
++            if (bigger)
++            {
++                memcpy( &bigger->deviceList[bigger->numOfDevices], list->deviceList,
++                        list->numOfDevices * sizeof( list->deviceList[0] ) );
++                bigger->numOfDevices = total;
++                merged = bigger;
++            }
++            free( list );
++        }
++    } while (BluetoothFindNextRadio( find, &radio ));
++    BluetoothFindRadioClose( find );
++
++    if (!merged) SetLastError( ERROR_NO_MORE_ITEMS );
++    return merged;
++}
++
+ /*********************************************************************
+  *  BluetoothFindFirstDevice
+  */
+@@ -201,23 +247,24 @@ HBLUETOOTH_DEVICE_FIND WINAPI BluetoothFindFirstDevice( BLUETOOTH_DEVICE_SEARCH_
+     }
+     if (!params->hRadio)
+     {
+-        /* TODO: Perform device inquiry on all local radios */
+-        FIXME( "semi-stub!\n" );
+-        SetLastError( ERROR_INVALID_PARAMETER );
+-        return NULL;
++        /* Windows documents a NULL radio as "all local radios". */
++        if (!(device_list = radio_get_all_devices( params )))
++            return NULL;
+     }
+-
+-    if (params->fIssueInquiry)
++    else
+     {
+-        if (!radio_set_inquiry( params->hRadio, TRUE ))
++        if (params->fIssueInquiry)
++        {
++            if (!radio_set_inquiry( params->hRadio, TRUE ))
++                return NULL;
++            Sleep( params->cTimeoutMultiplier * 1280 );
++            radio_set_inquiry( params->hRadio, FALSE );
++        }
++
++        if (!(device_list = radio_get_devices( params->hRadio )))
+             return NULL;
+-        Sleep( params->cTimeoutMultiplier * 1280 );
+-        radio_set_inquiry( params->hRadio, FALSE );
+     }
+ 
+-    if (!(device_list = radio_get_devices( params->hRadio )))
+-        return NULL;
+-
+     hfind = malloc( sizeof( *hfind ) );
+     if (!hfind)
+     {
+@@ -394,7 +441,10 @@ DWORD WINAPI BluetoothGetRadioInfo( HANDLE radio, PBLUETOOTH_RADIO_INFO info )
+         return GetLastError();
+ 
+     if (radio_info.localInfo.flags & BDIF_ADDRESS)
+-        info->address.ullLong = RtlUlonglongByteSwap( radio_info.localInfo.address ) >> 16;
++        /* IOCTL_BTH_GET_LOCAL_INFO already returns a numeric BTH_ADDR (first octet most significant), which is what
++         * BLUETOOTH_ADDRESS.ullLong holds on Windows (rgBytes[0] is the least significant byte). Swapping it again
++         * reversed the address. */
++        info->address.ullLong = radio_info.localInfo.address;
+     if (radio_info.localInfo.flags & BDIF_COD)
+         info->ulClassofDevice = radio_info.localInfo.classOfDevice;
+     if (radio_info.localInfo.flags & BDIF_NAME)
+diff --git a/dlls/windows.devices.bluetooth/bluetoothadapter.c b/dlls/windows.devices.bluetooth/bluetoothadapter.c
+index 2c2450d..4b32638 100644
+--- a/dlls/windows.devices.bluetooth/bluetoothadapter.c
++++ b/dlls/windows.devices.bluetooth/bluetoothadapter.c
+@@ -21,6 +21,10 @@
+ #include "private.h"
+ #include "roapi.h"
+ #include "setupapi.h"
++#include "winioctl.h"
++#include "bthsdpdef.h"
++#include "bluetoothapis.h"
++#include "bthioctl.h"
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(bluetooth);
+@@ -290,34 +294,68 @@ static HRESULT WINAPI bluetoothadpter_get_BluetoothAddress( IBluetoothAdapter *i
+     return HRESULT_FROM_WIN32( ret );
+ }
+ 
++/* BlueZ adapters are dual mode. winebth exposes the HCI version, and Bluetooth 4.0 (HCI version 6) is the first
++ * to include LE. Reading it from the radio keeps a classic-only adapter from claiming LE. */
++static HRESULT adapter_get_hci_version( struct bluetoothadapter *impl, UINT8 *version )
++{
++    BTH_LOCAL_RADIO_INFO info = {0};
++    DWORD bytes = 0;
++
++    if (!DeviceIoControl( impl->radio, IOCTL_BTH_GET_LOCAL_INFO, NULL, 0, &info, sizeof( info ), &bytes, NULL ))
++        return HRESULT_FROM_WIN32( GetLastError() );
++    *version = info.hciVersion;
++    return S_OK;
++}
++
++static HRESULT adapter_supports_le( struct bluetoothadapter *impl, boolean *value )
++{
++    UINT8 version = 0;
++    HRESULT hr;
++
++    if (FAILED(hr = adapter_get_hci_version( impl, &version ))) return hr;
++    *value = version >= 6;
++    return S_OK;
++}
++
+ static HRESULT WINAPI bluetoothadapter_get_IsClassicSupported( IBluetoothAdapter *iface, boolean *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, value %p\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = TRUE; /* every BlueZ adapter winebth binds to is BR/EDR capable */
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI bluetoothadapter_get_IsLowEnergySupported( IBluetoothAdapter *iface, boolean *value )
+ {
+-    FIXME("iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    struct bluetoothadapter *impl = impl_from_IBluetoothAdapter( iface );
++    TRACE( "iface %p, value %p\n", iface, value );
++    if (!value) return E_POINTER;
++    return adapter_supports_le( impl, value );
+ }
+ 
++/* Only the central role is implemented (no advertising), so report the peripheral role as unsupported. */
+ static HRESULT WINAPI bluetoothadapter_get_IsPeripheralRoleSupported( IBluetoothAdapter *iface, boolean *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, value %p\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = FALSE;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI bluetoothadapter_get_IsCentralRoleSupported( IBluetoothAdapter *iface, boolean *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    struct bluetoothadapter *impl = impl_from_IBluetoothAdapter( iface );
++    TRACE( "iface %p, value %p\n", iface, value );
++    if (!value) return E_POINTER;
++    return adapter_supports_le( impl, value );
+ }
+ 
+ static HRESULT WINAPI bluetoothadapter_get_IsAdvertisementOffloadSupported( IBluetoothAdapter *iface, boolean *value )
+ {
+-    FIXME( "iface %p, value %p stub!\n", iface, value );
+-    return E_NOTIMPL;
++    TRACE( "iface %p, value %p\n", iface, value );
++    if (!value) return E_POINTER;
++    *value = FALSE;
++    return S_OK;
+ }
+ 
+ static HRESULT WINAPI bluetoothadapter_GetRadioAsync( IBluetoothAdapter *iface, IAsyncOperation_Radio **async_op )
+-- 
+2.56.1
+

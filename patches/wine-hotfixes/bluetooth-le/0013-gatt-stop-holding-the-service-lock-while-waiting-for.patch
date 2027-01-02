@@ -1,0 +1,165 @@
+From 9c3b2515b70140612b85ab4268b928f958a31635 Mon Sep 17 00:00:00 2001
+From: David Szendrei <618011+pocker@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 12:31:09 +0100
+Subject: [PATCH] gatt: stop holding the service lock while waiting for the
+ device node, add negative cache, make add_ValueChanged non-blocking and retry
+ registration; btprobe: keep subscribed objects alive, resume-after-reconnect
+ check; docs
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+
+diff --git a/dlls/windows.devices.bluetooth/gatt.c b/dlls/windows.devices.bluetooth/gatt.c
+index 43a0be0..eb11c46 100644
+--- a/dlls/windows.devices.bluetooth/gatt.c
++++ b/dlls/windows.devices.bluetooth/gatt.c
+@@ -1409,6 +1409,7 @@ struct gatt_service
+     IBluetoothLEDevice *ble_device;
+     CRITICAL_SECTION cs;
+     HANDLE service_handle; /* Guarded by cs */
++    ULONGLONG open_failed_at; /* Guarded by cs; tick count of the last wait for the device node that timed out */
+ };
+ 
+ static const struct vector_iids characteristic_vector_iids =
+@@ -1470,6 +1471,7 @@ static HANDLE gatt_service_find( struct gatt_service *impl )
+         if (!SetupDiGetDevicePropertyW( devinfo, &devinfo_data, &DEVPKEY_Bluetooth_ServiceGUID, &type, (BYTE *)&svc_uuid,
+                                         sizeof( svc_uuid ), NULL, 0 ) || !IsEqualGUID( &svc_uuid, &uuid ))
+             continue;
++        impl->open_failed_at = 0;
+         impl->service_handle = CreateFileW( detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                                             FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                                             FILE_FLAG_OVERLAPPED, NULL );
+@@ -1483,30 +1485,49 @@ static HANDLE gatt_service_find( struct gatt_service *impl )
+ 
+ /* winebth creates the service device nodes asynchronously once BlueZ has resolved the services, so an app
+  * that asks for characteristics right after connecting can get ahead of them. Wait a little for them to
+- * appear. Caller must hold impl->cs. */
+-static HANDLE gatt_service_open( struct gatt_service *impl )
++ * appear. The wait is done without holding impl->cs (it used to block every other operation on the service
++ * for up to 5 s), and a wait that timed out is remembered for a short while so that repeated calls on a
++ * service whose node never shows up fail fast instead of costing 5 s each. */
++#define GATT_SERVICE_OPEN_ATTEMPTS 50
++#define GATT_SERVICE_OPEN_RETRY_MS 100
++#define GATT_SERVICE_NEGATIVE_CACHE_MS 2000
++
++static HANDLE gatt_service_try_get_handle( struct gatt_service *impl )
+ {
+-    GUID uuid;
+-    int i;
++    HANDLE handle;
+ 
+-    for (i = 0; i < 50; i++)
+-    {
+-        if (gatt_service_find( impl ) != INVALID_HANDLE_VALUE) return impl->service_handle;
+-        Sleep( 100 );
+-    }
+-    le_uuid_to_guid( &impl->service.ServiceUuid, &uuid );
+-    WARN( "No device node for service %s\n", debugstr_guid( &uuid ) );
+-    return INVALID_HANDLE_VALUE;
++    EnterCriticalSection( &impl->cs );
++    handle = gatt_service_find( impl );
++    LeaveCriticalSection( &impl->cs );
++    return handle;
+ }
+ 
+ static HANDLE gatt_service_get_handle( struct gatt_service *impl )
+ {
++    GUID uuid;
+     HANDLE handle;
++    int i;
++
++    for (i = 0; i < GATT_SERVICE_OPEN_ATTEMPTS; i++)
++    {
++        BOOL cached_failure;
++
++        EnterCriticalSection( &impl->cs );
++        handle = gatt_service_find( impl );
++        cached_failure = i == 0 && impl->open_failed_at && GetTickCount64() - impl->open_failed_at < GATT_SERVICE_NEGATIVE_CACHE_MS;
++        LeaveCriticalSection( &impl->cs );
++
++        if (handle != INVALID_HANDLE_VALUE) return handle;
++        if (cached_failure) return INVALID_HANDLE_VALUE;
++        Sleep( GATT_SERVICE_OPEN_RETRY_MS );
++    }
+ 
+     EnterCriticalSection( &impl->cs );
+-    handle = gatt_service_open( impl );
++    impl->open_failed_at = GetTickCount64();
+     LeaveCriticalSection( &impl->cs );
+-    return handle;
++    le_uuid_to_guid( &impl->service.ServiceUuid, &uuid );
++    WARN( "No device node for service %s\n", debugstr_guid( &uuid ) );
++    return INVALID_HANDLE_VALUE;
+ }
+ 
+ /* Enumerate the characteristics of the service, optionally filtered by UUID. */
+@@ -2912,12 +2933,41 @@ static DWORD CALLBACK gatt_characteristic_notify_callback( HCMNOTIFICATION notif
+     return ERROR_SUCCESS;
+ }
+ 
++/* Register for value change notifications on the service's device node. Called with value_changed.cs held. */
++static void gatt_characteristic_register_notification( struct gatt_characteristic *impl, HANDLE service )
++{
++    CM_NOTIFY_FILTER filter = { .cbSize = sizeof( filter ), .FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE };
++    CONFIGRET ret;
++
++    if (impl->notification) return;
++    filter.u.DeviceHandle.hTarget = service;
++    if ((ret = CM_Register_Notification( &filter, impl, gatt_characteristic_notify_callback, &impl->notification )))
++        ERR( "CM_Register_Notification failed: %#lx\n", ret );
++}
++
++/* The service device node did not exist yet when the handler was added: wait for it on a worker thread, without
++ * holding any lock, so that add_ValueChanged never blocks the caller and the notifications are not lost. */
++static void CALLBACK gatt_characteristic_register_work( PTP_CALLBACK_INSTANCE instance, void *context )
++{
++    struct gatt_characteristic *impl = context;
++    HANDLE service = gatt_service_get_handle( impl->service );
++
++    if (service != INVALID_HANDLE_VALUE)
++    {
++        EnterCriticalSection( &impl->value_changed.cs );
++        gatt_characteristic_register_notification( impl, service );
++        LeaveCriticalSection( &impl->value_changed.cs );
++    }
++    else WARN( "No service handle, value changes will not be delivered\n" );
++    IGattCharacteristic_Release( &impl->IGattCharacteristic_iface );
++}
++
+ static HRESULT WINAPI gatt_characteristic_add_ValueChanged( IGattCharacteristic *iface,
+                                                             ITypedEventHandler_GattCharacteristic_GattValueChangedEventArgs *handler,
+                                                             EventRegistrationToken *token )
+ {
+     struct gatt_characteristic *impl = impl_from_IGattCharacteristic( iface );
+-    CM_NOTIFY_FILTER filter = { .cbSize = sizeof( filter ), .FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE };
++    HANDLE service;
+     HRESULT hr;
+ 
+     TRACE( "(%p, %p, %p)\n", iface, handler, token );
+@@ -2927,16 +2977,16 @@ static HRESULT WINAPI gatt_characteristic_add_ValueChanged( IGattCharacteristic
+     EnterCriticalSection( &impl->value_changed.cs );
+     if (!impl->notification)
+     {
+-        HANDLE service = gatt_service_get_handle( impl->service );
+-        CONFIGRET ret;
+-
+-        if (service == INVALID_HANDLE_VALUE)
+-            WARN( "No service handle, value changes will not be delivered\n" );
++        if ((service = gatt_service_try_get_handle( impl->service )) != INVALID_HANDLE_VALUE)
++            gatt_characteristic_register_notification( impl, service );
+         else
+         {
+-            filter.u.DeviceHandle.hTarget = service;
+-            if ((ret = CM_Register_Notification( &filter, impl, gatt_characteristic_notify_callback, &impl->notification )))
+-                ERR( "CM_Register_Notification failed: %#lx\n", ret );
++            IGattCharacteristic_AddRef( iface );
++            if (!TrySubmitThreadpoolCallback( gatt_characteristic_register_work, impl, NULL ))
++            {
++                IGattCharacteristic_Release( iface );
++                WARN( "Failed to queue notification registration\n" );
++            }
+         }
+     }
+     LeaveCriticalSection( &impl->value_changed.cs );
+-- 
+2.56.1
+
