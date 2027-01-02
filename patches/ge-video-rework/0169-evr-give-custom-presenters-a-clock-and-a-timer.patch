@@ -1,0 +1,445 @@
+From: GloriousEggroll <gloriouseggroll@gmail.com>
+Subject: [PATCH] evr: Give custom presenters a clock and a timer.
+
+The filter answered a presenter's request for IMFClock and IMFTimer with
+success, but without an object. WPF's presenter then works without a
+clock: it showed the pictures at once, and called back its own thread
+without a pause, which kept that thread from seeing the end of the media.
+
+Implement both for custom presenters. The default presenter still gets no
+clock, it would change how it shows its samples.
+
+Also accept EC_COMPLETE and EC_SAMPLE_NEEDED from a presenter. The filter
+already tells the graph about the end itself.
+---
+
+diff --git a/dlls/evr/evr.c b/dlls/evr/evr.c
+--- a/dlls/evr/evr.c
++++ b/dlls/evr/evr.c
+@@ -39,6 +39,13 @@
+     EVR_PRESENTER_INITED_SERVICES = 0x4,
+ };
+ 
++enum evr_clock_state
++{
++    EVR_CLOCK_STOPPED,
++    EVR_CLOCK_PAUSED,
++    EVR_CLOCK_RUNNING,
++};
++
+ struct evr
+ {
+     struct strmbase_renderer renderer;
+@@ -54,8 +61,69 @@
+     IMFVideoSampleAllocator *allocator;
+     IMFMediaType *media_type;
+     unsigned int flags;
++    BOOL custom_presenter;
++    BOOL mf_started;
++
++    /* Clock and timer of a custom presenter. The presenter asks for the time from any thread,
++     * also with its own locks held: the clock has its own lock, and nothing is called with it
++     * held except the reference clock. */
++    IMFClock IMFClock_iface;
++    IMFTimer IMFTimer_iface;
++    CRITICAL_SECTION clock_cs;
++    enum evr_clock_state clock_state;
++    IReferenceClock *reference_clock;
++    LONGLONG clock_start;
++    LONGLONG clock_time;
+ };
+ 
++/* The time without a reference clock is the system's. */
++static LONGLONG evr_get_reference_time(struct evr *filter)
++{
++    REFERENCE_TIME time;
++
++    if (filter->reference_clock && SUCCEEDED(IReferenceClock_GetTime(filter->reference_clock, &time)))
++        return time;
++    return MFGetSystemTime();
++}
++
++static LONGLONG evr_get_clock_time(struct evr *filter)
++{
++    if (filter->clock_state == EVR_CLOCK_RUNNING)
++        return evr_get_reference_time(filter) - filter->clock_start;
++    return filter->clock_time;
++}
++
++static void evr_set_clock_state(struct evr *filter, enum evr_clock_state state)
++{
++    IReferenceClock *previous = NULL;
++
++    EnterCriticalSection(&filter->clock_cs);
++
++    if (state == EVR_CLOCK_RUNNING)
++    {
++        previous = filter->reference_clock;
++        if ((filter->reference_clock = filter->renderer.filter.clock))
++        {
++            IReferenceClock_AddRef(filter->reference_clock);
++            filter->clock_start = filter->renderer.stream_start;
++        }
++        else
++            filter->clock_start = MFGetSystemTime() - filter->clock_time;
++    }
++    else
++    {
++        filter->clock_time = evr_get_clock_time(filter);
++        if (state == EVR_CLOCK_STOPPED)
++            filter->clock_time = 0;
++    }
++    filter->clock_state = state;
++
++    LeaveCriticalSection(&filter->clock_cs);
++
++    if (previous)
++        IReferenceClock_Release(previous);
++}
++
+ static void evr_uninitialize(struct evr *filter)
+ {
+     if (filter->mixer)
+@@ -73,6 +141,7 @@
+ 
+ static HRESULT evr_initialize(struct evr *filter, IMFTransform *mixer, IMFVideoPresenter *presenter)
+ {
++    BOOL custom_presenter = !!presenter;
+     HRESULT hr = S_OK;
+ 
+     if (mixer)
+@@ -100,6 +169,10 @@
+ 
+     evr_uninitialize(filter);
+ 
++    /* for the work queue of its timer */
++    if (custom_presenter && !filter->mf_started)
++        filter->mf_started = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL));
++    filter->custom_presenter = custom_presenter;
+     filter->mixer = mixer;
+     filter->presenter = presenter;
+ 
+@@ -340,6 +413,12 @@
+     evr_set_input_type(filter, NULL);
+     if (filter->allocator)
+         IMFVideoSampleAllocator_Release(filter->allocator);
++    if (filter->reference_clock)
++        IReferenceClock_Release(filter->reference_clock);
++    if (filter->mf_started)
++        MFShutdown();
++    filter->clock_cs.DebugInfo->Spare[0] = 0;
++    DeleteCriticalSection(&filter->clock_cs);
+     strmbase_renderer_cleanup(&filter->renderer);
+     free(filter);
+ }
+@@ -496,19 +575,14 @@
+     return hr;
+ }
+ 
+-enum evr_clock_state
+-{
+-    EVR_CLOCK_STOPPED,
+-    EVR_CLOCK_PAUSED,
+-    EVR_CLOCK_RUNNING,
+-};
+-
+ /* The presenter's clock state follows the filter's (a custom presenter, e.g. WPF's, waits for
+  * its clock to start before it shows frames). */
+ static void evr_notify_clock_state(struct evr *filter, enum evr_clock_state state)
+ {
+     IMFClockStateSink *sink;
+ 
++    evr_set_clock_state(filter, state);
++
+     if (!filter->presenter || FAILED(IMFVideoPresenter_QueryInterface(filter->presenter,
+             &IID_IMFClockStateSink, (void **)&sink)))
+         return;
+@@ -815,9 +889,17 @@
+ 
+ static HRESULT WINAPI filter_media_event_sink_Notify(IMediaEventSink *iface, LONG event, LONG_PTR param1, LONG_PTR param2)
+ {
+-    FIXME("iface %p, event %ld, param1 %Id, param2 %Id.\n", iface, event, param1, param2);
+-
+-    return E_NOTIMPL;
++    switch (event)
++    {
++        case EC_COMPLETE:
++            /* The filter tells the graph itself, when the last sample was rendered. */
++        case EC_SAMPLE_NEEDED:
++            TRACE("iface %p, event %ld, param1 %Id, param2 %Id.\n", iface, event, param1, param2);
++            return S_OK;
++        default:
++            FIXME("iface %p, event %ld, param1 %Id, param2 %Id.\n", iface, event, param1, param2);
++            return E_NOTIMPL;
++    }
+ }
+ 
+ static const IMediaEventSinkVtbl filter_media_event_sink_vtbl =
+@@ -871,6 +953,17 @@
+             *objects = &filter->IMediaEventSink_iface;
+             IUnknown_AddRef((IUnknown *)*objects);
+         }
++        /* FIXME: the default presenter would queue the samples for its own thread. */
++        else if (IsEqualIID(riid, &IID_IMFClock) && filter->custom_presenter)
++        {
++            *objects = &filter->IMFClock_iface;
++            IUnknown_AddRef((IUnknown *)*objects);
++        }
++        else if (IsEqualIID(riid, &IID_IMFTimer) && filter->mf_started && filter->custom_presenter)
++        {
++            *objects = &filter->IMFTimer_iface;
++            IUnknown_AddRef((IUnknown *)*objects);
++        }
+     }
+     else if (IsEqualGUID(service, &MR_VIDEO_MIXER_SERVICE))
+     {
+@@ -895,6 +988,238 @@
+     filter_service_lookup_LookupService,
+ };
+ 
++static struct evr *impl_from_IMFClock(IMFClock *iface)
++{
++    return CONTAINING_RECORD(iface, struct evr, IMFClock_iface);
++}
++
++static HRESULT WINAPI filter_clock_QueryInterface(IMFClock *iface, REFIID riid, void **out)
++{
++    TRACE("iface %p, riid %s, out %p.\n", iface, debugstr_guid(riid), out);
++
++    if (IsEqualIID(riid, &IID_IMFClock) || IsEqualIID(riid, &IID_IUnknown))
++    {
++        *out = iface;
++        IMFClock_AddRef(iface);
++        return S_OK;
++    }
++    else if (IsEqualIID(riid, &IID_IMFTimer))
++    {
++        *out = &impl_from_IMFClock(iface)->IMFTimer_iface;
++        IMFClock_AddRef(iface);
++        return S_OK;
++    }
++
++    WARN("Unsupported interface %s.\n", debugstr_guid(riid));
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI filter_clock_AddRef(IMFClock *iface)
++{
++    struct evr *filter = impl_from_IMFClock(iface);
++    return IUnknown_AddRef(filter->renderer.filter.outer_unk);
++}
++
++static ULONG WINAPI filter_clock_Release(IMFClock *iface)
++{
++    struct evr *filter = impl_from_IMFClock(iface);
++    return IUnknown_Release(filter->renderer.filter.outer_unk);
++}
++
++static HRESULT WINAPI filter_clock_GetClockCharacteristics(IMFClock *iface, DWORD *flags)
++{
++    TRACE("iface %p, flags %p.\n", iface, flags);
++
++    *flags = MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ | MFCLOCK_CHARACTERISTICS_FLAG_IS_SYSTEM_CLOCK;
++    return S_OK;
++}
++
++static HRESULT WINAPI filter_clock_GetCorrelatedTime(IMFClock *iface, DWORD reserved, LONGLONG *clock_time,
++        MFTIME *system_time)
++{
++    struct evr *filter = impl_from_IMFClock(iface);
++
++    EnterCriticalSection(&filter->clock_cs);
++    *clock_time = evr_get_clock_time(filter);
++    *system_time = MFGetSystemTime();
++    LeaveCriticalSection(&filter->clock_cs);
++
++    TRACE("iface %p, clock time %s.\n", iface, debugstr_time(*clock_time));
++    return S_OK;
++}
++
++static HRESULT WINAPI filter_clock_GetContinuityKey(IMFClock *iface, DWORD *key)
++{
++    TRACE("iface %p, key %p.\n", iface, key);
++
++    *key = 0;
++    return S_OK;
++}
++
++static HRESULT WINAPI filter_clock_GetState(IMFClock *iface, DWORD reserved, MFCLOCK_STATE *state)
++{
++    struct evr *filter = impl_from_IMFClock(iface);
++
++    TRACE("iface %p, state %p.\n", iface, state);
++
++    EnterCriticalSection(&filter->clock_cs);
++    switch (filter->clock_state)
++    {
++        case EVR_CLOCK_STOPPED: *state = MFCLOCK_STATE_STOPPED; break;
++        case EVR_CLOCK_PAUSED: *state = MFCLOCK_STATE_PAUSED; break;
++        case EVR_CLOCK_RUNNING: *state = MFCLOCK_STATE_RUNNING; break;
++    }
++    LeaveCriticalSection(&filter->clock_cs);
++    return S_OK;
++}
++
++static HRESULT WINAPI filter_clock_GetProperties(IMFClock *iface, MFCLOCK_PROPERTIES *props)
++{
++    FIXME("iface %p, props %p.\n", iface, props);
++
++    return E_NOTIMPL;
++}
++
++static const IMFClockVtbl filter_clock_vtbl =
++{
++    filter_clock_QueryInterface,
++    filter_clock_AddRef,
++    filter_clock_Release,
++    filter_clock_GetClockCharacteristics,
++    filter_clock_GetCorrelatedTime,
++    filter_clock_GetContinuityKey,
++    filter_clock_GetState,
++    filter_clock_GetProperties,
++};
++
++struct timer_key
++{
++    IUnknown IUnknown_iface;
++    LONG refcount;
++    MFWORKITEM_KEY key;
++};
++
++static struct timer_key *timer_key_from_IUnknown(IUnknown *iface)
++{
++    return CONTAINING_RECORD(iface, struct timer_key, IUnknown_iface);
++}
++
++static HRESULT WINAPI timer_key_QueryInterface(IUnknown *iface, REFIID riid, void **out)
++{
++    if (IsEqualIID(riid, &IID_IUnknown))
++    {
++        *out = iface;
++        IUnknown_AddRef(iface);
++        return S_OK;
++    }
++
++    *out = NULL;
++    return E_NOINTERFACE;
++}
++
++static ULONG WINAPI timer_key_AddRef(IUnknown *iface)
++{
++    return InterlockedIncrement(&timer_key_from_IUnknown(iface)->refcount);
++}
++
++static ULONG WINAPI timer_key_Release(IUnknown *iface)
++{
++    struct timer_key *key = timer_key_from_IUnknown(iface);
++    ULONG refcount = InterlockedDecrement(&key->refcount);
++
++    if (!refcount)
++        free(key);
++    return refcount;
++}
++
++static const IUnknownVtbl timer_key_vtbl =
++{
++    timer_key_QueryInterface,
++    timer_key_AddRef,
++    timer_key_Release,
++};
++
++static struct evr *impl_from_IMFTimer(IMFTimer *iface)
++{
++    return CONTAINING_RECORD(iface, struct evr, IMFTimer_iface);
++}
++
++static HRESULT WINAPI filter_timer_QueryInterface(IMFTimer *iface, REFIID riid, void **out)
++{
++    return IMFClock_QueryInterface(&impl_from_IMFTimer(iface)->IMFClock_iface, riid, out);
++}
++
++static ULONG WINAPI filter_timer_AddRef(IMFTimer *iface)
++{
++    return IMFClock_AddRef(&impl_from_IMFTimer(iface)->IMFClock_iface);
++}
++
++static ULONG WINAPI filter_timer_Release(IMFTimer *iface)
++{
++    return IMFClock_Release(&impl_from_IMFTimer(iface)->IMFClock_iface);
++}
++
++static HRESULT WINAPI filter_timer_SetTimer(IMFTimer *iface, DWORD flags, LONGLONG time,
++        IMFAsyncCallback *callback, IUnknown *state, IUnknown **cancel_key)
++{
++    struct evr *filter = impl_from_IMFTimer(iface);
++    enum evr_clock_state clock_state;
++    struct timer_key *key;
++    LONGLONG delay;
++    HRESULT hr;
++
++    TRACE("iface %p, flags %#lx, time %s, callback %p, state %p, cancel_key %p.\n", iface, flags,
++            debugstr_time(time), callback, state, cancel_key);
++
++    if (cancel_key)
++        *cancel_key = NULL;
++
++    EnterCriticalSection(&filter->clock_cs);
++    clock_state = filter->clock_state;
++    delay = flags & MFTIMER_RELATIVE ? time : time - evr_get_clock_time(filter);
++    LeaveCriticalSection(&filter->clock_cs);
++
++    /* The presenter sets its timer again when the clock starts. */
++    if (clock_state != EVR_CLOCK_RUNNING)
++        return MF_S_CLOCK_STOPPED;
++
++    if (!(key = calloc(1, sizeof(*key))))
++        return E_OUTOFMEMORY;
++    key->IUnknown_iface.lpVtbl = &timer_key_vtbl;
++    key->refcount = 1;
++
++    /* in milliseconds, rounded up */
++    delay = delay > 0 ? (delay + 9999) / 10000 : 0;
++    if (SUCCEEDED(hr = MFScheduleWorkItem(callback, state, -delay, &key->key)) && cancel_key)
++        *cancel_key = &key->IUnknown_iface;
++    else
++        IUnknown_Release(&key->IUnknown_iface);
++
++    return hr;
++}
++
++static HRESULT WINAPI filter_timer_CancelTimer(IMFTimer *iface, IUnknown *cancel_key)
++{
++    TRACE("iface %p, cancel_key %p.\n", iface, cancel_key);
++
++    if (!cancel_key || cancel_key->lpVtbl != &timer_key_vtbl)
++        return E_INVALIDARG;
++
++    /* fails when the callback was already called */
++    MFCancelWorkItem(timer_key_from_IUnknown(cancel_key)->key);
++    return S_OK;
++}
++
++static const IMFTimerVtbl filter_timer_vtbl =
++{
++    filter_timer_QueryInterface,
++    filter_timer_AddRef,
++    filter_timer_Release,
++    filter_timer_SetTimer,
++    filter_timer_CancelTimer,
++};
++
+ HRESULT evr_filter_create(IUnknown *outer, void **out)
+ {
+     struct evr *object;
+@@ -910,6 +1235,10 @@
+     object->IMFVideoRenderer_iface.lpVtbl = &filter_video_renderer_vtbl;
+     object->IMediaEventSink_iface.lpVtbl = &filter_media_event_sink_vtbl;
+     object->IMFTopologyServiceLookup_iface.lpVtbl = &filter_service_lookup_vtbl;
++    object->IMFClock_iface.lpVtbl = &filter_clock_vtbl;
++    object->IMFTimer_iface.lpVtbl = &filter_timer_vtbl;
++    InitializeCriticalSectionEx(&object->clock_cs, 0, RTL_CRITICAL_SECTION_FLAG_FORCE_DEBUG_INFO);
++    object->clock_cs.DebugInfo->Spare[0] = (DWORD_PTR)(__FILE__ ": evr.clock_cs");
+ 
+     TRACE("Created EVR %p.\n", object);
+     *out = &object->renderer.filter.IUnknown_inner;
