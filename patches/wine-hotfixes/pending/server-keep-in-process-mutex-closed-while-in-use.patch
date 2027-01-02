@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jason Eggleston <eggnet@gmail.com>
 Date: Wed, 30 Sep 2026 16:12:23 -0700
-Subject: [PATCH] server: Keep an in-process mutex a client closed while still
- using it.
+Subject: [PATCH] server: Keep an in-process mutex until all its client users
+ are done.
 
 A thread can be waiting on a mutex whose last handle its process has
 closed: the wait holds a duplicate of the ntsync fd, and it can still
@@ -13,45 +13,89 @@ mutex is never abandoned and other waiters block forever. The previous
 commit covers mutexes that are owned when their object is destroyed,
 not those acquired afterwards.
 
-The cache entry of an in-process sync counts its users, so
-close_inproc_sync() can tell when another thread is still using a
-mutex. It then asks the server, with the new keep_inproc_sync request
-sent before the handle is closed, to keep a reference to the in-process
-sync under the entry's serial; the entry's last user drops it with
-release_kept_inproc_sync. A process's records go away with the process.
-The comment above struct inproc_sync already describes the client
-keeping the object until its last user is done; this does so only when
-it matters: closing a handle that nobody else is using, the common
-case, sends no extra request.
+The comment above struct inproc_sync describes the client keeping the
+object until its last user is done. A cache entry alone cannot do that:
+get_inproc_sync() falls back to a stack sync for an uncached entry (the
+handle number reused while an old entry is still in use, or too many
+handles), close_inproc_sync() cannot see stack users, and checking the
+cache refcount from close races with the client's other users.
 
-The serial makes struct inproc_sync 20 bytes, which no longer divides
-the 64K cache blocks evenly, and anon_mmap_alloc() asserts that its
-size is a multiple of the page size: map whole 64K blocks rather than
-the entries' exact size.
+Keep the server object under a keep_inproc_sync request tied to the
+client thread using it instead of relying on a later client release:
+uncached stack syncs ask for it as soon as get_server_inproc_sync()
+hands a descriptor out, before the wait starts and while fd_cache_mutex
+keeps the handle open.  Cached mutex entries track their active users
+lock-free by thread id (and a count of multiple references from the
+same thread) in blocks owned by the cache entry.  When the handle is
+closed, close_inproc_sync() sends a keep request for each active user
+thread before the handle is closed.  Each user releases its record when
+its last reference is done.  The server records the thread id and, when
+a thread dies, releases its keep records after killing the mutexes it
+owned.  Thus a thread killed at any point, including between its last
+reference drop and the server request, no longer leaves a server record
+behind; a keep request for a thread that is already gone is ignored.
+
+The serial and user tracking make struct inproc_sync larger than the 20
+bytes it was, and its size no longer divides the 64K cache blocks evenly;
+anon_mmap_alloc() asserts that its size is a multiple of the page size:
+map whole 64K blocks rather than the entries' exact size.  The per-cache
+user slots live in small blocks allocated on demand, so the handle-number
+cache stays dense.
 
 Wine-Bug: https://bugs.winehq.org/show_bug.cgi?id=60524
 Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- dlls/ntdll/unix/sync.c | 54 ++++++++++++++++++++++---
- server/inproc_sync.c   | 91 ++++++++++++++++++++++++++++++++++++++++++
- server/object.h        |  1 +
- server/process.c       |  2 +
- server/protocol.def    | 16 ++++++++
- 5 files changed, 159 insertions(+), 5 deletions(-)
+ dlls/ntdll/unix/sync.c | 314 +++++++++++++++++++++++++++++++++++++++++++++----
+ server/inproc_sync.c   | 129 ++++++++++++++++++++
+ server/object.h        |   1 +
+ server/process.c       |   2 +
+ server/protocol.def    |  17 +++
+ 5 files changed, 442 insertions(+), 21 deletions(-)
 
 diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
-index f8d0a95611a..d4edbfd7ada 100644
+index f78a2d1..f76ba7c 100644
 --- a/dlls/ntdll/unix/sync.c
 +++ b/dlls/ntdll/unix/sync.c
-@@ -542,9 +542,14 @@ struct inproc_sync
+@@ -655,16 +655,44 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_
+  * the same handle immediately reallocated to a different object. This should be
+  * a very rare situation, and in that case we simply don't cache the handle.
+  */
++#define INPROC_SYNC_USER_SLOTS  8
++#define INPROC_SYNC_USER_CLAIMED 1
++#define INPROC_SYNC_USER_READY   2
++
++struct inproc_sync_user_slot
++{
++    LONGLONG     state;   /* owner thread id in the high 32 bits, count << 2, flags in low 2 bits */
++    unsigned int serial;  /* keep_inproc_sync serial assigned when the handle closes */
++} __attribute__((aligned(8)));
++
++struct inproc_sync_user_block
++{
++    struct inproc_sync_user_block *next;
++    struct inproc_sync_user_slot slots[INPROC_SYNC_USER_SLOTS];
++};
++
+ struct inproc_sync
+ {
+     LONG           refcount;  /* reference count of the sync object */
+     int            fd;        /* unix file descriptor */
      unsigned int   access;    /* handle access rights */
      unsigned short type;      /* enum inproc_sync_type as short to save space */
-     unsigned short closed;    /* fd has been closed but sync is still referenced */
-+    unsigned int   serial;    /* id of this cache entry for keep_inproc_sync, 0 if none */
+-    unsigned short closed;    /* fd has been closed but sync is still referenced */
++    unsigned short cached;    /* this sync is a cache entry, not a stack sync */
++    LONG           closed;    /* fd has been closed but sync is still referenced */
++    unsigned int   serial;    /* keep_inproc_sync serial for an uncached stack sync, 0 if none */
++    struct inproc_sync_user_block *users; /* active mutex users of a cache entry */
  };
  
 -#define INPROC_SYNC_CACHE_BLOCK_SIZE  (65536 / sizeof(struct inproc_sync))
++#define INPROC_USER_TID(st)     ((DWORD)((st) >> 32))
++#define INPROC_USER_COUNT(st)   ((DWORD)(((st) & 0x3fffffff) >> 2))
++#define INPROC_USER_FLAGS(st)   ((DWORD)(st) & 3)
++#define INPROC_USER_STATE(t,c,f) (((LONGLONG)(DWORD)(t) << 32) | ((LONGLONG)(c) << 2) | (f))
++
 +static LONG next_inproc_sync_serial;
 +
 +/* a cache block is 64K, a multiple of any host page size; the entries need not fill it */
@@ -60,7 +104,7 @@ index f8d0a95611a..d4edbfd7ada 100644
  #define INPROC_SYNC_CACHE_ENTRIES     128
  
  static struct inproc_sync *inproc_sync_cache[INPROC_SYNC_CACHE_ENTRIES];
-@@ -582,8 +587,8 @@ static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync
+@@ -702,8 +730,8 @@ static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync
          if (!entry) inproc_sync_cache[0] = inproc_sync_cache_initial_block;
          else
          {
@@ -71,15 +115,19 @@ index f8d0a95611a..d4edbfd7ada 100644
              if (ptr == MAP_FAILED) return sync;
              inproc_sync_cache[entry] = ptr;
          }
-@@ -604,6 +609,7 @@ static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync
+@@ -723,7 +751,10 @@ static struct inproc_sync *cache_inproc_sync( HANDLE handle, struct inproc_sync
+     cache->fd = sync->fd;
      cache->access = sync->access;
      cache->type = sync->type;
-     cache->closed = sync->closed;
-+    while (!(cache->serial = InterlockedIncrement( &next_inproc_sync_serial ))) ;
+-    cache->closed = sync->closed;
++    cache->cached = 1;
++    cache->closed = 0;
++    cache->serial = 0;
++    cache->users = NULL;
      /* Make sure we set the other members before the refcount; this store needs
       * release semantics [paired with the load in get_cached_inproc_sync()].
       * Set the refcount to 2 (one for the handle, one for the caller). */
-@@ -628,15 +634,30 @@ static inline LONG interlocked_inc_if_nonzero( LONG *dest )
+@@ -748,15 +779,230 @@ static inline LONG interlocked_inc_if_nonzero( LONG *dest )
      return val;
  }
  
@@ -91,6 +139,183 @@ index f8d0a95611a..d4edbfd7ada 100644
 +        wine_server_call( req );
 +    }
 +    SERVER_END_REQ;
++}
++
++static NTSTATUS keep_inproc_sync( HANDLE handle, unsigned int serial, DWORD tid )
++{
++    NTSTATUS ret;
++
++    SERVER_START_REQ( keep_inproc_sync )
++    {
++        req->handle = wine_server_obj_handle( handle );
++        req->serial = serial;
++        req->tid = tid;
++        ret = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    return ret;
++}
++
++static unsigned int alloc_inproc_sync_serial(void)
++{
++    unsigned int serial;
++    while (!(serial = InterlockedIncrement( &next_inproc_sync_serial ))) ;
++    return serial;
++}
++
++static struct inproc_sync_user_block *add_inproc_sync_user_block( struct inproc_sync *sync )
++{
++    struct inproc_sync_user_block *block, *old;
++
++    if (!(block = calloc( 1, sizeof(*block) ))) return NULL;
++    do
++    {
++        old = ReadPointerAcquire( (void * volatile *)&sync->users );
++        block->next = old;
++    } while (InterlockedCompareExchangePointer( (void **)&sync->users, block, old ) != old);
++    return block;
++}
++
++static unsigned int remove_inproc_sync_user( struct inproc_sync *sync, DWORD tid )
++{
++    struct inproc_sync_user_block *block;
++
++    for (;;)
++    {
++        for (block = ReadPointerAcquire( (void * volatile *)&sync->users ); block; block = block->next)
++        {
++            unsigned int i;
++            for (i = 0; i < INPROC_SYNC_USER_SLOTS; i++)
++            {
++                struct inproc_sync_user_slot *slot = &block->slots[i];
++                LONGLONG val = InterlockedCompareExchange64( &slot->state, 0, 0 );
++                LONGLONG next;
++                DWORD count, flags;
++
++                if (INPROC_USER_TID( val ) != tid) continue;
++                flags = INPROC_USER_FLAGS( val );
++                count = INPROC_USER_COUNT( val );
++                if (flags == INPROC_SYNC_USER_CLAIMED)
++                {
++                    YieldProcessor();
++                    break;
++                }
++                if (count > 1)
++                {
++                    next = val - ((LONGLONG)1 << 2);
++                    if (InterlockedCompareExchange64( &slot->state, next, val ) == val) return 0;
++                    i--;
++                    continue;
++                }
++                if (flags == INPROC_SYNC_USER_READY)
++                {
++                    /* the close has already stored the serial, before publishing
++                     * the ready state; add_inproc_sync_user() clears it again
++                     * before reusing the slot */
++                    unsigned int serial = slot->serial;
++                    if (InterlockedCompareExchange64( &slot->state, 0, val ) == val) return serial;
++                }
++                else if (InterlockedCompareExchange64( &slot->state, 0, val ) == val) return 0;
++                i--;
++            }
++        }
++    }
++}
++
++static NTSTATUS add_inproc_sync_user( struct inproc_sync *sync, DWORD tid )
++{
++    struct inproc_sync_user_block *block;
++
++    if (InterlockedCompareExchange( &sync->closed, 0, 0 )) return STATUS_INVALID_HANDLE;
++
++    for (;;)
++    {
++        for (block = ReadPointerAcquire( (void * volatile *)&sync->users ); block; block = block->next)
++        {
++            unsigned int i;
++            for (i = 0; i < INPROC_SYNC_USER_SLOTS; i++)
++            {
++                struct inproc_sync_user_slot *slot = &block->slots[i];
++                LONGLONG val, next;
++                DWORD slot_tid, flags;
++
++                val = InterlockedCompareExchange64( &slot->state, 0, 0 );
++                slot_tid = INPROC_USER_TID( val );
++                flags = INPROC_USER_FLAGS( val );
++                if (flags) continue;
++                if (slot_tid && slot_tid != tid) continue;
++                if (slot_tid == tid)
++                {
++                    next = val + ((LONGLONG)1 << 2);
++                    if (InterlockedCompareExchange64( &slot->state, next, val ) == val)
++                    {
++                        if (InterlockedCompareExchange( &sync->closed, 0, 0 ))
++                        {
++                            unsigned int serial = remove_inproc_sync_user( sync, tid );
++                            if (serial) release_kept_inproc_sync( serial );
++                            return STATUS_INVALID_HANDLE;
++                        }
++                        return STATUS_SUCCESS;
++                    }
++                    i--;
++                    continue;
++                }
++                slot->serial = 0;
++                next = INPROC_USER_STATE( tid, 1, 0 );
++                if (InterlockedCompareExchange64( &slot->state, next, 0 ) == 0)
++                {
++                    if (InterlockedCompareExchange( &sync->closed, 0, 0 ))
++                    {
++                        unsigned int serial = remove_inproc_sync_user( sync, tid );
++                        if (serial) release_kept_inproc_sync( serial );
++                        return STATUS_INVALID_HANDLE;
++                    }
++                    return STATUS_SUCCESS;
++                }
++                i--;
++            }
++        }
++        if (!add_inproc_sync_user_block( sync )) return STATUS_NO_MEMORY;
++    }
++}
++
++/* caller holds fd_cache_mutex, as for NtClose; the handle is still open */
++static void close_keep_inproc_sync_users( HANDLE handle, struct inproc_sync *cache )
++{
++    struct inproc_sync_user_block *block;
++
++    InterlockedExchange( &cache->closed, 1 );
++    if (cache->type != INPROC_SYNC_MUTEX) return;
++
++    for (block = ReadPointerAcquire( (void * volatile *)&cache->users ); block; block = block->next)
++    {
++        unsigned int i;
++        for (i = 0; i < INPROC_SYNC_USER_SLOTS; i++)
++        {
++            struct inproc_sync_user_slot *slot = &block->slots[i];
++            LONGLONG val, claimed = 0, ready;
++            DWORD tid;
++            unsigned int serial;
++            NTSTATUS ret;
++
++            for (;;)
++            {
++                val = InterlockedCompareExchange64( &slot->state, 0, 0 );
++                tid = INPROC_USER_TID( val );
++                if (!tid || INPROC_USER_FLAGS( val )) break;
++                claimed = val | INPROC_SYNC_USER_CLAIMED;
++                if (InterlockedCompareExchange64( &slot->state, claimed, val ) == val) break;
++            }
++            if (!tid || INPROC_USER_FLAGS( val )) continue;
++
++            serial = alloc_inproc_sync_serial();
++            ret = keep_inproc_sync( handle, serial, tid );
++            if (ret != STATUS_NOT_IMPLEMENTED) slot->serial = ret ? 0 : serial;
++            else slot->serial = serial; /* old server: release will be ignored */
++            ready = (claimed & ~(LONGLONG)3) | INPROC_SYNC_USER_READY;
++            InterlockedCompareExchange64( &slot->state, ready, claimed );
++        }
++    }
 +}
 +
  static void release_inproc_sync( struct inproc_sync *sync )
@@ -106,104 +331,291 @@ index f8d0a95611a..d4edbfd7ada 100644
 -    if (!ref) close( fd );
 +    if (ref) return;
 +    close( fd );
-+    /* The handle was closed while the object was in use, and close_inproc_sync()
-+     * had the server keep the object under this serial: let it go now. */
-+    if (serial) release_kept_inproc_sync( serial );
++    /* An uncached stack sync was kept when its fd was handed out; a cache
++     * entry's users each have their own record and release it below. */
++    if (!sync->cached && serial) release_kept_inproc_sync( serial );
++    if (sync->cached && sync->users)
++    {
++        struct inproc_sync_user_block *block, *next;
++        for (block = sync->users; block; block = next)
++        {
++            next = block->next;
++            free( block );
++        }
++        sync->users = NULL;
++    }
++}
++
++static void release_inproc_user_sync( struct inproc_sync *sync )
++{
++    unsigned int serial = 0;
++
++    if (sync->type == INPROC_SYNC_MUTEX && sync->cached)
++    {
++        serial = remove_inproc_sync_user( sync, GetCurrentThreadId() );
++        release_inproc_sync( sync );
++        if (serial) release_kept_inproc_sync( serial );
++    }
++    else release_inproc_sync( sync );
  }
  
  static struct inproc_sync *get_cached_inproc_sync( HANDLE handle )
-@@ -682,6 +703,7 @@ static NTSTATUS get_server_inproc_sync( HANDLE handle, struct inproc_sync *sync
+@@ -772,7 +1018,7 @@ static struct inproc_sync *get_cached_inproc_sync( HANDLE handle )
+      * cache_inproc_sync()] */
+     if (!interlocked_inc_if_nonzero( &cache->refcount )) return NULL;
+ 
+-    if (cache->closed)
++    if (InterlockedCompareExchange( &cache->closed, 0, 0 ))
+     {
+         /* The object is still being used, but "handle" has been closed. The
+          * handle value might have been reused for another object in the
+@@ -801,7 +1047,10 @@ static NTSTATUS get_server_inproc_sync( HANDLE handle, struct inproc_sync *sync
+             assert( wine_server_ptr_handle(fd_handle) == handle );
              sync->access = reply->access;
              sync->type = reply->type;
++            sync->cached = 0;
              sync->closed = 0;
 +            sync->serial = 0;
++            sync->users = NULL;
          }
      }
      SERVER_END_REQ;
-@@ -760,6 +782,20 @@ extern NTSTATUS check_signal_access( struct inproc_sync *sync )
-     return STATUS_OBJECT_TYPE_MISMATCH;
- }
- 
-+static NTSTATUS keep_inproc_sync( HANDLE handle, unsigned int serial )
-+{
-+    NTSTATUS ret;
-+
-+    SERVER_START_REQ( keep_inproc_sync )
+@@ -840,6 +1089,23 @@ static NTSTATUS get_inproc_sync( HANDLE handle, enum inproc_sync_type desired_ty
+                 return ret;
+             }
+             sync = cache_inproc_sync( handle, stack );
++            if (sync == stack && sync->type == INPROC_SYNC_MUTEX)
++            {
++                /* uncached stack syncs are not visible to close_inproc_sync(),
++                 * so the server has to keep this one now, before the handle can
++                 * be closed.  The record is tied to this thread, so its death
++                 * also releases it. */
++                unsigned int serial = alloc_inproc_sync_serial();
++                ret = keep_inproc_sync( handle, serial, GetCurrentThreadId() );
++                if (!ret) sync->serial = serial;
++                else if (ret == STATUS_NOT_IMPLEMENTED) ret = STATUS_SUCCESS;
++            }
++            if (ret)
++            {
++                server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
++                release_inproc_sync( sync );
++                return ret;
++            }
+         }
+         server_leave_uninterrupted_section( &fd_cache_mutex, &sigset );
+     }
+@@ -854,6 +1120,12 @@ static NTSTATUS get_inproc_sync( HANDLE handle, enum inproc_sync_type desired_ty
+         release_inproc_sync( sync );
+         return STATUS_ACCESS_DENIED;
+     }
++    if (sync->type == INPROC_SYNC_MUTEX && sync->cached &&
++        (ret = add_inproc_sync_user( sync, GetCurrentThreadId() )))
 +    {
-+        req->handle = wine_server_obj_handle( handle );
-+        req->serial = serial;
-+        ret = wine_server_call( req );
++        release_inproc_sync( sync );
++        return ret;
 +    }
-+    SERVER_END_REQ;
-+    return ret;
-+}
-+
- /* caller must hold fd_cache_mutex */
- void close_inproc_sync( HANDLE handle )
- {
-@@ -774,6 +810,14 @@ void close_inproc_sync( HANDLE handle )
+ 
+     *out = sync;
+     return STATUS_SUCCESS;
+@@ -893,7 +1165,7 @@ void close_inproc_sync( HANDLE handle )
+     if (inproc_device_fd < 0) return;
      if ((cache = get_cached_inproc_sync( handle )))
      {
-         cache->closed = 1;
-+        /* One reference is the handle's and one is ours; any other belongs to a
-+         * thread in the middle of an operation, typically a wait, which can still
-+         * acquire a mutex through the fd. The server must then still know the
-+         * mutex to abandon it if that thread dies, so have it keep the mutex under
-+         * this entry's serial until the last user releases the entry. */
-+        if (cache->type != INPROC_SYNC_MUTEX || InterlockedCompareExchange( &cache->refcount, 0, 0 ) <= 2
-+            || keep_inproc_sync( handle, cache->serial ))
-+            cache->serial = 0;
+-        cache->closed = 1;
++        close_keep_inproc_sync_users( handle, cache );
          /* once for the reference we just grabbed, and once for the handle */
          release_inproc_sync( cache );
          release_inproc_sync( cache );
+@@ -910,7 +1182,7 @@ static NTSTATUS inproc_release_semaphore( HANDLE handle, ULONG count, ULONG *pre
+     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+     if ((ret = get_inproc_sync( handle, INPROC_SYNC_SEMAPHORE, SEMAPHORE_MODIFY_STATE, &stack, &sync ))) return ret;
+     ret = linux_release_semaphore_obj( sync->fd, count, prev_count );
+-    release_inproc_sync( sync );
++    release_inproc_user_sync( sync );
+     return ret;
+ }
+ 
+@@ -924,7 +1196,7 @@ static NTSTATUS inproc_query_semaphore( HANDLE handle, SEMAPHORE_BASIC_INFORMATI
+     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+     if ((ret = get_inproc_sync( handle, INPROC_SYNC_SEMAPHORE, SEMAPHORE_QUERY_STATE, &stack, &sync ))) return ret;
+     ret = linux_query_semaphore_obj( sync->fd, info );
+-    release_inproc_sync( sync );
++    release_inproc_user_sync( sync );
+     return ret;
+ }
+ 
+@@ -938,7 +1210,7 @@ static NTSTATUS inproc_set_event( HANDLE handle, LONG *prev_state )
+     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
+     ret = linux_set_event_obj( sync->fd, prev_state );
+-    release_inproc_sync( sync );
++    release_inproc_user_sync( sync );
+     return ret;
+ }
+ 
+@@ -952,7 +1224,7 @@ static NTSTATUS inproc_reset_event( HANDLE handle, LONG *prev_state )
+     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
+     ret = linux_reset_event_obj( sync->fd, prev_state );
+-    release_inproc_sync( sync );
++    release_inproc_user_sync( sync );
+     return ret;
+ }
+ 
+@@ -966,7 +1238,7 @@ static NTSTATUS inproc_pulse_event( HANDLE handle, LONG *prev_state )
+     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_MODIFY_STATE, &stack, &sync ))) return ret;
+     ret = linux_pulse_event_obj( sync->fd, prev_state );
+-    release_inproc_sync( sync );
++    release_inproc_user_sync( sync );
+     return ret;
+ }
+ 
+@@ -980,7 +1252,7 @@ static NTSTATUS inproc_query_event( HANDLE handle, EVENT_BASIC_INFORMATION *info
+     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+     if ((ret = get_inproc_sync( handle, INPROC_SYNC_EVENT, EVENT_QUERY_STATE, &stack, &sync ))) return ret;
+     ret = linux_query_event_obj( sync->fd, info );
+-    release_inproc_sync( sync );
++    release_inproc_user_sync( sync );
+     return ret;
+ }
+ 
+@@ -994,7 +1266,7 @@ static NTSTATUS inproc_release_mutex( HANDLE handle, LONG *prev_count )
+     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+     if ((ret = get_inproc_sync( handle, INPROC_SYNC_MUTEX, 0, &stack, &sync ))) return ret;
+     ret = linux_release_mutex_obj( sync->fd, prev_count );
+-    release_inproc_sync( sync );
++    release_inproc_user_sync( sync );
+     return ret;
+ }
+ 
+@@ -1008,7 +1280,7 @@ static NTSTATUS inproc_query_mutex( HANDLE handle, MUTANT_BASIC_INFORMATION *inf
+     if (inproc_device_fd < 0) return STATUS_NOT_IMPLEMENTED;
+     if ((ret = get_inproc_sync( handle, INPROC_SYNC_MUTEX, MUTANT_QUERY_STATE, &stack, &sync ))) return ret;
+     ret = linux_query_mutex_obj( sync->fd, info );
+-    release_inproc_sync( sync );
++    release_inproc_user_sync( sync );
+     return ret;
+ }
+ 
+@@ -1060,7 +1332,7 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+     {
+         if ((ret = get_inproc_sync( handles[i], INPROC_SYNC_UNKNOWN, SYNCHRONIZE, &stack[i], &syncs[i] )))
+         {
+-            while (i--) release_inproc_sync( syncs[i] );
++            while (i--) release_inproc_user_sync( syncs[i] );
+             return ret;
+         }
+         objs[i] = syncs[i]->fd;
+@@ -1069,7 +1341,7 @@ static NTSTATUS inproc_wait( DWORD count, const HANDLE *handles, WAIT_TYPE type,
+     if (alertable) alert_fd = get_inproc_alert_fd();
+     ret = linux_wait_objs( inproc_device_fd, count, objs, type, alert_fd, timeout );
+ 
+-    while (count--) release_inproc_sync( syncs[count] );
++    while (count--) release_inproc_user_sync( syncs[count] );
+     return ret;
+ }
+ 
+@@ -1103,9 +1375,9 @@ static NTSTATUS inproc_signal_and_wait( HANDLE signal, HANDLE wait,
+         ret = linux_wait_objs( inproc_device_fd, 1, &wait_sync->fd, WaitAny, alert_fd, timeout );
+     }
+ 
+-    release_inproc_sync( wait_sync );
++    release_inproc_user_sync( wait_sync );
+ done:
+-    release_inproc_sync( signal_sync );
++    release_inproc_user_sync( signal_sync );
+     return ret;
+ }
+ 
 diff --git a/server/inproc_sync.c b/server/inproc_sync.c
-index 7199915ac76..f3fe5a37d59 100644
+index 7199915..2ee3800 100644
 --- a/server/inproc_sync.c
 +++ b/server/inproc_sync.c
-@@ -107,6 +107,20 @@ static void prune_orphan_mutexes(void)
+@@ -107,6 +107,23 @@ static void prune_orphan_mutexes(void)
      }
  }
  
-+/* Mutexes whose handle a process closed while one of its threads was still using the cached fd (typically a
-+ * wait in progress). That thread can still acquire the mutex through the fd, so the server keeps the object,
-+ * and with it the mutex's place on inproc_mutexes, until the client reports that the last user is done, or
-+ * the process dies. */
++/* Mutexes whose in-process sync a client asked the server to keep while it holds a descriptor for it (a cache
++ * entry or an uncached stack sync, typically a wait in progress). The client can still acquire the mutex
++ * through that descriptor, so the server keeps the object, and with it the mutex's place on inproc_mutexes,
++ * until the client reports that its last user is done, or the process dies. */
 +struct kept_sync
 +{
 +    struct list         entry;
-+    struct process     *process;  /* process that closed the handle; the record dies with it */
++    struct process     *process;  /* process that asked to keep it; the record dies with it */
++    thread_id_t         tid;      /* client thread using this reference; cleaned on its death */
 +    unsigned int        serial;   /* id chosen by the client, unique within the process */
 +    struct inproc_sync *sync;     /* the reference this record holds */
 +};
 +
 +static struct list kept_syncs = LIST_INIT( kept_syncs );
 +
++static void release_kept_inproc_syncs_tid( thread_id_t tid );
++
  static void inproc_sync_dump( struct object *obj, int verbose );
  static int inproc_sync_signal( struct object *obj, unsigned int access, int signal );
  static void inproc_sync_destroy( struct object *obj );
-@@ -328,6 +342,55 @@ void abandon_inproc_mutexes( thread_id_t tid )
+@@ -326,6 +343,90 @@ void abandon_inproc_mutexes( thread_id_t tid )
+     LIST_FOR_EACH_ENTRY( orphan, &orphan_mutexes, struct orphan_mutex, entry )
+         ioctl( orphan->fd, NTSYNC_IOC_MUTEX_KILL, &tid );
      prune_orphan_mutexes();
- }
- 
-+static void keep_inproc_mutex( struct process *process, struct object *obj, unsigned int serial )
++    release_kept_inproc_syncs_tid( tid );
++}
++
++static void keep_inproc_mutex( struct process *process, struct object *obj, unsigned int serial, thread_id_t tid )
 +{
++    struct thread *thread;
 +    struct object *sync;
 +    struct kept_sync *kept;
 +
-+    if (!(sync = get_obj_sync( obj ))) return;
++    if (!(thread = get_thread_from_id( tid )))
++    {
++        /* the user thread is already gone: no one can use this reference */
++        clear_error();
++        return;
++    }
++    if (thread->process != process || thread->state == TERMINATED)
++    {
++        release_object( thread );
++        clear_error();
++        return;
++    }
++    release_object( thread );
++
++    if (!(sync = get_obj_sync( obj )))
++    {
++        set_error( STATUS_OBJECT_TYPE_MISMATCH );
++        return;
++    }
 +    if (sync->ops == &inproc_sync_ops && ((struct inproc_sync *)sync)->type == INPROC_SYNC_MUTEX)
 +    {
 +        if ((kept = mem_alloc( sizeof(*kept) )))
 +        {
 +            kept->process = process;
++            kept->tid     = tid;
 +            kept->serial  = serial;
 +            kept->sync    = (struct inproc_sync *)sync;  /* keeps the reference from get_obj_sync() */
 +            list_add_tail( &kept_syncs, &kept->entry );
 +            return;
 +        }
++        set_error( STATUS_NO_MEMORY );
 +    }
 +    else set_error( STATUS_OBJECT_TYPE_MISMATCH );
 +    release_object( sync );
++}
++
++static void release_kept_inproc_syncs_tid( thread_id_t tid )
++{
++    struct kept_sync *kept, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( kept, next, &kept_syncs, struct kept_sync, entry )
++    {
++        if (kept->tid != tid) continue;
++        list_remove( &kept->entry );
++        release_object( kept->sync );
++        free( kept );
++    }
 +}
 +
 +static void release_kept_inproc_mutex( struct process *process, unsigned int serial )
@@ -232,16 +644,14 @@ index 7199915ac76..f3fe5a37d59 100644
 +        release_object( kept->sync );
 +        free( kept );
 +    }
-+}
-+
+ }
+ 
  static int get_obj_inproc_sync( struct object *obj, int *type )
- {
-     struct object *sync;
-@@ -389,6 +452,20 @@ void abandon_inproc_mutexes( thread_id_t tid )
+@@ -389,6 +490,20 @@ void abandon_inproc_mutexes( thread_id_t tid )
  {
  }
  
-+static void keep_inproc_mutex( struct process *process, struct object *obj, unsigned int serial )
++static void keep_inproc_mutex( struct process *process, struct object *obj, unsigned int serial, thread_id_t tid )
 +{
 +    set_error( STATUS_NOT_IMPLEMENTED );
 +}
@@ -258,7 +668,7 @@ index 7199915ac76..f3fe5a37d59 100644
  static int get_obj_inproc_sync( struct object *obj, int *type )
  {
      return -1;
-@@ -411,3 +488,17 @@ DECL_HANDLER(get_inproc_sync_fd)
+@@ -411,3 +526,17 @@ DECL_HANDLER(get_inproc_sync_fd)
  
      release_object( obj );
  }
@@ -268,7 +678,7 @@ index 7199915ac76..f3fe5a37d59 100644
 +    struct object *obj;
 +
 +    if (!(obj = get_handle_obj( current->process, req->handle, 0, NULL ))) return;
-+    keep_inproc_mutex( current->process, obj, req->serial );
++    keep_inproc_mutex( current->process, obj, req->serial, req->tid );
 +    release_object( obj );
 +}
 +
@@ -277,7 +687,7 @@ index 7199915ac76..f3fe5a37d59 100644
 +    release_kept_inproc_mutex( current->process, req->serial );
 +}
 diff --git a/server/object.h b/server/object.h
-index 21f5ea88bd3..90561e393fc 100644
+index 21f5ea8..90561e3 100644
 --- a/server/object.h
 +++ b/server/object.h
 @@ -255,6 +255,7 @@ extern struct inproc_sync *create_inproc_event_sync( int manual, int signaled );
@@ -289,7 +699,7 @@ index 21f5ea88bd3..90561e393fc 100644
  extern void reset_inproc_sync( struct inproc_sync *sync );
  
 diff --git a/server/process.c b/server/process.c
-index b3992304aaf..7cf792de80a 100644
+index a703047..c6acf2e 100644
 --- a/server/process.c
 +++ b/server/process.c
 @@ -811,6 +811,7 @@ static void process_destroy( struct object *obj )
@@ -309,10 +719,10 @@ index b3992304aaf..7cf792de80a 100644
      process->idle_event = NULL;
      assert( !process->console );
 diff --git a/server/protocol.def b/server/protocol.def
-index 4eb22fb2bb1..ad3a5b836ac 100644
+index 4e6206d..e494f88 100644
 --- a/server/protocol.def
 +++ b/server/protocol.def
-@@ -4558,3 +4558,19 @@ enum fsync_type
+@@ -4567,3 +4567,20 @@ enum fsync_type
  @REPLY
      unsigned int   status;              /* enum hwnd_dmabuf_status */
  @END
@@ -320,15 +730,16 @@ index 4eb22fb2bb1..ad3a5b836ac 100644
 +
 +/* The next two requests are appended after every other one so that existing request numbers stay the same. */
 +
-+/* Keep the in-process sync of a mutex whose handle is about to be closed while another thread of the process
-+ * is still using it, until release_kept_inproc_sync with the same serial or the death of the process */
++/* Keep the in-process sync of a mutex while a client holds a descriptor for it, until
++ * release_kept_inproc_sync with the same serial or the death of the process */
 +@REQ(keep_inproc_sync)
-+    obj_handle_t handle;        /* handle that is about to be closed */
++    obj_handle_t handle;        /* handle to the mutex whose sync is being kept */
 +    unsigned int serial;        /* id chosen by the client, unique within the process */
++    thread_id_t  tid;           /* client thread using this reference */
 +@END
 +
 +
-+/* Stop keeping an in-process sync that keep_inproc_sync kept: its last user is done */
++/* Stop keeping an in-process sync that keep_inproc_sync kept: its last client user is done */
 +@REQ(release_kept_inproc_sync)
 +    unsigned int serial;        /* serial given to keep_inproc_sync */
 +@END
